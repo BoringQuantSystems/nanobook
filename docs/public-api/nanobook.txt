@@ -1072,7 +1072,7 @@ pub fn nanobook::scenarios::quantile_nearest_rank(&[f64], f64) -> f64
 pub fn nanobook::scenarios::simple_gbm_from_z(f64, &[f64], f64, f64, f64) -> alloc::vec::Vec<f64>
 pub fn nanobook::scenarios::validate_mc_inputs(f64, i64, f64, f64) -> core::result::Result<(), nanobook::scenarios::ScenarioError>
 pub mod nanobook::stats
-pub fn nanobook::stats::deflated_sharpe(f64, usize, f64, f64) -> f64
+pub fn nanobook::stats::deflated_sharpe(f64, usize, usize, f64, f64, f64) -> f64
 pub fn nanobook::stats::quintile_spread(&[f64], &[f64], usize) -> f64
 pub fn nanobook::stats::spearman(&[f64], &[f64]) -> (f64, f64)
 pub mod nanobook::stop
