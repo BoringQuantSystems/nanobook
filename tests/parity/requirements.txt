@@ -6,7 +6,7 @@
 # System prerequisite on macOS: `brew install ta-lib`
 # System prerequisite on Ubuntu: `apt-get install libta-lib-dev`
 
-numpy>=2.5.4,<2.6
+numpy>=2.5.5,<2.6
 scipy>=1.18.1,<1.19
-TA-Lib>=0.8.3,<0.9
+TA-Lib>=0.8.3.post1,<0.9
 quantstats>=0.0.86,<0.1
