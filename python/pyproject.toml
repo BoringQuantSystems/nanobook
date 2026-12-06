@@ -30,7 +30,7 @@ Issues = "https://github.com/BoringQuantSystems/nanobook/issues"
 
 [dependency-groups]
 dev = [
-    "hypothesis==6.170.15",
+    "hypothesis==6.170.17",
     "numpy==2.4.6",
     "pandas==3.1.1",
     "pytest==9.2.0",
