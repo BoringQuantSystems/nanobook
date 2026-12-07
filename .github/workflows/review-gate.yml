@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        id: merge_checkout
+        continue-on-error: true
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -37,6 +39,7 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CHECKOUT_OUTCOME: ${{ steps.merge_checkout.outcome }}
         run: |
           set -euo pipefail
           # Latest check run of one app on this commit, as JSON; "null" when none or on an API error.
@@ -76,7 +79,8 @@ jobs:
           cu_title=$(jq -r 'if .status=="completed" then .title else "missing" end' <<<"$cu")
           cu_concl=$(jq -r '.conclusion // "none"' <<<"$cu")
           # Accept an unchanged merge only with two real reviews on its parent.
-          if [ "$cu_title" = "AI review not needed for merge commit" ] &&
+          if [ "$CHECKOUT_OUTCOME" = success ] &&
+             [ "$cu_title" = "AI review not needed for merge commit" ] &&
              { [ "$cu_concl" = success ] || [ "$cu_concl" = neutral ] || [ "$cu_concl" = skipped ]; } &&
              { [ "$cr_title" = "Review skipped: incremental reviews are disabled" ] ||
                [ "$cr_title" = "Incremental review skipped" ] ||
@@ -96,6 +100,7 @@ jobs:
 
 
           class CheckRun(TypedDict, total=False):
+              id: int
               head_sha: str
               app: dict[str, int] | None
               name: str
@@ -111,14 +116,21 @@ jobs:
           def reviewed(
               checks: Sequence[CheckRun], sha: str, app: int, name: str | None, title: str
           ) -> bool:
-              return any(
-                  c.get("head_sha") == sha
+              candidates = [
+                  c
+                  for c in checks
+                  if c.get("head_sha") == sha
                   and (c.get("app") or {}).get("id") == app
                   and (name is None or c.get("name") == name)
-                  and c.get("status") == "completed"
-                  and c.get("conclusion") == "success"
-                  and (c.get("output") or {}).get("title") == title
-                  for c in checks
+              ]
+              if not candidates or any(not isinstance(c.get("id"), int) for c in candidates):
+                  return False
+              # GitHub check-run IDs increase with creation; API pagination order is not used.
+              newest = max(candidates, key=lambda c: c.get("id", 0))
+              return (
+                  newest.get("status") == "completed"
+                  and newest.get("conclusion") == "success"
+                  and (newest.get("output") or {}).get("title") == title
               )
 
 
@@ -156,25 +168,16 @@ jobs:
                   return False, "Second parent is not an ancestor of main."
               if git("merge-base", parent, main).decode().strip() == parent:
                   return False, "First parent is already on main."
-              # Fixed options include binary payloads and suppress external diff drivers.
-              # No repository files are executed, including textconv commands.
-              options = (
-                  "diff",
-                  "--no-ext-diff",
-                  "--no-textconv",
-                  "--binary",
-                  "--no-renames",
-                  "--ignore-submodules=none",
-                  "--full-index",
-                  "--no-color",
-                  "--src-prefix=a/",
-                  "--dst-prefix=b/",
-                  "--diff-algorithm=myers",
-                  "--unified=3",
-              )
-              before = git(*options, f"{main}...{parent}")
-              after = git(*options, f"{main}...{head}")
-              if before != after:
+              try:
+                  tree = git("merge-tree", "--write-tree", parent, merged_main).decode().strip()
+              except subprocess.CalledProcessError:
+                  return False, "The parent merge has conflicts; new head reviews are required."
+              if tree != git("rev-parse", f"{head}^{{tree}}").decode().strip():
+                  return (
+                      False,
+                      "Head differs from the automatic merge tree; new reviews are required.",
+                  )
+              if pr_diff(main, parent) != pr_diff(main, head):
                   return False, "PR diff changed since the parent; new reviews are required."
               checks = read_checks(repo, parent)
               if not reviewed(checks, parent, 347564, "CodeRabbit", "Finished"):
@@ -184,6 +187,25 @@ jobs:
               return (
                   True,
                   f"Both bots reviewed parent {parent}; the PR diff is byte-identical after merging main.",
+              )
+
+
+          def pr_diff(main: str, head: str) -> bytes:
+              # --binary includes full object IDs and binary payloads. External drivers
+              # and textconv are disabled; repository files are never executed.
+              return git(
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--binary",
+                  "--no-renames",
+                  "--ignore-submodules=none",
+                  "--no-color",
+                  "--src-prefix=a/",
+                  "--dst-prefix=b/",
+                  "--diff-algorithm=myers",
+                  "--unified=3",
+                  f"{main}...{head}",
               )
 
 
@@ -204,7 +226,7 @@ jobs:
                   elif main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
                       accepted, reason = (
                           False,
-                          "Main changed since this event; update the branch and rerun.",
+                          "Main changed since this event; get both bots to review the new head, or redo the merge from the reviewed commit.",
                       )
                   else:
                       accepted, reason = merge_review(
@@ -213,7 +235,7 @@ jobs:
                       if accepted and main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
                           accepted, reason = (
                               False,
-                              "Main changed during verification; update the branch and rerun.",
+                              "Main changed during verification; get both bots to review the new head, or redo the merge from the reviewed commit.",
                           )
               except (
                   OSError,
