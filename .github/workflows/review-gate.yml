@@ -8,6 +8,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 permissions:
   checks: read
+  contents: read
   pull-requests: read   # list the PR commits
 # A newer push to the same PR cancels the run that still polls the older commit.
 concurrency:
@@ -23,12 +24,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        id: merge_checkout
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - name: Wait for both bots, then decide
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CHECKOUT_OUTCOME: ${{ steps.merge_checkout.outcome }}
         run: |
           set -euo pipefail
           # Latest check run of one app on this commit, as JSON; "null" when none or on an API error.
@@ -67,6 +79,196 @@ jobs:
           cr_concl=$(jq -r '.conclusion // "none"' <<<"$cr")
           cu_title=$(jq -r 'if .status=="completed" then .title else "missing" end' <<<"$cu")
           cu_concl=$(jq -r '.conclusion // "none"' <<<"$cu")
+          # Accept an unchanged merge only with two real reviews on its parent.
+          if [ "$CHECKOUT_OUTCOME" = success ] &&
+             [ "$cu_title" = "AI review not needed for merge commit" ] &&
+             { [ "$cu_concl" = success ] || [ "$cu_concl" = neutral ] || [ "$cu_concl" = skipped ]; } &&
+             { [ "$cr_title" = "Review skipped: incremental reviews are disabled" ] ||
+               [ "$cr_title" = "Incremental review skipped" ] ||
+               [ "$cr_title" = "Review rate limited" ] ||
+               { [ "$cr_title" = Finished ] && [ "$cr_concl" = success ]; }; } &&
+             { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; }; then
+            if python3 -I - <<'MERGE_REVIEW_PY'
+          """Accept only an unchanged main merge with two reviews on its first parent."""
+
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from collections.abc import Callable, Sequence
+          from typing import TypedDict, cast
+
+
+          class CheckRun(TypedDict, total=False):
+              id: int
+              head_sha: str
+              app: dict[str, object] | None
+              name: str
+              status: str
+              conclusion: str | None
+              output: dict[str, object] | None
+
+
+          def git(*args: str) -> bytes:
+              return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
+
+
+          def reviewed(
+              checks: Sequence[CheckRun], sha: str, app: int, name: str | None, title: str
+          ) -> bool:
+              candidates = [
+                  c
+                  for c in checks
+                  if c.get("head_sha") == sha
+                  and (c.get("app") or {}).get("id") == app
+                  and (name is None or c.get("name") == name)
+              ]
+              if not candidates or any(not isinstance(c.get("id"), int) for c in candidates):
+                  return False
+              # GitHub check-run IDs increase with creation; API pagination order is not used.
+              newest = max(candidates, key=lambda c: c.get("id", 0))
+              return (
+                  newest.get("status") == "completed"
+                  and newest.get("conclusion") == "success"
+                  and (newest.get("output") or {}).get("title") == title
+              )
+
+
+          def check_runs(repo: str, sha: str) -> list[CheckRun]:
+              pages = cast(
+                  list[dict[str, list[CheckRun]]],
+                  json.loads(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100",
+                          ]
+                      )
+                  ),
+              )
+              return [check for page in pages for check in page["check_runs"]]
+
+
+          def merge_review(
+              main: str,
+              head: str,
+              repo: str,
+              read_checks: Callable[[str, str], list[CheckRun]] = check_runs,
+          ) -> tuple[bool, str]:
+              if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (main, head)):
+                  return False, "Expected full commit SHAs."
+              parents = git("rev-list", "--parents", "-n", "1", head).decode().split()[1:]
+              if len(parents) != 2:
+                  return False, "Head is not a two-parent merge."
+              parent, merged_main = parents
+              if git("merge-base", merged_main, main).decode().strip() != merged_main:
+                  return False, "Second parent is not an ancestor of main."
+              if git("merge-base", parent, main).decode().strip() == parent:
+                  return False, "First parent is already on main."
+              # The bots saw the diff from the common ancestor at review time. It stays the
+              # same only if every common ancestor was once the tip of main. A commit main
+              # absorbed from the topic branch later is off main's first-parent line.
+              tips = set(git("rev-list", "--first-parent", main).decode().split())
+              if not tips.issuperset(git("merge-base", "--all", parent, main).decode().split()):
+                  return False, "Main absorbed a branch commit; new head reviews are required."
+              try:
+                  tree = git("merge-tree", "--write-tree", parent, merged_main).decode().strip()
+              except subprocess.CalledProcessError as error:
+                  if error.returncode != 1:  # 1 is a conflict; anything else is a git error.
+                      raise
+                  return False, "The parent merge has conflicts; new head reviews are required."
+              if tree != git("rev-parse", f"{head}^{{tree}}").decode().strip():
+                  return (
+                      False,
+                      "Head differs from the automatic merge tree; new reviews are required.",
+                  )
+              if pr_diff(main, parent) != pr_diff(main, head):
+                  return False, "PR diff changed since the parent; new reviews are required."
+              checks = read_checks(repo, parent)
+              if not reviewed(checks, parent, 347564, "CodeRabbit", "Finished"):
+                  return False, "CodeRabbit did not complete a review on the merge parent."
+              if not reviewed(checks, parent, 1082092, None, "AI review completed"):
+                  return False, "cubic did not complete a review on the merge parent."
+              return (
+                  True,
+                  f"Both bots reviewed parent {parent}; the PR diff is byte-identical after merging main.",
+              )
+
+
+          def pr_diff(main: str, head: str) -> bytes:
+              # --binary includes full object IDs and binary payloads. External drivers
+              # and textconv are disabled; repository files are never executed.
+              return git(
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--binary",
+                  "--no-renames",
+                  "--ignore-submodules=none",
+                  "--no-color",
+                  "--src-prefix=a/",
+                  "--dst-prefix=b/",
+                  "--diff-algorithm=myers",
+                  "--unified=3",
+                  f"{main}...{head}",
+              )
+
+
+          def main_sha(repo: str) -> str:
+              data = json.loads(
+                  subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/heads/main"])
+              )
+              sha: object = data["object"]["sha"]
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise ValueError("Invalid main ref")
+              return sha
+
+
+          def main() -> int:
+              try:
+                  if os.environ["BASE_REF"] != "main":
+                      accepted, reason = False, "The PR does not target main."
+                  elif main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
+                      accepted, reason = (
+                          False,
+                          "Main changed since this event; get both bots to review the new head, or redo the merge from the reviewed commit.",
+                      )
+                  else:
+                      accepted, reason = merge_review(
+                          os.environ["BASE_SHA"], os.environ["SHA"], os.environ["REPO"]
+                      )
+                      if accepted and main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
+                          accepted, reason = (
+                              False,
+                              "Main changed during verification; get both bots to review the new head, or redo the merge from the reviewed commit.",
+                          )
+              except (
+                  OSError,
+                  ValueError,
+                  KeyError,
+                  TypeError,
+                  AttributeError,
+                  subprocess.CalledProcessError,
+              ):
+                  accepted, reason = (
+                      False,
+                      "Could not verify merge ancestry, diffs, or parent reviews.",
+                  )
+              print(f"::{'notice' if accepted else 'warning'}::{reason}")
+              return 0 if accepted else 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          MERGE_REVIEW_PY
+            then
+              exit 0
+            fi
+          fi
           if [ "$cu_title" != "AI review completed" ] || [ "$cu_concl" != success ]; then
             echo "::error::cubic did not complete a review: $cu_title ($cu_concl)"; exit 1
           fi
