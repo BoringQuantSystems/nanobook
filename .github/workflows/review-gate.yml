@@ -82,7 +82,7 @@ jobs:
                [ "$cr_title" = "Incremental review skipped" ] ||
                { [ "$cr_title" = Finished ] && [ "$cr_concl" = success ]; }; } &&
              { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; }; then
-            if python3 - <<'MERGE_REVIEW_PY'
+            if python3 -I - <<'MERGE_REVIEW_PY'
           """Accept only an unchanged main merge with two reviews on its first parent."""
 
           import json
