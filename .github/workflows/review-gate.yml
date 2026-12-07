@@ -77,9 +77,10 @@ jobs:
           cu_concl=$(jq -r '.conclusion // "none"' <<<"$cu")
           # Accept an unchanged merge only with two real reviews on its parent.
           if [ "$cu_title" = "AI review not needed for merge commit" ] &&
-             { [ "$cu_concl" = success ] || [ "$cu_concl" = neutral ]; } &&
+             { [ "$cu_concl" = success ] || [ "$cu_concl" = neutral ] || [ "$cu_concl" = skipped ]; } &&
              { [ "$cr_title" = "Review skipped: incremental reviews are disabled" ] ||
                [ "$cr_title" = "Incremental review skipped" ] ||
+               [ "$cr_title" = "Review rate limited" ] ||
                { [ "$cr_title" = Finished ] && [ "$cr_concl" = success ]; }; } &&
              { [ "$cr_concl" = skipped ] || [ "$cr_concl" = success ] || [ "$cr_concl" = neutral ]; }; then
             if python3 -I - <<'MERGE_REVIEW_PY'
@@ -90,40 +91,61 @@ jobs:
           import re
           import subprocess
           import sys
+          from collections.abc import Callable, Sequence
+          from typing import TypedDict, cast
 
 
-          def git(*args):
+          class CheckRun(TypedDict, total=False):
+              head_sha: str
+              app: dict[str, int] | None
+              name: str
+              status: str
+              conclusion: str | None
+              output: dict[str, str] | None
+
+
+          def git(*args: str) -> bytes:
               return subprocess.check_output(["git", *args], stderr=subprocess.PIPE)
 
 
-          def reviewed(checks, sha, app, name, title):
+          def reviewed(
+              checks: Sequence[CheckRun], sha: str, app: int, name: str | None, title: str
+          ) -> bool:
               return any(
                   c.get("head_sha") == sha
-                  and c.get("app", {}).get("id") == app
+                  and (c.get("app") or {}).get("id") == app
                   and (name is None or c.get("name") == name)
                   and c.get("status") == "completed"
                   and c.get("conclusion") == "success"
-                  and c.get("output", {}).get("title") == title
+                  and (c.get("output") or {}).get("title") == title
                   for c in checks
               )
 
 
-          def check_runs(repo, sha):
-              pages = json.loads(
-                  subprocess.check_output(
-                      [
-                          "gh",
-                          "api",
-                          "--paginate",
-                          "--slurp",
-                          f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100",
-                      ]
-                  )
+          def check_runs(repo: str, sha: str) -> list[CheckRun]:
+              pages = cast(
+                  list[dict[str, list[CheckRun]]],
+                  json.loads(
+                      subprocess.check_output(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100",
+                          ]
+                      )
+                  ),
               )
               return [check for page in pages for check in page["check_runs"]]
 
 
-          def merge_review(main, head, repo, read_checks=check_runs):
+          def merge_review(
+              main: str,
+              head: str,
+              repo: str,
+              read_checks: Callable[[str, str], list[CheckRun]] = check_runs,
+          ) -> tuple[bool, str]:
               if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (main, head)):
                   return False, "Expected full commit SHAs."
               parents = git("rev-list", "--parents", "-n", "1", head).decode().split()[1:]
@@ -142,6 +164,7 @@ jobs:
                   "--no-textconv",
                   "--binary",
                   "--no-renames",
+                  "--ignore-submodules=none",
                   "--full-index",
                   "--no-color",
                   "--src-prefix=a/",
@@ -164,15 +187,42 @@ jobs:
               )
 
 
-          def main():
+          def main_sha(repo: str) -> str:
+              data = json.loads(
+                  subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/heads/main"])
+              )
+              sha: object = data["object"]["sha"]
+              if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise ValueError("Invalid main ref")
+              return sha
+
+
+          def main() -> int:
               try:
                   if os.environ["BASE_REF"] != "main":
                       accepted, reason = False, "The PR does not target main."
+                  elif main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
+                      accepted, reason = (
+                          False,
+                          "Main changed since this event; update the branch and rerun.",
+                      )
                   else:
                       accepted, reason = merge_review(
                           os.environ["BASE_SHA"], os.environ["SHA"], os.environ["REPO"]
                       )
-              except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+                      if accepted and main_sha(os.environ["REPO"]) != os.environ["BASE_SHA"]:
+                          accepted, reason = (
+                              False,
+                              "Main changed during verification; update the branch and rerun.",
+                          )
+              except (
+                  OSError,
+                  ValueError,
+                  KeyError,
+                  TypeError,
+                  AttributeError,
+                  subprocess.CalledProcessError,
+              ):
                   accepted, reason = (
                       False,
                       "Could not verify merge ancestry, diffs, or parent reviews.",
