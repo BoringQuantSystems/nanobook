@@ -27,6 +27,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         id: merge_checkout
         continue-on-error: true
+        timeout-minutes: 2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -102,11 +103,11 @@ jobs:
           class CheckRun(TypedDict, total=False):
               id: int
               head_sha: str
-              app: dict[str, int] | None
+              app: dict[str, object] | None
               name: str
               status: str
               conclusion: str | None
-              output: dict[str, str] | None
+              output: dict[str, object] | None
 
 
           def git(*args: str) -> bytes:
@@ -168,9 +169,17 @@ jobs:
                   return False, "Second parent is not an ancestor of main."
               if git("merge-base", parent, main).decode().strip() == parent:
                   return False, "First parent is already on main."
+              # The bots saw the diff from the common ancestor at review time. It stays the
+              # same only if every common ancestor was once the tip of main. A commit main
+              # absorbed from the topic branch later is off main's first-parent line.
+              tips = set(git("rev-list", "--first-parent", main).decode().split())
+              if not tips.issuperset(git("merge-base", "--all", parent, main).decode().split()):
+                  return False, "Main absorbed a branch commit; new head reviews are required."
               try:
                   tree = git("merge-tree", "--write-tree", parent, merged_main).decode().strip()
-              except subprocess.CalledProcessError:
+              except subprocess.CalledProcessError as error:
+                  if error.returncode != 1:  # 1 is a conflict; anything else is a git error.
+                      raise
                   return False, "The parent merge has conflicts; new head reviews are required."
               if tree != git("rev-parse", f"{head}^{{tree}}").decode().strip():
                   return (
