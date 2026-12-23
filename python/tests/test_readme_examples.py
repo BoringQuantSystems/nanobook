@@ -20,17 +20,19 @@ from typing import Any
 
 README = Path(__file__).resolve().parent.parent.parent / "README.md"
 
-_FENCE = re.compile(r"```python\n(.*?)```", re.DOTALL)
+_FENCE = re.compile(r"^```python\n(.*?)^```[ \t]*$", re.DOTALL | re.MULTILINE)
 
 
-def _readme_python_blocks():
+def _readme_python_blocks() -> list[str]:
     text = README.read_text(encoding="utf-8")
     return _FENCE.findall(text)
 
 
 def test_readme_examples_run_as_printed() -> None:
+    blocks = _readme_python_blocks()
+    assert blocks, "no Python example found in README.md"
     namespace: dict[str, Any] = {}
-    for index, block in enumerate(_readme_python_blocks(), 1):
+    for index, block in enumerate(blocks, 1):
         try:
             exec(compile(block, f"README.md python block {index}", "exec"), namespace)
         except Exception as exc:

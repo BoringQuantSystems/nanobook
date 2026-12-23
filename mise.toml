@@ -10,7 +10,8 @@ features="nanobook/serde,nanobook/persistence,nanobook/portfolio,nanobook/parall
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --features "$features" -- -D warnings
 cargo test --workspace --features "$features"
+cargo test --no-default-features
 cd python
-uv sync --python 3.14 --group dev
+uv sync --python 3.14 --group dev --reinstall-package nanobook # rebuilds the Rust extension
 uv run --python 3.14 --group dev python -m pytest tests/ -q --ignore=tests/reference --cov=nanobook --cov-report=term --cov-fail-under=100
 '''
