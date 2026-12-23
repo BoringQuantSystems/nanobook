@@ -1,0 +1,16 @@
+# One check command for this repo: mise run check.
+# The features are the ones that CI uses.
+
+[tasks.check]
+description = "Run the checks that every change must pass"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+features="nanobook/serde,nanobook/persistence,nanobook/portfolio,nanobook/parallel,nanobook/itch,nanobook/scenarios,nanobook-broker/binance,nanobook-broker/strict-market-reject"
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --features "$features" -- -D warnings
+cargo test --workspace --features "$features"
+cd python
+uv sync --python 3.14 --group dev
+uv run --python 3.14 --group dev python -m pytest tests/ -q --ignore=tests/reference --cov=nanobook --cov-report=term --cov-fail-under=100
+'''

@@ -1,6 +1,6 @@
 """Run every Python example block in README.md exactly as printed.
 
-Blocks are discovered by scanning ``README.md`` for fenced `````python``
+Blocks are discovered by scanning ``README.md`` for fenced ``python``
 blocks, in document order, so a new example is covered with no edit to this
 file.
 

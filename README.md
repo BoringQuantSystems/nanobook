@@ -313,10 +313,12 @@ checks = risk.check_order("AAPL", "buy", 100, 185_00,
                           equity_cents=1_000_000_00,
                           positions=[("AAPL", 200)])
 
-# Execute through IBKR. connect() and submit_order() reach a live gateway, so
-# they run against a paper gateway in integration tests; constructing the
-# broker here is all that runs without one.
+# Execute through IBKR. The last two calls need a running gateway
+# (port 4002 is the paper-trading gateway).
 broker = nanobook.IbkrBroker("127.0.0.1", 4002, client_id=1)
+# broker.connect()
+# oid = broker.submit_order("AAPL", "buy", 100, order_type="limit",
+#                           limit_price_cents=185_00)
 ```
 
 ### Rebalancer CLI
