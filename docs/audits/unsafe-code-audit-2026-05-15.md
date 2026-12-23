@@ -1,3 +1,5 @@
+On 2026-12-23 the unsafe block in `src/types.rs` was removed. The workspace now forbids unsafe code.
+
 # Unsafe Code Audit Summary
 
 ## Project: nanobook

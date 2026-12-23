@@ -121,12 +121,9 @@ impl Symbol {
     /// Returns the symbol as a string slice.
     #[inline]
     pub fn as_str(&self) -> &str {
-        // SAFETY: `Symbol` fields are private. The only constructors copy bytes from
-        // valid `str` inputs, and `from_str_truncated` backs up to `valid_up_to()`
-        // when an 8-byte prefix would split a multi-byte UTF-8 scalar. Therefore
-        // `buf[..len]` is always valid UTF-8 for every safe `Symbol` value.
-        debug_assert!(std::str::from_utf8(&self.buf[..self.len as usize]).is_ok());
-        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len as usize]) }
+        // Constructors copy bytes from valid UTF-8. Truncation keeps a valid prefix.
+        std::str::from_utf8(&self.buf[..self.len as usize])
+            .expect("a Symbol always holds valid UTF-8")
     }
 }
 
@@ -266,6 +263,12 @@ mod tests {
     fn symbol_empty() {
         let sym = Symbol::new("");
         assert_eq!(sym.as_str(), "");
+    }
+
+    #[test]
+    fn symbol_one_byte() {
+        let sym = Symbol::new("A");
+        assert_eq!(sym.as_str(), "A");
     }
 
     #[test]
