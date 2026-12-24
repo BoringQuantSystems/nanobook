@@ -8,6 +8,9 @@ publish = false
 name = "nanobook_python"
 crate-type = ["cdylib"]
 
+[lints]
+workspace = true
+
 [features]
 default = ["scenarios"]
 itch = ["nanobook/itch"]

@@ -1,5 +1,7 @@
 # Unsafe Code Audit Summary
 
+> **Superseded on 2026-12-23.** This page records the state of the code on 2026-05-15 and is kept for history. The one unsafe block that it describes, in `src/types.rs`, is gone, and every crate in the workspace now forbids unsafe code. The findings and conclusions below no longer describe the current code.
+
 ## Project: nanobook
 **Audit Date:** 2026-05-15
 **Audit Mode:** triage (limited toolchain)

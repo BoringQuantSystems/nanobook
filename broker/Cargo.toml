@@ -9,6 +9,9 @@ repository = "https://github.com/BoringQuantSystems/nanobook"
 homepage = "https://github.com/BoringQuantSystems/nanobook"
 documentation = "https://docs.rs/nanobook-broker"
 
+[lints]
+workspace = true
+
 [features]
 # `rustls` is the default TLS backend for the optional `binance` HTTPS
 # client; it is a no-op when `binance` is not enabled (reqwest stays
@@ -57,10 +60,3 @@ serde_json = "1"
 [[test]]
 name = "binance_audit_idempotency"
 required-features = ["binance"]
-
-[lints.clippy]
-# Our dollar.cents digit grouping convention (e.g. 100_00 = $100.00). Declared
-# here rather than as a crate-root attribute because every file under tests/ is
-# its own crate root, so an attribute in lib.rs cannot reach the integration
-# tests -- which is where most of these literals live.
-inconsistent_digit_grouping = "allow"

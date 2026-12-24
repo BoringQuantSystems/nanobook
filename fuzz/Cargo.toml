@@ -13,6 +13,9 @@ cargo-fuzz = true
 [workspace]
 members = []
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
