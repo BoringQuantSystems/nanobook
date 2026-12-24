@@ -313,6 +313,60 @@ fn bench_multi_symbol(c: &mut Criterion) {
     group.finish();
 }
 
+/// Benchmark: one long session on a single exchange
+///
+/// The other benchmarks use a new or an almost empty exchange. This one keeps
+/// the order and trade history of a whole session, so it shows costs that grow
+/// with history. 45 % of the steps rest an order, 40 % cancel a recent order
+/// and 15 % cross the spread.
+fn bench_long_session(c: &mut Criterion) {
+    const STEPS: u64 = 200_000;
+
+    let mut group = c.benchmark_group("long_session");
+    group.sample_size(10);
+    group.throughput(Throughput::Elements(STEPS));
+
+    group.bench_function(BenchmarkId::from_parameter(STEPS), |b| {
+        b.iter(|| {
+            let mut exchange = Exchange::new();
+            let mut rng: u64 = 0x9E37_79B9_7F4A_7C15; // xorshift64
+            let mut newest = 0u64;
+            for _ in 0..STEPS {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let side = if rng & 1 == 0 { Side::Buy } else { Side::Sell };
+                let sign = if side == Side::Buy { 1 } else { -1 };
+                let distance = ((rng >> 8) % 50) as i64;
+                let quantity = 1 + (rng >> 16) % 300;
+                match (rng >> 32) % 100 {
+                    0..45 => {
+                        let price = Price(100_00 - sign * (1 + distance));
+                        newest = exchange
+                            .submit_limit(side, price, quantity, TimeInForce::GTC)
+                            .order_id
+                            .0;
+                    }
+                    45..85 => {
+                        let recent = newest.saturating_sub((rng >> 40) % 500);
+                        black_box(exchange.cancel(OrderId(recent)));
+                    }
+                    _ => {
+                        let price = Price(100_00 + sign * distance);
+                        newest = exchange
+                            .submit_limit(side, price, quantity, TimeInForce::IOC)
+                            .order_id
+                            .0;
+                    }
+                }
+            }
+            exchange
+        });
+    });
+
+    group.finish();
+}
+
 #[cfg(feature = "event-log")]
 criterion_group!(
     benches,
@@ -326,6 +380,7 @@ criterion_group!(
     bench_replay,
     bench_event_apply,
     bench_multi_symbol,
+    bench_long_session,
 );
 
 #[cfg(not(feature = "event-log"))]
@@ -339,6 +394,7 @@ criterion_group!(
     bench_bbo_query,
     bench_depth_snapshot,
     bench_multi_symbol,
+    bench_long_session,
 );
 
 criterion_main!(benches);

@@ -954,7 +954,7 @@ hardware and build flags.
 ### Time Breakdown (Submit, No Match)
 
 ```
-submit_limit() ~155 ns:
+submit_limit() ~155 ns (v0.10.0, before order pages):
 ├── FxHashMap insert     ~30 ns   order storage
 ├── BTreeMap insert      ~30 ns   price level (O(log P))
 ├── VecDeque push         ~5 ns   FIFO queue
@@ -966,7 +966,7 @@ submit_limit() ~155 ns:
 ### Optimizations
 
 1. **O(1) cancel** — Tombstone-based, 350x faster than linear scan
-2. **FxHash** — Non-cryptographic hash for OrderId lookups (+25% vs std HashMap)
+2. **Order pages** — Order IDs come in sequence, so an ID is an index into fixed-size pages and needs no hash
 3. **Cached BBO** — Best bid/ask cached for O(1) access
 4. **Optional event logging** — disable `event-log` feature for max throughput
 
