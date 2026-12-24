@@ -281,16 +281,24 @@ fn standard_normal_cdf(x: f64) -> f64 {
         return 0.0;
     }
 
-    // Abramowitz and Stegun 7.1.26. Maximum absolute error is around 7.5e-8.
-    let sign = if x < 0.0 { -1.0 } else { 1.0 };
-    let z = x.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.327_591_1 * z);
-    let y = 1.0
-        - (((((1.061_405_429 * t - 1.453_152_027) * t + 1.421_413_741) * t - 0.284_496_736) * t
-            + 0.254_829_592)
-            * t
-            * (-z * z).exp());
-    0.5 * (1.0 + sign * y)
+    let z = x.abs();
+    let density = (-0.5 * z * z).exp() / (2.0 * std::f64::consts::PI).sqrt();
+    if z < 3.0 {
+        // Phi(z) - 1/2 = density * (z + z^3/3 + z^5/(3*5) + ...). All terms are positive.
+        let mut term = z;
+        let mut sum = z;
+        let mut k = 1.0;
+        while term > f64::EPSILON * 0.1 * sum {
+            k += 2.0;
+            term *= z * z / k;
+            sum += term;
+        }
+        return 0.5 + (density * sum).copysign(x);
+    }
+    // Continued fraction for the upper tail: density / (z + 1/(z + 2/(z + ...))).
+    let fraction = (1..=200).rev().fold(z, |acc, k| z + f64::from(k) / acc);
+    let tail = density / fraction;
+    if x < 0.0 { tail } else { 1.0 - tail }
 }
 
 fn inverse_standard_normal_cdf(p: f64) -> f64 {
@@ -777,13 +785,39 @@ mod tests {
         }
     }
 
+    /// Reference values from the C library `erfc`: Phi(x) = erfc(-x / sqrt(2)) / 2.
+    #[test]
+    fn standard_normal_cdf_matches_erfc() {
+        let cases = [
+            (-8.0, 6.22096057427182e-16),
+            (-6.0, 9.865876450377014e-10),
+            (-3.0, 0.0013498980316300957),
+            (-2.999, 0.0013543365337271066),
+            (-1.0, 0.15865525393145707),
+            (-0.1, 0.460172162722971),
+            (0.0, 0.5),
+            (0.5, 0.6914624612740131),
+            (1.0, 0.8413447460685429),
+            (2.999, 0.9986456634662729),
+            (3.0, 0.9986501019683699),
+            (6.0, 0.9999999990134123),
+        ];
+        for (x, want) in cases {
+            let got = standard_normal_cdf(x);
+            assert!(
+                (got - want).abs() <= 1e-12 * want,
+                "x={x}: got {got}, want {want}"
+            );
+        }
+    }
+
     /// One trial: no deflation, the probabilistic Sharpe ratio against zero,
     /// Phi(SR * sqrt(T - 1)) for normal returns. SR 0.1 on 101 returns gives Phi(1).
     #[test]
     fn deflated_sharpe_single_trial_is_psr_against_zero() {
         let dsr = deflated_sharpe(0.1, 1, 101, 0.0, 0.0, 3.0);
-        let normal_term = (1.0 + 0.5 * 0.01_f64).sqrt();
-        let want = standard_normal_cdf(0.1 * 10.0 / normal_term);
+        // Phi(1 / sqrt(1.005)), computed with the C library erfc.
+        let want = 0.8407413278013518;
         assert!((dsr - want).abs() < 1e-12, "got {dsr}, want {want}");
         assert!((0.0..=1.0).contains(&dsr));
     }

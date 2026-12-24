@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 - Corrected `deflated_sharpe` (Rust) and `py_deflated_sharpe` (Python) to follow Bailey and López de Prado (2014). **The signature changes:** both now also take the number of returns and the variance of the Sharpe ratios across the trials. With one trial the result is the probabilistic Sharpe ratio against zero, not the raw Sharpe ratio.
+- Improved the normal distribution used by `deflated_sharpe`: its error falls from about 1e-7 to below 1e-12.
 - Fixed modified orders losing their owner and failing self-trade prevention; trades from modification now update the last trade price and trigger stop orders.
 - Recorded owned limit submissions and self-trade policy changes as new event kinds so replay reproduces live trades. Existing ownerless logs still load unchanged. A log that contains the new kinds does not load in 0.19.3 or older. Exhaustive matches on `Event` must handle `SubmitLimitWithOwner` and `SetStpPolicy`.
 - Fixed an overflow in trailing stops when the price change does not fit in `i64`; the change now saturates.
