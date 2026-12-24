@@ -310,12 +310,12 @@ impl Exchange {
             // submitted and what actually traded. Under DecrementAndCancel
             // this equals the decremented quantity.
             let cancelled_qty = quantity - filled;
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (status, 0, cancelled_qty)
         } else if remaining == 0 {
             // Fully filled
             order.status = OrderStatus::Filled;
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (OrderStatus::Filled, 0, 0)
         } else if tif == TimeInForce::GTC {
             // Rest on book
@@ -336,7 +336,7 @@ impl Exchange {
             };
             // The stored order is finished: its remainder never rests.
             order.cancel();
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (status, 0, remaining)
         };
 

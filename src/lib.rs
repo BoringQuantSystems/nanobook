@@ -164,6 +164,7 @@ mod matching;
 pub mod multi_exchange;
 pub mod optimize;
 mod order;
+mod order_store;
 #[cfg(feature = "persistence")]
 pub mod persistence;
 #[cfg(feature = "portfolio")]
