@@ -318,7 +318,8 @@ fn bench_multi_symbol(c: &mut Criterion) {
 /// The other benchmarks use a new or an almost empty exchange. This one keeps
 /// the order and trade history of a whole session, so it shows costs that grow
 /// with history. 45 % of the steps rest an order, 40 % cancel a recent order
-/// and 15 % cross the spread.
+/// and 15 % send an IOC order. One IOC order in 50 has its limit inside the
+/// spread and does not trade.
 fn bench_long_session(c: &mut Criterion) {
     const STEPS: u64 = 200_000;
 
