@@ -5,7 +5,7 @@
 //! 2. At the same price, earlier orders match first (FIFO)
 //! 3. Trades execute at the resting order's price (price improvement for aggressor)
 
-use crate::{Order, OrderBook, OrderOwner, Price, Quantity, Side, Trade};
+use crate::{Order, OrderBook, OrderOwner, Price, Quantity, Side, Trade, TradeId};
 
 /// Self-trade prevention (STP) policy applied when the incoming and
 /// resting orders share the same [`OrderOwner`](crate::order::OrderOwner).
@@ -138,6 +138,9 @@ impl OrderBook {
     }
 
     /// Match an incoming order against all orders at a specific price level.
+    ///
+    /// The loop finds the level once and each resting order once. It borrows
+    /// the opposite side and the order store separately, so it can hold both.
     fn match_at_price(
         &mut self,
         incoming: &mut Order,
@@ -145,105 +148,88 @@ impl OrderBook {
         policy: StpPolicy,
         result: &mut MatchResult,
     ) {
+        let Self {
+            bids,
+            asks,
+            orders,
+            next_trade_id,
+            next_timestamp,
+            ..
+        } = self;
+        let opposite = match incoming.side {
+            Side::Buy => asks,
+            Side::Sell => bids,
+        };
+        let Some(level) = opposite.get_level_mut(price) else {
+            return;
+        };
+
         // Process orders at this price level until exhausted or incoming filled
         while incoming.remaining_quantity > 0 {
             // Get the front order at this price (skips tombstones)
-            let opposite = self.opposite_side_mut(incoming.side);
-            let resting_id = match opposite.get_level_mut(price).and_then(|l| l.front()) {
-                Some(id) => id,
-                _ => break, // Level exhausted or only tombstones left
+            let Some(resting_id) = level.front() else {
+                return; // Only tombstones left
             };
-
-            // Get the resting order's remaining quantity and owner
-            let (resting_remaining, resting_owner) = match self.get_order(resting_id) {
-                Some(o) => (o.remaining_quantity, o.owner),
-                None => {
-                    // Orphaned order ID in level — shouldn't happen, but handle gracefully
-                    self.opposite_side_mut(incoming.side)
-                        .get_level_mut(price)
-                        .map(|l| l.pop_front(0));
-                    continue;
-                }
+            let Some(resting) = orders.get_mut(resting_id) else {
+                // Orphaned order ID in level — shouldn't happen, but handle gracefully
+                level.pop_front(0);
+                continue;
             };
 
             // Self-trade prevention: only kicks in when both sides set a
             // non-None owner AND they compare equal AND policy != Off.
-            let stp_conflict = matches!(
-                (incoming.owner, resting_owner),
-                (Some(i), Some(r)) if i == r && policy != StpPolicy::Off
-            );
+            let stp_conflict = policy != StpPolicy::Off
+                && matches!((incoming.owner, resting.owner), (Some(i), Some(r)) if i == r);
 
             if stp_conflict {
-                match policy {
-                    StpPolicy::Off => unreachable!(),
-                    StpPolicy::CancelNewest => {
-                        // Cancel incoming remainder; leave resting intact.
-                        incoming.stp_decrement(incoming.remaining_quantity);
-                        result.stp_cancelled = true;
-                        return;
-                    }
-                    StpPolicy::CancelOldest => {
-                        // Cancel resting; incoming continues matching.
-                        self.cancel_order(resting_id);
-                        continue;
-                    }
+                let cancel_incoming = match policy {
+                    StpPolicy::Off => unreachable!("a conflict needs a policy"),
+                    // Cancel incoming remainder; leave resting intact.
+                    StpPolicy::CancelNewest => true,
+                    // Cancel resting; incoming continues matching.
+                    StpPolicy::CancelOldest => false,
+                    // Cancel the smaller order, or resting when both are equal.
                     StpPolicy::DecrementAndCancel => {
-                        if incoming.remaining_quantity < resting_remaining {
-                            // Smaller = incoming: cancel incoming, leave resting.
-                            incoming.stp_decrement(incoming.remaining_quantity);
-                            result.stp_cancelled = true;
-                            return;
-                        } else {
-                            // Smaller (or equal) = resting: cancel resting, continue.
-                            self.cancel_order(resting_id);
-                            continue;
-                        }
+                        incoming.remaining_quantity < resting.remaining_quantity
                     }
+                };
+                if cancel_incoming {
+                    incoming.stp_decrement(incoming.remaining_quantity);
+                    result.stp_cancelled = true;
+                    return;
                 }
+                let cancelled = resting.cancel();
+                level.pop_front(cancelled);
+            } else {
+                let fill_qty = incoming.remaining_quantity.min(resting.remaining_quantity);
+
+                result.trades.push(Trade::new(
+                    TradeId(*next_trade_id),
+                    price, // Trade at resting order's price
+                    fill_qty,
+                    incoming.id,
+                    resting_id,
+                    incoming.side,
+                    *next_timestamp,
+                ));
+                *next_trade_id += 1;
+                *next_timestamp += 1;
+
+                incoming.fill(fill_qty);
+                resting.fill(fill_qty);
+
+                if resting.remaining_quantity > 0 {
+                    // The incoming order is filled. Only the level's quantity drops.
+                    level.decrease_quantity(fill_qty);
+                    return;
+                }
+                level.pop_front(fill_qty);
             }
 
-            // Calculate fill quantity
-            let fill_qty = incoming.remaining_quantity.min(resting_remaining);
-
-            // Create the trade
-            let trade = Trade::new(
-                self.next_trade_id(),
-                price, // Trade at resting order's price
-                fill_qty,
-                incoming.id,
-                resting_id,
-                incoming.side,
-                self.next_timestamp(),
-            );
-            result.trades.push(trade);
-
-            // Update the incoming order
-            incoming.fill(fill_qty);
-
-            // Update the resting order
-            let resting_fully_filled = {
-                let resting = self
-                    .get_order_mut(resting_id)
-                    .expect("invariant: resting order exists in book");
-                resting.fill(fill_qty);
-                resting.remaining_quantity == 0
-            };
-
-            // Update the price level
-            let opposite = self.opposite_side_mut(incoming.side);
-            if resting_fully_filled {
-                // Remove the fully filled order from the level
-                if let Some(level) = opposite.get_level_mut(price) {
-                    level.pop_front(fill_qty);
-                    if level.is_empty() {
-                        opposite.remove_level(price);
-                    }
-                }
-            } else {
-                // Just decrease the level's quantity
-                if let Some(level) = opposite.get_level_mut(price) {
-                    level.decrease_quantity(fill_qty);
-                }
+            // The front order left the level. Drop the level with its last order.
+            if level.is_empty() {
+                opposite.remove_level(price);
+                return;
             }
         }
     }

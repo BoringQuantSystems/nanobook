@@ -373,21 +373,12 @@ impl Exchange {
             return CancelResult::success(qty);
         }
 
-        // Check if order exists in regular book
-        let order = match self.book.get_order(order_id) {
-            Some(o) => o,
-            None => return CancelResult::failure(CancelError::OrderNotFound),
-        };
-
-        // Check if order is active
-        if !order.is_active() {
-            return CancelResult::failure(CancelError::OrderNotActive);
-        }
-
-        // Cancel it
         match self.book.cancel_order(order_id) {
             Some(qty) => CancelResult::success(qty),
-            None => CancelResult::failure(CancelError::OrderNotActive),
+            None if self.book.contains_order(order_id) => {
+                CancelResult::failure(CancelError::OrderNotActive)
+            }
+            None => CancelResult::failure(CancelError::OrderNotFound),
         }
     }
 

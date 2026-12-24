@@ -41,17 +41,17 @@ use crate::OrderStatus;
 #[derive(Clone, Debug)]
 pub struct OrderBook {
     /// Buy orders, sorted by price descending (best = highest)
-    bids: PriceLevels,
+    pub(crate) bids: PriceLevels,
     /// Sell orders, sorted by price ascending (best = lowest)
-    asks: PriceLevels,
+    pub(crate) asks: PriceLevels,
     /// All orders indexed by ID (includes filled/cancelled for history)
     pub(crate) orders: OrderStore,
     /// Next order ID to assign
     next_order_id: u64,
     /// Next trade ID to assign
-    next_trade_id: u64,
+    pub(crate) next_trade_id: u64,
     /// Next timestamp to assign (monotonic counter)
-    next_timestamp: u64,
+    pub(crate) next_timestamp: u64,
 }
 
 impl OrderBook {
