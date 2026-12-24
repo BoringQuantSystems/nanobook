@@ -1,4 +1,4 @@
-use nanobook::{Event, Exchange, OrderId, Price, TrailMethod};
+use nanobook::{Event, Exchange, OrderId, OrderOwner, Price, TrailMethod};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -74,6 +74,28 @@ impl PyExchange {
         Ok(self
             .inner
             .submit_limit(side, Price(price), quantity, tif)
+            .into())
+    }
+
+    /// Submit a limit order with an owner tag for self-trade prevention.
+    #[pyo3(signature = (side, price, quantity, owner, tif="gtc"))]
+    fn submit_limit_with_owner(
+        &mut self,
+        side: &str,
+        price: i64,
+        quantity: u64,
+        owner: u32,
+        tif: &str,
+    ) -> PyResult<PySubmitResult> {
+        Ok(self
+            .inner
+            .submit_limit_with_owner(
+                parse_side(side)?,
+                Price(price),
+                quantity,
+                parse_tif(tif)?,
+                OrderOwner(owner),
+            )
             .into())
     }
 

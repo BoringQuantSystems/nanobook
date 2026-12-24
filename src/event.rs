@@ -10,6 +10,7 @@
 use crate::Exchange;
 use crate::stop::TrailMethod;
 use crate::{OrderId, Price, Quantity, Side, TimeInForce, Trade};
+use crate::{OrderOwner, StpPolicy};
 
 /// An event that can be applied to an exchange.
 ///
@@ -25,6 +26,16 @@ pub enum Event {
         quantity: Quantity,
         time_in_force: TimeInForce,
     },
+    /// Submit a limit order with an owner for self-trade prevention.
+    SubmitLimitWithOwner {
+        side: Side,
+        price: Price,
+        quantity: Quantity,
+        time_in_force: TimeInForce,
+        owner: OrderOwner,
+    },
+    /// Change the self-trade prevention policy for following orders.
+    SetStpPolicy { policy: StpPolicy },
     /// Submit a market order
     SubmitMarket { side: Side, quantity: Quantity },
     /// Cancel an order
@@ -182,8 +193,6 @@ impl Exchange {
         self.events.push(event.clone());
 
         // Apply using internal methods (no double recording).
-        // For SubmitLimit/SubmitMarket/Modify, we must also update last_trade_price
-        // and process stop triggers — matching what the public methods do.
         let trades = match event {
             Event::SubmitLimit {
                 side,
@@ -192,11 +201,29 @@ impl Exchange {
                 time_in_force,
             } => {
                 let result = self.submit_limit_internal(*side, *price, *quantity, *time_in_force);
-                if !result.trades.is_empty() {
-                    self.last_trade_price = Some(result.trades.last().unwrap().price);
-                    self.process_trade_triggers();
-                }
+                self.process_result_trades(&result.trades);
                 result.trades
+            }
+            Event::SubmitLimitWithOwner {
+                side,
+                price,
+                quantity,
+                time_in_force,
+                owner,
+            } => {
+                let result = self.submit_limit_internal_with_owner(
+                    *side,
+                    *price,
+                    *quantity,
+                    *time_in_force,
+                    Some(*owner),
+                );
+                self.process_result_trades(&result.trades);
+                result.trades
+            }
+            Event::SetStpPolicy { policy } => {
+                self.stp_policy = *policy;
+                Vec::new()
             }
             Event::SubmitMarket { side, quantity } => {
                 let price = match side {
@@ -204,10 +231,7 @@ impl Exchange {
                     Side::Sell => Price::MIN,
                 };
                 let result = self.submit_limit_internal(*side, price, *quantity, TimeInForce::IOC);
-                if !result.trades.is_empty() {
-                    self.last_trade_price = Some(result.trades.last().unwrap().price);
-                    self.process_trade_triggers();
-                }
+                self.process_result_trades(&result.trades);
                 result.trades
             }
             Event::Cancel { order_id } => {
@@ -220,10 +244,7 @@ impl Exchange {
                 new_quantity,
             } => {
                 let result = self.modify_internal(*order_id, *new_price, *new_quantity);
-                if !result.trades.is_empty() {
-                    self.last_trade_price = Some(result.trades.last().unwrap().price);
-                    self.process_trade_triggers();
-                }
+                self.process_result_trades(&result.trades);
                 result.trades
             }
             Event::SubmitStopMarket {

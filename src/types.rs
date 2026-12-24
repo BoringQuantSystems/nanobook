@@ -155,8 +155,25 @@ impl serde::Serialize for Symbol {
 #[cfg(feature = "serde")]
 impl<'de> serde::Deserialize<'de> for Symbol {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = <&str>::deserialize(deserializer)?;
-        Symbol::try_new(s).ok_or_else(|| serde::de::Error::custom("Symbol must be at most 8 bytes"))
+        struct SymbolVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SymbolVisitor {
+            type Value = Symbol;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a symbol of at most 8 bytes")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Symbol, E> {
+                Symbol::try_new(value).ok_or_else(|| E::custom("Symbol must be at most 8 bytes"))
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(self, value: &'_ str) -> Result<Symbol, E> {
+                self.visit_str(value)
+            }
+        }
+
+        deserializer.deserialize_str(SymbolVisitor)
     }
 }
 
