@@ -215,11 +215,15 @@ result = nanobook.backtest_weights(
         [("AAPL", 0.3), ("NVDA", 0.7)],
     ],
     price_schedule=[
-        [("AAPL", 185_00), ("MSFT", 370_00)],
-        [("AAPL", 190_00), ("MSFT", 380_00), ("NVDA", 600_00)],
+        [("AAPL", nanobook.BarPrices(185_00, 186_00, 184_00, 185_00)),
+         ("MSFT", nanobook.BarPrices(370_00, 372_00, 369_00, 370_00))],
+        [("AAPL", nanobook.BarPrices(190_00, 191_00, 189_00, 190_00)),
+         ("MSFT", nanobook.BarPrices(380_00, 382_00, 379_00, 380_00)),
+         ("NVDA", nanobook.BarPrices(600_00, 603_00, 598_00, 600_00))],
     ],
     initial_cash=1_000_000_00,  # $1M in cents
-    cost_bps=15,                # 15 bps round-trip
+    cost_model=nanobook.CostModel(commission_bps=15),
+    fill_policy=nanobook.FillPolicy.signal_bar_close(),
     stop_cfg={"trailing_stop_pct": 0.05},
 )
 
@@ -271,8 +275,8 @@ import numpy as np
 # Daily returns matrix (T × N)
 returns = np.random.randn(252, 5) * 0.01
 
-weights = nanobook.optimize_max_sharpe(returns, risk_free_rate=0.0)
-print(dict(zip(["A","B","C","D","E"], weights)))
+weights = nanobook.optimize_max_sharpe(returns, ["A", "B", "C", "D", "E"], risk_free=0.0)
+print(weights)
 ```
 
 ## Layer Examples
@@ -309,11 +313,12 @@ checks = risk.check_order("AAPL", "buy", 100, 185_00,
                           equity_cents=1_000_000_00,
                           positions=[("AAPL", 200)])
 
-# Execute through IBKR
+# Execute through IBKR. The last two calls need a running gateway
+# (port 4002 is the paper-trading gateway).
 broker = nanobook.IbkrBroker("127.0.0.1", 4002, client_id=1)
-broker.connect()
-oid = broker.submit_order("AAPL", "buy", 100, order_type="limit",
-                          limit_price_cents=185_00)
+# broker.connect()
+# oid = broker.submit_order("AAPL", "buy", 100, order_type="limit",
+#                           limit_price_cents=185_00)
 ```
 
 ### Rebalancer CLI

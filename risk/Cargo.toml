@@ -9,6 +9,9 @@ repository = "https://github.com/BoringQuantSystems/nanobook"
 homepage = "https://github.com/BoringQuantSystems/nanobook"
 documentation = "https://docs.rs/nanobook-risk"
 
+[lints]
+workspace = true
+
 [dependencies]
 nanobook = { version = "0.19", path = "..", features = ["serde"] }
 nanobook-broker = { version = "0.10.0", path = "../broker" }

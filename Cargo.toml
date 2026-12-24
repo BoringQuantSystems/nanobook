@@ -6,6 +6,16 @@ members = [".", "python", "rebalancer", "broker", "risk"]
 exclude = ["fuzz"]
 resolver = "2"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Our dollar.cents digit grouping convention (e.g. 100_00 = $100.00). Declared
+# here rather than as a crate-root attribute because every file under tests/ is
+# its own crate root, so an attribute in lib.rs cannot reach the integration
+# tests -- which is where most of these literals live.
+inconsistent_digit_grouping = "allow"
+
 [package]
 name = "nanobook"
 version = "0.19.3"
@@ -20,6 +30,9 @@ readme = "README.md"
 keywords = ["orderbook", "trading", "matching-engine", "risk-management", "formal-verification"]
 categories = ["simulation", "algorithms"]
 authors = ["Ricardo Frantz"]
+
+[lints]
+workspace = true
 
 [dependencies]
 rustc-hash = "2.1"  # FxHash - fast non-cryptographic hash

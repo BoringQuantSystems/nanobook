@@ -49,7 +49,7 @@ Trusted: the operator's own config files, environment, and API credentials.
   blocked (position, leverage, short, trade size, max orders per run), or an order with
   the wrong side, symbol or quantity; leak of API keys or secrets (to logs, audit files,
   error messages or the network); code execution from any untrusted input above.
-- High: memory unsafety (there is one `unsafe` block, in `src/types.rs`); the kill
+- High: memory unsafety (the workspace forbids unsafe code); the kill
   switch or a reconcile step that fails open; a hostile broker or network response that
   makes the rebalancer act on a wrong position or fill; the engine silently producing
   wrong fills, cash or holdings from valid input.
