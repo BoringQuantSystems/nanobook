@@ -428,18 +428,11 @@ pub fn atr_panel(
 ///
 /// This rewrite recomputes Welford per window, O(window) per step.
 fn rolling_std_pop(values: &[f64], period: usize) -> Vec<f64> {
-    let n = values.len();
-    let mut out = vec![f64::NAN; n];
-    if n < period || period == 0 {
-        return out;
-    }
-
+    let mut out = vec![f64::NAN; values.len()];
     let k = period as f64;
-    for i in (period - 1)..n {
-        let slice = &values[i + 1 - period..=i];
-        let (_mean, m2) = crate::stats::welford_mean_m2(slice);
-        out[i] = (m2 / k).max(0.0).sqrt();
-    }
+    crate::rolling::for_each_window(values, period, |end, _mean, m2| {
+        out[end] = (m2 / k).max(0.0).sqrt();
+    });
     out
 }
 

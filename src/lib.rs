@@ -171,6 +171,7 @@ pub mod persistence;
 pub mod portfolio;
 mod price_levels;
 mod result;
+mod rolling;
 #[cfg(feature = "scenarios")]
 pub mod scenarios;
 mod side;
