@@ -1,29 +1,92 @@
 //! PyO3 binding for the fast backtest bridge.
 
+use std::collections::HashMap;
+
 use nanobook::Symbol;
 use nanobook::backtest_bridge::{
     self, BacktestBridgeOptions, BacktestStopConfig, BarPrices, FillPolicy,
 };
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString};
 
 use crate::metrics::PyMetrics;
 use crate::portfolio::PyCostModel;
 use crate::types::parse_symbol;
 
-fn parse_symbol_schedule<T: Copy>(
-    schedule: &[Vec<(String, T)>],
-) -> PyResult<Vec<Vec<(Symbol, T)>>> {
+/// A symbol read straight from a Python string, without an owned copy.
+pub(crate) struct SymbolArg(Symbol);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for SymbolArg {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        let name = obj.cast::<PyString>()?;
+        Ok(Self(parse_symbol(name.to_str()?)?))
+    }
+}
+
+/// One list of `(symbol, value)` pairs for each period, as Python passes it.
+pub(crate) type ScheduleArg<T> = Vec<Vec<(SymbolArg, T)>>;
+
+fn unwrap_schedule<T, U>(schedule: ScheduleArg<T>, value: fn(T) -> U) -> Vec<Vec<(Symbol, U)>> {
     schedule
-        .iter()
+        .into_iter()
         .map(|period| {
             period
-                .iter()
-                .map(|(symbol, value)| Ok((parse_symbol(symbol)?, *value)))
-                .collect::<PyResult<Vec<_>>>()
+                .into_iter()
+                .map(|(symbol, item)| (symbol.0, value(item)))
+                .collect()
         })
         .collect()
+}
+
+fn parse_symbol_schedule(schedule: ScheduleArg<f64>) -> Vec<Vec<(Symbol, f64)>> {
+    unwrap_schedule(schedule, |value| value)
+}
+
+fn parse_bar_prices_schedule(schedule: ScheduleArg<PyBarPrices>) -> Vec<Vec<(Symbol, BarPrices)>> {
+    unwrap_schedule(schedule, |bar| bar.inner)
+}
+
+/// Converts per-period `(symbol, value)` rows to Python lists of tuples.
+///
+/// Each symbol becomes one Python string that all of its rows share. Rows
+/// usually repeat the symbols of the row before, so the same column is tried
+/// before the map.
+fn symbol_rows<'py>(
+    py: Python<'py>,
+    rows: Vec<Vec<(Symbol, f64)>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let mut names: HashMap<Symbol, Bound<'py, PyString>> = HashMap::new();
+    let mut columns: Vec<(Symbol, Bound<'py, PyString>)> = Vec::new();
+    let mut converted = Vec::with_capacity(rows.len());
+    for row in rows {
+        columns.truncate(row.len());
+        for (column, (symbol, _)) in row.iter().enumerate() {
+            if columns
+                .get(column)
+                .is_some_and(|(known, _)| known == symbol)
+            {
+                continue;
+            }
+            let name = names
+                .entry(*symbol)
+                .or_insert_with(|| PyString::new(py, symbol.as_str()))
+                .clone();
+            match columns.get_mut(column) {
+                Some(slot) => *slot = (*symbol, name),
+                None => columns.push((*symbol, name)),
+            }
+        }
+        let pairs = columns
+            .iter()
+            .zip(row)
+            .map(|((_, name), (_, value))| (name, value));
+        converted.push(PyList::new(py, pairs)?);
+    }
+    PyList::new(py, converted)
 }
 
 #[pyclass(name = "BarPrices", from_py_object)]
@@ -114,20 +177,6 @@ impl PyFillPolicy {
     }
 }
 
-fn parse_bar_prices_schedule(
-    schedule: &[Vec<(String, PyBarPrices)>],
-) -> PyResult<Vec<Vec<(Symbol, BarPrices)>>> {
-    schedule
-        .iter()
-        .map(|period| {
-            period
-                .iter()
-                .map(|(symbol, bp)| Ok((parse_symbol(symbol)?, bp.inner)))
-                .collect::<PyResult<Vec<_>>>()
-        })
-        .collect()
-}
-
 /// Simulate portfolio returns from a pre-computed weight schedule.
 ///
 /// Python computes weights (factors, signals), Rust simulates the execution loop.
@@ -213,8 +262,8 @@ fn parse_bar_prices_schedule(
 #[allow(clippy::too_many_arguments)]
 pub fn backtest_weights(
     py: Python<'_>,
-    weight_schedule: Vec<Vec<(String, f64)>>,
-    price_schedule: Vec<Vec<(String, PyBarPrices)>>,
+    weight_schedule: ScheduleArg<f64>,
+    price_schedule: ScheduleArg<PyBarPrices>,
     initial_cash: i64,
     cost_model: PyCostModel,
     fill_policy: PyFillPolicy,
@@ -231,16 +280,13 @@ pub fn backtest_weights(
     max_traded_value_per_month: Option<i64>,
     period_day_ordinal: Option<Vec<i64>>,
     period_month_ordinal: Option<Vec<i64>>,
-    fill_schedule: Option<Vec<Vec<(String, PyBarPrices)>>>,
+    fill_schedule: Option<ScheduleArg<PyBarPrices>>,
     record_executions: bool,
 ) -> PyResult<Py<PyAny>> {
     // Convert Python types to Rust types.
-    let rust_weights = parse_symbol_schedule(&weight_schedule)?;
-    let rust_prices = parse_bar_prices_schedule(&price_schedule)?;
-    let rust_fill = match fill_schedule {
-        Some(schedule) => Some(parse_bar_prices_schedule(&schedule)?),
-        None => None,
-    };
+    let rust_weights = parse_symbol_schedule(weight_schedule);
+    let rust_prices = parse_bar_prices_schedule(price_schedule);
+    let rust_fill = fill_schedule.map(parse_bar_prices_schedule);
 
     if let Some(step) = quantity_step
         && step <= 0
@@ -278,30 +324,30 @@ pub fn backtest_weights(
         )));
     }
     if let Some(days) = &period_day_ordinal
-        && days.len() != weight_schedule.len()
+        && days.len() != rust_weights.len()
     {
         return Err(PyValueError::new_err(format!(
             "period_day_ordinal length ({}) must match weight_schedule length ({})",
             days.len(),
-            weight_schedule.len()
+            rust_weights.len()
         )));
     }
     if let Some(months) = &period_month_ordinal
-        && months.len() != weight_schedule.len()
+        && months.len() != rust_weights.len()
     {
         return Err(PyValueError::new_err(format!(
             "period_month_ordinal length ({}) must match weight_schedule length ({})",
             months.len(),
-            weight_schedule.len()
+            rust_weights.len()
         )));
     }
     if let Some(fill) = &rust_fill
-        && fill.len() != weight_schedule.len()
+        && fill.len() != rust_weights.len()
     {
         return Err(PyValueError::new_err(format!(
             "fill_schedule length ({}) must match weight_schedule length ({})",
             fill.len(),
-            weight_schedule.len()
+            rust_weights.len()
         )));
     }
 
@@ -347,32 +393,35 @@ pub fn backtest_weights(
         let records = PyList::empty(py);
         for execution in executions {
             let item = PyDict::new(py);
-            item.set_item("sequence", execution.sequence)?;
-            item.set_item("period_index", execution.period_index)?;
+            item.set_item(intern!(py, "sequence"), execution.sequence)?;
+            item.set_item(intern!(py, "period_index"), execution.period_index)?;
             item.set_item(
-                "kind",
+                intern!(py, "kind"),
                 match execution.kind {
                     nanobook::portfolio::ExecutionKind::Rebalance => "Rebalance",
                     nanobook::portfolio::ExecutionKind::StopExit => "StopExit",
                 },
             )?;
-            item.set_item("symbol", execution.symbol.to_string())?;
-            item.set_item("quantity", execution.quantity.raw())?;
+            item.set_item(intern!(py, "symbol"), execution.symbol.to_string())?;
+            item.set_item(intern!(py, "quantity"), execution.quantity.raw())?;
             item.set_item(
-                "side",
+                intern!(py, "side"),
                 if execution.quantity.is_positive() {
                     "buy"
                 } else {
                     "sell"
                 },
             )?;
-            item.set_item("price", execution.price)?;
-            item.set_item("reference_price", execution.reference_price)?;
-            item.set_item("notional", execution.notional)?;
-            item.set_item("reference_notional", execution.reference_notional)?;
-            item.set_item("cost", execution.cost)?;
-            item.set_item("cash_delta", execution.cash_delta)?;
-            item.set_item("cash_after", execution.cash_after)?;
+            item.set_item(intern!(py, "price"), execution.price)?;
+            item.set_item(intern!(py, "reference_price"), execution.reference_price)?;
+            item.set_item(intern!(py, "notional"), execution.notional)?;
+            item.set_item(
+                intern!(py, "reference_notional"),
+                execution.reference_notional,
+            )?;
+            item.set_item(intern!(py, "cost"), execution.cost)?;
+            item.set_item(intern!(py, "cash_delta"), execution.cash_delta)?;
+            item.set_item(intern!(py, "cash_after"), execution.cash_after)?;
             records.append(item)?;
         }
         dict.set_item("executions", records)?;
@@ -385,29 +434,9 @@ pub fn backtest_weights(
     dict.set_item("metrics", result.metrics.map(PyMetrics::from))?;
     dict.set_item("skipped_rebalances", result.skipped_rebalances)?;
 
-    let holdings: Vec<Vec<(String, f64)>> = result
-        .holdings
-        .into_iter()
-        .map(|period| {
-            period
-                .into_iter()
-                .map(|(s, w)| (s.to_string(), w))
-                .collect()
-        })
-        .collect();
-    dict.set_item("holdings", holdings)?;
+    dict.set_item("holdings", symbol_rows(py, result.holdings)?)?;
 
-    let symbol_returns: Vec<Vec<(String, f64)>> = result
-        .symbol_returns
-        .into_iter()
-        .map(|period| {
-            period
-                .into_iter()
-                .map(|(s, r)| (s.to_string(), r))
-                .collect()
-        })
-        .collect();
-    dict.set_item("symbol_returns", symbol_returns)?;
+    dict.set_item("symbol_returns", symbol_rows(py, result.symbol_returns)?)?;
 
     let stop_events = PyList::empty(py);
     for ev in result.stop_events {
@@ -428,38 +457,21 @@ pub fn backtest_weights(
 #[pyfunction]
 pub fn py_decompose_backtest(
     py: Python<'_>,
-    weight_schedule: Vec<Vec<(String, f64)>>,
-    return_schedule: Vec<Vec<(String, f64)>>,
+    weight_schedule: ScheduleArg<f64>,
+    return_schedule: ScheduleArg<f64>,
 ) -> PyResult<Py<PyAny>> {
-    let rust_weights = parse_symbol_schedule(&weight_schedule)?;
-    let rust_returns = parse_symbol_schedule(&return_schedule)?;
+    let rust_weights = parse_symbol_schedule(weight_schedule);
+    let rust_returns = parse_symbol_schedule(return_schedule);
 
     let result = py.detach(|| backtest_bridge::decompose_backtest(&rust_weights, &rust_returns));
     let dict = PyDict::new(py);
 
-    let contributions: Vec<Vec<(String, f64)>> = result
-        .contributions
-        .into_iter()
-        .map(|period| {
-            period
-                .into_iter()
-                .map(|(s, v)| (s.to_string(), v))
-                .collect()
-        })
-        .collect();
-    dict.set_item("contributions", contributions)?;
+    dict.set_item("contributions", symbol_rows(py, result.contributions)?)?;
 
-    let cumulative_contributions: Vec<Vec<(String, f64)>> = result
-        .cumulative_contributions
-        .into_iter()
-        .map(|period| {
-            period
-                .into_iter()
-                .map(|(s, v)| (s.to_string(), v))
-                .collect()
-        })
-        .collect();
-    dict.set_item("cumulative_contributions", cumulative_contributions)?;
+    dict.set_item(
+        "cumulative_contributions",
+        symbol_rows(py, result.cumulative_contributions)?,
+    )?;
 
     let trades = PyList::empty(py);
     for trade in result.trades {
@@ -499,17 +511,17 @@ pub fn py_tear_sheet(
         .get_item("equity_curve")?
         .ok_or_else(|| PyValueError::new_err("backtest_result missing equity_curve"))?
         .extract()?;
-    let holdings_raw: Vec<Vec<(String, f64)>> = backtest_result
+    let holdings_raw: ScheduleArg<f64> = backtest_result
         .get_item("holdings")?
         .ok_or_else(|| PyValueError::new_err("backtest_result missing holdings"))?
         .extract()?;
-    let symbol_returns_raw: Vec<Vec<(String, f64)>> = backtest_result
+    let symbol_returns_raw: ScheduleArg<f64> = backtest_result
         .get_item("symbol_returns")?
         .ok_or_else(|| PyValueError::new_err("backtest_result missing symbol_returns"))?
         .extract()?;
 
-    let holdings = parse_symbol_schedule(&holdings_raw)?;
-    let symbol_returns = parse_symbol_schedule(&symbol_returns_raw)?;
+    let holdings = parse_symbol_schedule(holdings_raw);
+    let symbol_returns = parse_symbol_schedule(symbol_returns_raw);
 
     let result = backtest_bridge::BacktestBridgeResult {
         initial_cash: backtest_result
@@ -582,8 +594,8 @@ pub fn py_tear_sheet(
 #[allow(clippy::too_many_arguments)]
 pub fn py_backtest_weights(
     py: Python<'_>,
-    weight_schedule: Vec<Vec<(String, f64)>>,
-    price_schedule: Vec<Vec<(String, PyBarPrices)>>,
+    weight_schedule: ScheduleArg<f64>,
+    price_schedule: ScheduleArg<PyBarPrices>,
     initial_cash: i64,
     cost_model: PyCostModel,
     fill_policy: PyFillPolicy,
@@ -600,7 +612,7 @@ pub fn py_backtest_weights(
     max_traded_value_per_month: Option<i64>,
     period_day_ordinal: Option<Vec<i64>>,
     period_month_ordinal: Option<Vec<i64>>,
-    fill_schedule: Option<Vec<Vec<(String, PyBarPrices)>>>,
+    fill_schedule: Option<ScheduleArg<PyBarPrices>>,
     record_executions: bool,
 ) -> PyResult<Py<PyAny>> {
     backtest_weights(
