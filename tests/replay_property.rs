@@ -1,6 +1,8 @@
 #![cfg(feature = "event-log")]
 
-use nanobook::{Exchange, Order, OrderId, OrderOwner, Price, Side, StpPolicy, TimeInForce};
+use nanobook::{
+    Exchange, Order, OrderId, OrderOwner, Price, Side, StpPolicy, TimeInForce, TrailMethod,
+};
 use proptest::prelude::*;
 
 fn resting(exchange: &Exchange, side: Side) -> Vec<Order> {
@@ -24,13 +26,20 @@ proptest! {
             let side = if side_bit & 1 == 0 { Side::Buy } else { Side::Sell };
             let price = Price(95 + i64::from(price_bit % 11));
             let qty = 1 + u64::from(qty_bit % 5);
-            match action % 8 {
+            match action % 14 {
                 0 => ids.push(live.submit_limit(side, price, qty, TimeInForce::GTC).order_id),
-                1 | 2 => ids.push(live.submit_limit_with_owner(side, price, qty, TimeInForce::GTC, OrderOwner(u32::from(action % 3))).order_id),
-                3 if !ids.is_empty() => { live.cancel(ids[usize::from(qty_bit) % ids.len()]); },
-                4 if !ids.is_empty() => { live.modify(ids[usize::from(qty_bit) % ids.len()], price, qty); },
-                5 => { live.submit_stop_market(side, price, qty); },
-                6 => { live.submit_stop_limit(side, price, price, qty, TimeInForce::GTC); },
+                1 => ids.push(live.submit_limit_with_owner(side, price, qty, TimeInForce::GTC, OrderOwner(u32::from(qty_bit % 3))).order_id),
+                2 => ids.push(live.submit_limit(side, price, qty, TimeInForce::IOC).order_id),
+                3 => ids.push(live.submit_limit_with_owner(side, price, qty, TimeInForce::IOC, OrderOwner(u32::from(qty_bit % 3))).order_id),
+                4 => ids.push(live.submit_limit(side, price, qty, TimeInForce::FOK).order_id),
+                5 => ids.push(live.submit_limit_with_owner(side, price, qty, TimeInForce::FOK, OrderOwner(u32::from(qty_bit % 3))).order_id),
+                6 => ids.push(live.submit_market(side, qty).order_id),
+                7 if !ids.is_empty() => { live.cancel(ids[usize::from(qty_bit) % ids.len()]); },
+                8 if !ids.is_empty() => { live.modify(ids[usize::from(qty_bit) % ids.len()], price, qty); },
+                9 => { live.submit_stop_market(side, price, qty); },
+                10 => { live.submit_stop_limit(side, price, price, qty, TimeInForce::GTC); },
+                11 => { live.submit_trailing_stop_market(side, price, qty, TrailMethod::Fixed(2)); },
+                12 => { live.submit_trailing_stop_limit(side, price, price, qty, TimeInForce::GTC, TrailMethod::Fixed(2)); },
                 _ => live.set_stp_policy(match price_bit % 4 {
                     0 => StpPolicy::Off,
                     1 => StpPolicy::CancelNewest,
