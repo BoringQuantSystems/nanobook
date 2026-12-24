@@ -25,6 +25,11 @@ const PAGE_BITS: u32 = 10;
 /// the sequence is normal. A longer jump is a caller-chosen ID.
 const MAX_PAGE_JUMP: usize = 256;
 
+/// A cleanup keeps at most one page table entry for each `ORDERS_PER_ENTRY`
+/// orders in the table, rounded up. So the length of the table depends on the
+/// orders left, not on the number of orders that a session ever sent.
+const ORDERS_PER_ENTRY: usize = 64;
+
 /// A run of `PAGE_LEN` consecutive IDs. The vector ends at the last used slot.
 type Page = Vec<Option<Order>>;
 
@@ -42,21 +47,13 @@ pub(crate) struct OrderStore {
 /// The orders whose ID is `PAGE_LEN` or more.
 #[derive(Clone, Debug, Default)]
 struct Later {
-    /// Entry 0 starts at ID `PAGE_LEN`.
+    /// Number of leading pages that a cleanup removed. Entry 0 of `pages`
+    /// starts at ID `(1 + removed) * PAGE_LEN`.
+    removed: u64,
     pages: Vec<Page>,
-    /// Orders whose ID was beyond the reach of the page table at insertion.
+    /// Orders whose ID was out of reach of the page table at insertion: far
+    /// beyond its end, or in a removed page.
     sparse: FxHashMap<OrderId, Order>,
-}
-
-/// Splits an ID of `PAGE_LEN` or more into its entry in the page table and its
-/// slot in that page.
-#[inline]
-fn split(id: OrderId) -> (usize, usize) {
-    debug_assert!(id.0 >= PAGE_LEN as u64);
-    // A page number beyond `usize` is out of reach of the page table.
-    let page = usize::try_from((id.0 >> PAGE_BITS) - 1).unwrap_or(usize::MAX);
-    let slot = (id.0 & (PAGE_LEN as u64 - 1)) as usize;
-    (page, slot)
 }
 
 /// Stores `order` in `slot` and returns true if the slot was free.
@@ -88,9 +85,21 @@ fn retain_in(page: &mut Page, mut keep: impl FnMut(&Order) -> bool) -> usize {
 }
 
 impl Later {
+    /// Splits an ID of `PAGE_LEN` or more into its entry in `pages` and its
+    /// slot in that page.
+    #[inline]
+    fn split(&self, id: OrderId) -> (usize, usize) {
+        debug_assert!(id.0 >= PAGE_LEN as u64);
+        // For a removed page the subtraction wraps to a number far beyond the
+        // end of the table, so the caller looks in `sparse`.
+        let page = ((id.0 >> PAGE_BITS) - 1).wrapping_sub(self.removed);
+        let slot = (id.0 & (PAGE_LEN as u64 - 1)) as usize;
+        (usize::try_from(page).unwrap_or(usize::MAX), slot)
+    }
+
     #[inline]
     fn get(&self, id: OrderId) -> Option<&Order> {
-        let (page, slot) = split(id);
+        let (page, slot) = self.split(id);
         match self.pages.get(page).and_then(|p| p.get(slot)) {
             Some(Some(order)) => Some(order),
             _ if self.sparse.is_empty() => None,
@@ -100,7 +109,7 @@ impl Later {
 
     #[inline]
     fn get_mut(&mut self, id: OrderId) -> Option<&mut Order> {
-        let (page, slot) = split(id);
+        let (page, slot) = self.split(id);
         match self.pages.get_mut(page).and_then(|p| p.get_mut(slot)) {
             Some(Some(order)) => Some(order),
             _ if self.sparse.is_empty() => None,
@@ -120,7 +129,7 @@ impl Later {
             return false;
         }
 
-        let (page, slot) = split(id);
+        let (page, slot) = self.split(id);
         if page >= self.pages.len() {
             if page - self.pages.len() >= MAX_PAGE_JUMP {
                 return self.sparse.insert(id, order).is_none();
@@ -133,6 +142,21 @@ impl Later {
             page.reserve_exact(PAGE_LEN);
         }
         put(page, slot, order)
+    }
+
+    /// Removes the oldest pages while the table is too long for the `paged`
+    /// orders in it. The orders of a removed page go to `sparse`.
+    fn shorten(&mut self, mut paged: usize) {
+        let mut removed = 0;
+        while self.pages.len() - removed > paged.div_ceil(ORDERS_PER_ENTRY) {
+            for order in self.pages[removed].drain(..).flatten() {
+                self.sparse.insert(order.id, order);
+                paged -= 1;
+            }
+            removed += 1;
+        }
+        self.pages.drain(..removed);
+        self.removed += removed as u64;
     }
 }
 
@@ -187,11 +211,14 @@ impl OrderStore {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&Order) -> bool) {
         self.len = retain_in(&mut self.first, &mut keep);
         if let Some(later) = &mut self.later {
+            let mut paged = 0;
             for page in &mut later.pages {
-                self.len += retain_in(page, &mut keep);
+                paged += retain_in(page, &mut keep);
             }
+            self.len += paged;
             later.sparse.retain(|_, order| keep(order));
             self.len += later.sparse.len();
+            later.shorten(paged);
         }
     }
 }
@@ -255,7 +282,57 @@ mod tests {
         assert_eq!(store.len(), 1);
         assert_eq!(store.first.capacity(), 0);
         assert_eq!(store.get(OrderId(kept)), Some(&order(kept, kept)));
-        assert_eq!(later(&store).pages[1].capacity(), 0);
+        // The order left its page, because the empty pages after it must go too.
+        assert!(later(&store).pages.is_empty());
+        assert_eq!(later(&store).sparse.len(), 1);
+    }
+
+    #[test]
+    fn repeated_cleanup_keeps_the_page_table_short() {
+        // Two old orders stay active for the whole session, one of them alone in
+        // a later page. The newest order also stays active at each cleanup.
+        let old = [PAGE_LEN as u64 + 3, 5 * PAGE_LEN as u64];
+        let mut store = OrderStore::default();
+        for id in 1..=100 * PAGE_LEN as u64 {
+            store.insert(order(id, id));
+            if id % 700 == 0 {
+                store.retain(|o| o.id.0 == id || old.contains(&o.id.0));
+                let pages = store.later.as_ref().map_or(0, |l| l.pages.len());
+                assert!(pages <= 1, "{pages} pages after order {id}");
+                for id in old.into_iter().chain([id]).filter(|&o| o <= id) {
+                    assert_eq!(store.get(OrderId(id)), Some(&order(id, id)));
+                }
+            }
+        }
+        store.retain(|o| old.contains(&o.id.0));
+        assert_eq!(store.len(), 2);
+
+        // An ID in a removed page is still usable.
+        store.insert(order(PAGE_LEN as u64, 5));
+        assert_eq!(
+            store.get(OrderId(PAGE_LEN as u64)),
+            Some(&order(PAGE_LEN as u64, 5))
+        );
+        assert_eq!(store.len(), 3);
+    }
+
+    /// The same guarantee through the public call that a long session uses.
+    #[test]
+    fn clear_order_history_gives_the_memory_back() {
+        let mut exchange = crate::Exchange::new();
+        for _ in 0..20 {
+            for _ in 0..2 * PAGE_LEN {
+                // Nothing rests on the other side, so each IOC order ends at once.
+                exchange.submit_limit(Side::Buy, Price(100), 1, TimeInForce::IOC);
+            }
+            assert_eq!(exchange.clear_order_history(), 2 * PAGE_LEN);
+            let store = &exchange.book.orders;
+            assert_eq!(store.len(), 0);
+            assert_eq!(store.first.capacity(), 0);
+            assert!(later(store).pages.is_empty());
+        }
+        let result = exchange.submit_limit(Side::Buy, Price(100), 1, TimeInForce::GTC);
+        assert!(exchange.get_order(result.order_id).is_some());
     }
 
     proptest! {
