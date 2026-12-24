@@ -340,3 +340,18 @@ def test_cost_model_min_fee():
     model = nanobook.CostModel(commission_bps=0.0, slippage_bps=0.0, min_commission=100)
     assert model.compute_cost(1000) == 100
     assert model.compute_cost(1000000) == 100
+
+def test_event_rejects_invalid_state() -> None:
+    with pytest.raises(ValueError):
+        nanobook.Event("not-json")
+
+def test_owned_event_survives_pickling() -> None:
+    import pickle
+
+    ex = nanobook.Exchange()
+    ex.submit_limit_with_owner("buy", 10000, 2, 7)
+    event = ex.events()[0]
+    assert event.kind == "submit_limit_with_owner"
+    restored = pickle.loads(pickle.dumps(event))
+    assert restored.kind == event.kind
+    assert restored.__getstate__() == event.__getstate__()

@@ -98,6 +98,8 @@ let result = exchange.cancel(order_id);  // CancelResult { success, cancelled_qu
 let result = exchange.modify(order_id, Price(101_00), 200);
 ```
 
+Submit, modify and `apply` results hold the direct trades of the order. Fills of stop orders that these trades trigger are in `exchange.trades()`.
+
 ### Queries
 
 ```rust
@@ -263,7 +265,7 @@ let replayed = Exchange::replay(&events);
 assert_eq!(exchange.best_bid_ask(), replayed.best_bid_ask());
 ```
 
-Event types: `SubmitLimit`, `SubmitMarket`, `Cancel`, `Modify`, `SubmitStopMarket`, `SubmitStopLimit`, `SubmitTrailingStopMarket`, `SubmitTrailingStopLimit`.
+Event types: `SubmitLimit`, `SubmitLimitWithOwner`, `SetStpPolicy`, `SubmitMarket`, `Cancel`, `Modify`, `SubmitStopMarket`, `SubmitStopLimit`, `SubmitTrailingStopMarket`, `SubmitTrailingStopLimit`. Owned submissions and policy changes are recorded explicitly, so replay needs no policy from the caller. Older logs without these kinds still load and replay as before. A log that contains them needs nanobook 0.20.0 or newer to load.
 
 Disable for max performance:
 

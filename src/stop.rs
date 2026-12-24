@@ -247,7 +247,7 @@ impl StopBook {
     pub fn update_trailing_stops(&mut self, trade_price: Price) {
         // Update price change history for ATR
         if let Some(prev) = self.last_price {
-            let change = (trade_price.0 - prev.0).abs();
+            let change = trade_price.0.saturating_sub(prev.0).saturating_abs();
             self.price_changes.push(change);
             // Cap history to prevent unbounded growth
             if self.price_changes.len() > Self::MAX_PRICE_HISTORY {
@@ -300,8 +300,8 @@ impl StopBook {
 
             // Compute new stop price
             let new_stop = match side {
-                Side::Sell => Price(new_watermark.0 - offset),
-                Side::Buy => Price(new_watermark.0 + offset),
+                Side::Sell => Price(new_watermark.0.saturating_sub(offset)),
+                Side::Buy => Price(new_watermark.0.saturating_add(offset)),
             };
 
             let old_stop = order.stop_price;
@@ -365,7 +365,8 @@ impl StopBook {
         } else {
             &self.price_changes
         };
-        let sma_abs_change = window.iter().sum::<i64>() as f64 / window.len() as f64;
+        let total: i128 = window.iter().map(|&change| i128::from(change)).sum();
+        let sma_abs_change = total as f64 / window.len() as f64;
         (sma_abs_change * multiplier) as i64
     }
 
@@ -861,5 +862,19 @@ mod tests {
         book.clear_history();
         // Only pending trailing stops remain in trailing_ids
         assert_eq!(book.trailing_ids.len(), 1);
+    }
+
+    #[test]
+    fn trailing_stops_accept_extreme_price_changes() {
+        let mut book = StopBook::new();
+        let method = TrailMethod::SmaAbsChange {
+            multiplier: 1.0,
+            period: 3,
+        };
+        book.insert(make_trailing_stop(1, Side::Sell, 0, 10, 1, method));
+        for price in [1, i64::MIN + 1, i64::MAX, i64::MIN + 1] {
+            book.update_trailing_stops(Price(price));
+        }
+        assert_eq!(book.price_changes, [i64::MAX; 3]);
     }
 }

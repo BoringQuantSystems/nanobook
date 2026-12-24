@@ -1,0 +1,9 @@
+{"SubmitLimit":{"side":"Sell","price":100,"quantity":2,"time_in_force":"GTC"}}
+{"SubmitMarket":{"side":"Buy","quantity":1}}
+{"SubmitLimit":{"side":"Buy","price":90,"quantity":1,"time_in_force":"GTC"}}
+{"Modify":{"order_id":3,"new_price":91,"new_quantity":1}}
+{"Cancel":{"order_id":4}}
+{"SubmitStopMarket":{"side":"Buy","stop_price":110,"quantity":1}}
+{"SubmitStopLimit":{"side":"Sell","stop_price":80,"limit_price":79,"quantity":1,"time_in_force":"GTC"}}
+{"SubmitTrailingStopMarket":{"side":"Buy","stop_price":120,"quantity":1,"trail_method":{"Fixed":5}}}
+{"SubmitTrailingStopLimit":{"side":"Sell","stop_price":70,"limit_price":69,"quantity":1,"time_in_force":"GTC","trail_method":{"Fixed":5}}}

@@ -1,0 +1,2 @@
+# The round-trip test compares this file byte for byte.
+tests/fixtures/legacy_events.jsonl -text
