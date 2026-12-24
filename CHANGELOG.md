@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-- Made the order book, the backtest engine and the rolling metrics faster, with the same results. Order IDs now index pages of orders in place of a hash table, the backtest indexes its prices once per bar, and rolling windows are computed eight at a time. The largest gains are in long sessions and in backtests with many symbols. On the measured machine, a small rebalance through the order book became 5 % slower and `compute_metrics` on 100 returns 3 % slower.
+- Made the order book, the backtest engine and the rolling metrics faster, with the same results. An order ID now is an index into pages of orders, with a hash map only for IDs out of their reach, the backtest indexes its prices once per bar, and rolling windows are computed eight at a time. The largest gains are in long sessions and in backtests with many symbols. On the measured machine, a small rebalance through the order book became 5 % slower and `compute_metrics` on 100 returns 3 % slower.
 - Corrected `deflated_sharpe` (Rust) and `py_deflated_sharpe` (Python) to follow Bailey and López de Prado (2014). **The signature changes:** both now also take the number of returns and the variance of the Sharpe ratios across the trials. With one trial the result is the probabilistic Sharpe ratio against zero, not the raw Sharpe ratio.
 - Improved the normal distribution used by `deflated_sharpe`: its error falls from about 1e-7 to below 1e-12.
 - Fixed modified orders losing their owner and failing self-trade prevention; trades from modification now update the last trade price and trigger stop orders.

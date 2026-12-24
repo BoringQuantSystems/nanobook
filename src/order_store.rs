@@ -149,13 +149,22 @@ impl Later {
     fn shorten(&mut self, mut paged: usize) {
         let mut removed = 0;
         while self.pages.len() - removed > paged.div_ceil(ORDERS_PER_ENTRY) {
-            for order in self.pages[removed].drain(..).flatten() {
-                self.sparse.insert(order.id, order);
-                paged -= 1;
+            // The key comes from the slot, not from `order.id`: a caller can
+            // change that field, and the price queue still holds the old ID.
+            let start = (1 + self.removed + removed as u64) << PAGE_BITS;
+            for (id, slot) in (start..).zip(self.pages[removed].drain(..)) {
+                if let Some(order) = slot {
+                    self.sparse.insert(OrderId(id), order);
+                    paged -= 1;
+                }
             }
             removed += 1;
         }
+        if removed == 0 {
+            return;
+        }
         self.pages.drain(..removed);
+        self.pages.shrink_to_fit();
         self.removed += removed as u64;
     }
 }
@@ -316,7 +325,19 @@ mod tests {
         assert_eq!(store.len(), 3);
     }
 
-    /// The same guarantee through the public call that a long session uses.
+    #[test]
+    fn cleanup_keeps_the_id_under_which_an_order_was_stored() {
+        let mut book = crate::OrderBook::new();
+        let (first, last) = (PAGE_LEN as u64, 2 * PAGE_LEN as u64);
+        book.add_order(order(first, 10));
+        book.add_order(order(last, 10));
+        book.get_order_mut(OrderId(first)).unwrap().id = OrderId(99);
+        book.clear_history();
+        assert_eq!(book.cancel_order(OrderId(first)), Some(10));
+        assert_eq!(book.cancel_order(OrderId(last)), Some(10));
+    }
+
+    /// The page table stays short through the public call that a long session uses.
     #[test]
     fn clear_order_history_gives_the_memory_back() {
         let mut exchange = crate::Exchange::new();
@@ -329,7 +350,7 @@ mod tests {
             let store = &exchange.book.orders;
             assert_eq!(store.len(), 0);
             assert_eq!(store.first.capacity(), 0);
-            assert!(later(store).pages.is_empty());
+            assert_eq!(later(store).pages.capacity(), 0);
         }
         let result = exchange.submit_limit(Side::Buy, Price(100), 1, TimeInForce::GTC);
         assert!(exchange.get_order(result.order_id).is_some());
@@ -340,7 +361,7 @@ mod tests {
         #[test]
         fn matches_a_hash_map(
             steps in prop::collection::vec(
-                (0u8..12, prop_oneof![
+                (0u8..13, prop_oneof![
                     8 => 0u64..3_000,
                     2 => 0u64..1_000_000,
                     1 => any::<u64>(),
@@ -366,6 +387,15 @@ mod tests {
                         });
                         prop_assert_eq!(stored, expected);
                     }
+                    // A caller can change the ID field of a stored order.
+                    3 => {
+                        if let Some(o) = store.get_mut(key) {
+                            o.id = OrderId(id / 2);
+                        }
+                        if let Some(o) = model.get_mut(&key) {
+                            o.id = OrderId(id / 2);
+                        }
+                    }
                     _ => {
                         store.insert(order(id, quantity));
                         model.insert(key, order(id, quantity));
@@ -377,8 +407,8 @@ mod tests {
             }
             let mut stored: Vec<Order> = store.values().cloned().collect();
             let mut expected: Vec<Order> = model.values().cloned().collect();
-            stored.sort_by_key(|o| o.id.0);
-            expected.sort_by_key(|o| o.id.0);
+            stored.sort_by_key(|o| (o.id.0, o.original_quantity, o.remaining_quantity));
+            expected.sort_by_key(|o| (o.id.0, o.original_quantity, o.remaining_quantity));
             prop_assert_eq!(stored, expected);
         }
     }
