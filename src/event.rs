@@ -178,7 +178,7 @@ impl Event {
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ApplyResult {
-    /// Trades that occurred (if any)
+    /// Direct trades of the event, without fills of the stop orders it triggers
     pub trades: Vec<Trade>,
 }
 
@@ -186,7 +186,8 @@ pub struct ApplyResult {
 impl Exchange {
     /// Apply a single event to the exchange.
     ///
-    /// Returns any trades that resulted from the event.
+    /// Returns the direct trades of the event. Fills of stop orders that these
+    /// trades trigger are in [`Exchange::trades`].
     /// Events applied via this method are recorded in the event log.
     pub fn apply(&mut self, event: &Event) -> ApplyResult {
         // Record the event
@@ -312,7 +313,7 @@ impl Exchange {
 
     /// Apply multiple events in sequence.
     ///
-    /// Returns all trades that occurred.
+    /// Returns the direct trades of each event, as [`Exchange::apply`] does.
     pub fn apply_all(&mut self, events: &[Event]) -> Vec<Trade> {
         events.iter().flat_map(|e| self.apply(e).trades).collect()
     }

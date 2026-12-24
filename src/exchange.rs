@@ -398,6 +398,9 @@ impl Exchange {
     /// **loses time priority**.
     ///
     /// The new order inherits the original order's time-in-force and owner.
+    ///
+    /// The result holds the direct trades of the new order. Fills of stop orders
+    /// that these trades trigger are in [`Exchange::trades`].
     pub fn modify(
         &mut self,
         order_id: OrderId,

@@ -1,5 +1,3 @@
-#![cfg(feature = "event-log")]
-
 use nanobook::{Exchange, OrderOwner, Price, Side, StopStatus, StpPolicy, TimeInForce};
 
 #[test]
@@ -32,6 +30,7 @@ fn modify_trade_starts_stop_and_updates_last_price() {
     );
 }
 
+#[cfg(feature = "event-log")]
 #[test]
 fn owner_and_policy_survive_replay() {
     let owner = OrderOwner(7);
