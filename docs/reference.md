@@ -966,7 +966,7 @@ submit_limit() ~155 ns (v0.10.0, before order pages):
 ### Optimizations
 
 1. **O(1) cancel** — Tombstone-based, 350x faster than linear scan
-2. **Order pages** — Order IDs come in sequence, so an ID is an index into fixed-size pages and needs no hash
+2. **Order pages** — Order IDs come in sequence, so an ID is an index into fixed-size pages and needs no hash. The first page is part of the book itself, so a short book needs no page table
 3. **Cached BBO** — Best bid/ask cached for O(1) access
 4. **Optional event logging** — disable `event-log` feature for max throughput
 
