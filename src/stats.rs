@@ -467,12 +467,10 @@ pub fn deflated_sharpe(
     } else {
         let n = n_trials as f64;
         let euler_gamma = 0.577_215_664_901_532_9_f64;
-        let expected_max_standard = (1.0 - euler_gamma)
-            * inverse_standard_normal_cdf(1.0 - 1.0 / n)
-            + euler_gamma * inverse_standard_normal_cdf(1.0 - 1.0 / (n * std::f64::consts::E));
-        if !expected_max_standard.is_finite() {
-            return f64::NAN;
-        }
+        // Phi^-1(1 - q) = -Phi^-1(q). The right side stays exact for a tiny q,
+        // where `1.0 - q` rounds to one and its inverse is infinite.
+        let expected_max_standard = -((1.0 - euler_gamma) * inverse_standard_normal_cdf(1.0 / n)
+            + euler_gamma * inverse_standard_normal_cdf(1.0 / (n * std::f64::consts::E)));
         trials_sharpe_variance.sqrt() * expected_max_standard
     };
 
@@ -829,6 +827,21 @@ mod tests {
         let few = deflated_sharpe(sr, 10, 1000, v, 0.0, 3.0);
         let many = deflated_sharpe(sr, 1000, 1000, v, 0.0, 3.0);
         assert!(many < few, "more trials must deflate more: {many} >= {few}");
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn deflated_sharpe_is_finite_for_very_many_trials() {
+        assert_eq!(deflated_sharpe(0.0, usize::MAX, 100, 0.0, 0.0, 3.0), 0.5);
+        let mut last = 1.0;
+        for bits in [20_u32, 30, 40, 50, 53, 60, 63] {
+            let dsr = deflated_sharpe(0.1, 1_usize << bits, 1000, 1e-4, 0.0, 3.0);
+            assert!(
+                dsr > 0.0 && dsr < last,
+                "2^{bits} trials: {dsr}, before: {last}"
+            );
+            last = dsr;
+        }
     }
 
     #[test]
