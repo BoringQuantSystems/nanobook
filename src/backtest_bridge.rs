@@ -3,12 +3,14 @@
 //! Python computes the weight schedule (factor models, signals, etc.),
 //! Rust handles the inner simulation loop (rebalance, track positions, compute returns).
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::hash_map::Entry;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::portfolio::metrics::{
     DrawdownEvent, Metrics, compute_metrics, drawdown_series, rolling_sharpe,
 };
-use crate::portfolio::{CostModel, ExecutionKind, ExecutionRecord, Portfolio};
+use crate::portfolio::{CostModel, ExecutionKind, ExecutionRecord, Portfolio, PriceLookup};
 use crate::types::Symbol;
 
 /// Optional stop simulation configuration.
@@ -342,26 +344,32 @@ pub fn backtest_weights_with_options(
     let mut stop_events = Vec::new();
     let mut skipped_rebalances = Vec::new();
 
-    let mut prev_prices: HashMap<Symbol, i64> = HashMap::new();
-    let mut stop_trackers: HashMap<Symbol, StopTracker> = HashMap::new();
+    let mut stop_trackers: FxHashMap<Symbol, StopTracker> = FxHashMap::default();
+
+    // The close index follows the current bars and the fill index follows the
+    // bars that supply the fill prices. Both survive from period to period, so
+    // a fixed universe is indexed only once.
+    let mut close_index = BarIndex::default();
+    let mut fill_index = BarIndex::default();
+    let mut previous_bars: &[(Symbol, BarPrices)] = &[];
 
     for (period_index, (weights, bars)) in weight_schedule
         .iter()
         .zip(price_schedule.iter())
         .enumerate()
     {
-        let close_prices: Vec<(Symbol, i64)> = bars
-            .iter()
-            .map(|&(symbol, bar_prices)| (symbol, bar_prices.close))
-            .collect();
-        let price_map: HashMap<Symbol, i64> = close_prices.iter().copied().collect();
-
+        // The close index still describes `previous_bars` at this point.
+        let same_layout = close_index.has_layout(bars);
         let mut period_symbol_returns = Vec::with_capacity(bars.len());
-        for &(sym, bp) in bars {
+        for (bar, &(sym, bp)) in bars.iter().enumerate() {
             let px = bp.close;
-            let ret = prev_prices
-                .get(&sym)
-                .copied()
+            let previous = if same_layout {
+                Some(bar)
+            } else {
+                close_index.position(&sym)
+            };
+            let ret = previous
+                .map(|bar| previous_bars[bar].1.close)
                 .and_then(|p0| {
                     if p0 > 0 && px > 0 {
                         Some((px - p0) as f64 / p0 as f64)
@@ -372,6 +380,10 @@ pub fn backtest_weights_with_options(
                 .unwrap_or(f64::NAN);
             period_symbol_returns.push((sym, ret));
         }
+        if !same_layout {
+            close_index.rebuild(bars);
+        }
+        previous_bars = bars;
         period_symbol_returns.sort_by_key(|(sym, _)| *sym);
         symbol_returns.push(period_symbol_returns);
 
@@ -435,13 +447,21 @@ pub fn backtest_weights_with_options(
             portfolio.set_max_rebalance_notional(month_value_remaining);
         }
 
-        if let Some(fill_prices) = fill_prices_for_period(
+        if let Some((fill_bars, fill_price)) = fill_bars_for_period(
             price_schedule,
             period_index,
             fill_policy,
             options.fill_schedule.as_deref(),
         ) {
-            if let Some(symbol) = portfolio.unpriced_holding(&fill_prices) {
+            if !fill_index.has_layout(fill_bars) {
+                fill_index.rebuild(fill_bars);
+            }
+            let fill_prices = IndexedPrices {
+                bars: fill_bars,
+                index: &fill_index,
+                price: fill_price,
+            };
+            if let Some(symbol) = portfolio.unpriced_in_map(&fill_prices) {
                 return unpriced_result(
                     initial_cash_cents,
                     UnpricedHolding {
@@ -455,7 +475,7 @@ pub fn backtest_weights_with_options(
             if options.record_executions {
                 portfolio.set_execution_context(period_index, ExecutionKind::Rebalance);
             }
-            portfolio.rebalance_simple(weights, &fill_prices);
+            portfolio.rebalance_simple_from_price_map(weights, &fill_prices);
             if windowed_budgets_active {
                 let orders = portfolio.last_rebalance_order_count();
                 trades_used_today += orders;
@@ -467,11 +487,17 @@ pub fn backtest_weights_with_options(
             skipped_rebalances.push(period_index);
         }
 
+        let close_prices = IndexedPrices {
+            bars,
+            index: &close_index,
+            price: |bar: &BarPrices| bar.close,
+        };
+
         // Optional stop simulation runs after target rebalance on each bar.
         if let Some(cfg) = stop_cfg.as_ref() {
             apply_stop_cfg(
                 &mut portfolio,
-                &price_map,
+                &close_prices,
                 period_index,
                 cfg,
                 &mut stop_trackers,
@@ -479,7 +505,7 @@ pub fn backtest_weights_with_options(
             );
         }
 
-        if let Some(symbol) = portfolio.unpriced_holding(&close_prices) {
+        if let Some(symbol) = portfolio.unpriced_in_map(&close_prices) {
             return unpriced_result(
                 initial_cash_cents,
                 UnpricedHolding {
@@ -492,20 +518,18 @@ pub fn backtest_weights_with_options(
         }
 
         // Record return for this period.
-        portfolio.record_return(&close_prices);
+        portfolio.record_return_from_price_map(&close_prices);
 
         // Track holdings and equity.
-        let mut period_holdings = portfolio.current_weights(&close_prices);
+        let equity = portfolio.total_equity_from_price_map(&close_prices);
+        let mut period_holdings = portfolio.current_weights_from_price_map(&close_prices, equity);
         period_holdings.sort_by_key(|(sym, _)| *sym);
         holdings.push(period_holdings);
 
-        let equity = portfolio.total_equity(&close_prices);
         equity_curve.push(equity);
         if let Some(snapshots) = &mut cash_snapshots {
             snapshots.push(portfolio.cash());
         }
-
-        prev_prices = price_map;
     }
 
     let returns = portfolio.returns().to_vec();
@@ -527,39 +551,75 @@ pub fn backtest_weights_with_options(
     }
 }
 
-fn fill_prices_for_period(
-    price_schedule: &[Vec<(Symbol, BarPrices)>],
+/// Finds the bar of a symbol in one period's bars.
+///
+/// The index stays valid for each later period with the same symbols in the
+/// same order. That is the usual case, so most periods need no hash table.
+#[derive(Default)]
+struct BarIndex {
+    /// The indexed symbols, in bar order.
+    layout: Vec<Symbol>,
+    /// Bar position of each symbol. A repeated symbol maps to its last bar.
+    positions: FxHashMap<Symbol, usize>,
+}
+
+impl BarIndex {
+    /// Returns true if `bars` hold exactly the indexed symbols, each one once
+    /// and in the same order.
+    fn has_layout(&self, bars: &[(Symbol, BarPrices)]) -> bool {
+        self.positions.len() == bars.len()
+            && self.layout.len() == bars.len()
+            && self.layout.iter().zip(bars).all(|(a, (b, _))| a == b)
+    }
+
+    fn rebuild(&mut self, bars: &[(Symbol, BarPrices)]) {
+        self.layout.clear();
+        self.layout.extend(bars.iter().map(|&(symbol, _)| symbol));
+        self.positions.clear();
+        self.positions.extend(self.layout.iter().copied().zip(0..));
+    }
+
+    #[inline]
+    fn position(&self, symbol: &Symbol) -> Option<usize> {
+        self.positions.get(symbol).copied()
+    }
+}
+
+/// One price per symbol, read directly from a period's bars.
+struct IndexedPrices<'a, F> {
+    bars: &'a [(Symbol, BarPrices)],
+    /// Index of `bars`.
+    index: &'a BarIndex,
+    /// Selects the price from a bar.
+    price: F,
+}
+
+impl<F: Fn(&BarPrices) -> i64> PriceLookup for IndexedPrices<'_, F> {
+    #[inline]
+    fn price(&self, symbol: &Symbol) -> Option<i64> {
+        let bar = self.index.position(symbol)?;
+        Some((self.price)(&self.bars[bar].1))
+    }
+}
+
+/// Bars that supply a period's fill prices, and how to read a price from one.
+type FillBars<'a> = (&'a [(Symbol, BarPrices)], fn(&BarPrices) -> i64);
+
+fn fill_bars_for_period<'a>(
+    price_schedule: &'a [Vec<(Symbol, BarPrices)>],
     period_index: usize,
     fill_policy: FillPolicy,
-    fill_schedule: Option<&[Vec<(Symbol, BarPrices)>]>,
-) -> Option<Vec<(Symbol, i64)>> {
+    fill_schedule: Option<&'a [Vec<(Symbol, BarPrices)>]>,
+) -> Option<FillBars<'a>> {
     match fill_policy {
-        FillPolicy::SignalBarClose => Some(
-            price_schedule[period_index]
-                .iter()
-                .map(|&(symbol, bar_prices)| (symbol, bar_prices.close))
-                .collect(),
-        ),
+        FillPolicy::SignalBarClose => Some((&price_schedule[period_index], |bar| bar.close)),
         FillPolicy::NextBarOpen => {
             let bars = next_fill_bars(price_schedule, period_index, fill_schedule)?;
-            Some(
-                bars.iter()
-                    .map(|&(symbol, bar_prices)| (symbol, bar_prices.open))
-                    .collect(),
-            )
+            Some((bars, |bar| bar.open))
         }
         FillPolicy::NextBarTypical => {
             let bars = next_fill_bars(price_schedule, period_index, fill_schedule)?;
-            Some(
-                bars.iter()
-                    .map(|&(symbol, bar_prices)| {
-                        (
-                            symbol,
-                            (bar_prices.high + bar_prices.low + bar_prices.close) / 3,
-                        )
-                    })
-                    .collect(),
-            )
+            Some((bars, |bar| (bar.high + bar.low + bar.close) / 3))
         }
     }
 }
@@ -648,9 +708,9 @@ pub fn decompose_backtest(
         };
     }
 
-    let mut cumulative: HashMap<Symbol, f64> = HashMap::new();
-    let mut previous_weights: HashMap<Symbol, f64> = HashMap::new();
-    let mut open_trades: HashMap<Symbol, (usize, f64)> = HashMap::new();
+    let mut cumulative: FxHashMap<Symbol, f64> = FxHashMap::default();
+    let mut previous_weights: FxHashMap<Symbol, f64> = FxHashMap::default();
+    let mut open_trades: FxHashMap<Symbol, (usize, f64)> = FxHashMap::default();
     let mut contributions = Vec::with_capacity(weight_schedule.len());
     let mut cumulative_contributions = Vec::with_capacity(weight_schedule.len());
     let mut trades = Vec::new();
@@ -658,11 +718,12 @@ pub fn decompose_backtest(
     for (period_index, (weights, returns)) in
         weight_schedule.iter().zip(return_schedule).enumerate()
     {
-        let weight_map: HashMap<Symbol, f64> = weights.iter().copied().collect();
-        let return_map: HashMap<Symbol, f64> = returns.iter().copied().collect();
+        let weight_map: FxHashMap<Symbol, f64> = weights.iter().copied().collect();
+        let return_of = ReturnLookup::new(returns);
+        // A symbol without a weight now or before contributes nothing, so
+        // symbols that appear only in `returns` need no visit.
         let mut symbols: Vec<Symbol> = weight_map
             .keys()
-            .chain(return_map.keys())
             .chain(previous_weights.keys())
             .copied()
             .collect();
@@ -699,9 +760,8 @@ pub fn decompose_backtest(
                 });
             }
 
-            let period_return = return_map
+            let period_return = return_of
                 .get(&symbol)
-                .copied()
                 .filter(|value| value.is_finite())
                 .unwrap_or(0.0);
             let contribution = weight * period_return;
@@ -713,8 +773,6 @@ pub fn decompose_backtest(
             }
         }
 
-        period_contrib.sort_by_key(|(symbol, _)| *symbol);
-        period_cumulative.sort_by_key(|(symbol, _)| *symbol);
         contributions.push(period_contrib);
         cumulative_contributions.push(period_cumulative);
         previous_weights = weight_map;
@@ -739,6 +797,35 @@ pub fn decompose_backtest(
         contributions,
         cumulative_contributions,
         trades,
+    }
+}
+
+/// Finds the return of a symbol in one period.
+enum ReturnLookup<'a> {
+    /// Each symbol appears once, in ascending order. A backtest result has
+    /// this form, and a binary search needs no table.
+    Sorted(&'a [(Symbol, f64)]),
+    /// Any other order. The last return of a repeated symbol wins.
+    Unsorted(FxHashMap<Symbol, f64>),
+}
+
+impl<'a> ReturnLookup<'a> {
+    fn new(returns: &'a [(Symbol, f64)]) -> Self {
+        if returns.is_sorted_by(|a, b| a.0 < b.0) {
+            Self::Sorted(returns)
+        } else {
+            Self::Unsorted(returns.iter().copied().collect())
+        }
+    }
+
+    fn get(&self, symbol: &Symbol) -> Option<f64> {
+        match self {
+            Self::Sorted(returns) => returns
+                .binary_search_by_key(symbol, |&(symbol, _)| symbol)
+                .ok()
+                .map(|bar| returns[bar].1),
+            Self::Unsorted(returns) => returns.get(symbol).copied(),
+        }
     }
 }
 
@@ -860,10 +947,10 @@ impl StopTracker {
 /// Tag successful exits with the schedule index and append their stop events.
 fn apply_stop_cfg(
     portfolio: &mut Portfolio,
-    price_map: &HashMap<Symbol, i64>,
+    prices: &impl PriceLookup,
     period_index: usize,
     cfg: &BacktestStopConfig,
-    trackers: &mut HashMap<Symbol, StopTracker>,
+    trackers: &mut FxHashMap<Symbol, StopTracker>,
     stop_events: &mut Vec<BacktestStopEvent>,
 ) {
     let open_positions: Vec<(Symbol, i64, i64)> = portfolio
@@ -872,7 +959,7 @@ fn apply_stop_cfg(
             if pos.is_flat() {
                 return None;
             }
-            let px = price_map.get(sym).copied()?;
+            let px = prices.price(sym)?;
             if px <= 0 {
                 return None;
             }
@@ -880,7 +967,7 @@ fn apply_stop_cfg(
         })
         .collect();
 
-    let open_symbols: HashSet<Symbol> = open_positions.iter().map(|(s, _, _)| *s).collect();
+    let open_symbols: FxHashSet<Symbol> = open_positions.iter().map(|(s, _, _)| *s).collect();
     trackers.retain(|sym, _| open_symbols.contains(sym));
 
     for (sym, qty, price) in open_positions {
@@ -985,6 +1072,7 @@ fn sanitize_positive(v: Option<f64>) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     /// Assert exact float parity, including NaN payloads and signed zero.
     fn assert_float_bits_equal(left: &[f64], right: &[f64]) {
