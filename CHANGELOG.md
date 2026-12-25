@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed modified orders losing their owner and failing self-trade prevention; trades from modification now update the last trade price and trigger stop orders.
 - Recorded owned limit submissions and self-trade policy changes as new event kinds so replay reproduces live trades. Existing ownerless logs still load unchanged. A log that contains the new kinds does not load in 0.19.3 or older. Exhaustive matches on `Event` must handle `SubmitLimitWithOwner` and `SetStpPolicy`.
 - Fixed an overflow in trailing stops when the price change does not fit in `i64`; the change now saturates.
+- Fixed the ITCH parser reading the symbol of a Stock Directory message from the wrong bytes: it returned part of the tracking number and the timestamp instead of the symbol. A message too short to hold the symbol is now an error.
 - Fixed `Symbol` deserialization from readers while preserving the eight-byte length error.
 
 - Removed the unsafe UTF-8 skip in `Symbol::as_str` and forbade unsafe code in the workspace.
