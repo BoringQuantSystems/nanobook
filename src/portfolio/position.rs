@@ -125,7 +125,12 @@ pub struct Position {
 /// notional (cents), via an `i128` intermediate so a large position can't wrap
 /// an `i64` before the `/ SCALE` narrows it back down. Saturates to `i64` range.
 #[inline]
-fn notional_cents(shares_raw: i64, price_cents: i64) -> i64 {
+pub(super) fn notional_cents(shares_raw: i64, price_cents: i64) -> i64 {
+    // Almost every product fits in 64 bits, where the constant divisor compiles
+    // to a multiplication. A 128-bit division is a library call.
+    if let Some(product) = shares_raw.checked_mul(price_cents) {
+        return product / Shares::SCALE;
+    }
     let product = (shares_raw as i128) * (price_cents as i128) / (Shares::SCALE as i128);
     product.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
@@ -233,9 +238,14 @@ impl Position {
 /// Recover average entry price (cents/share) from total cost basis (cents) and
 /// quantity (micro-shares), via an `i128` intermediate.
 #[inline]
-fn avg_price(total_cost_cents: i64, quantity: Shares) -> i64 {
+pub(super) fn avg_price(total_cost_cents: i64, quantity: Shares) -> i64 {
     if quantity.is_zero() {
         return 0;
+    }
+    if let Some(product) = total_cost_cents.checked_mul(Shares::SCALE)
+        && let Some(average) = product.checked_div(quantity.raw())
+    {
+        return average;
     }
     let product = (total_cost_cents as i128) * (Shares::SCALE as i128) / (quantity.raw() as i128);
     product.clamp(i64::MIN as i128, i64::MAX as i128) as i64

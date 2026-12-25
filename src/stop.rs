@@ -4,7 +4,7 @@
 //! trade price reaches the stop price. Once triggered, they become
 //! regular market or limit orders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use rustc_hash::FxHashMap;
 
@@ -93,7 +93,7 @@ pub struct StopBook {
     /// IDs of trailing stop orders (for efficient update iteration).
     trailing_ids: Vec<OrderId>,
     /// Rolling window of absolute price changes for ATR computation.
-    price_changes: Vec<i64>,
+    price_changes: VecDeque<i64>,
     /// Last trade price seen (for computing price changes).
     last_price: Option<Price>,
 }
@@ -248,12 +248,12 @@ impl StopBook {
         // Update price change history for ATR
         if let Some(prev) = self.last_price {
             let change = trade_price.0.saturating_sub(prev.0).saturating_abs();
-            self.price_changes.push(change);
-            // Cap history to prevent unbounded growth
-            if self.price_changes.len() > Self::MAX_PRICE_HISTORY {
-                let excess = self.price_changes.len() - Self::MAX_PRICE_HISTORY;
-                self.price_changes.drain(..excess);
+            // Cap history to prevent unbounded growth. A ring buffer drops the
+            // oldest change in O(1); a `Vec` would shift the whole history.
+            if self.price_changes.len() == Self::MAX_PRICE_HISTORY {
+                self.price_changes.pop_front();
             }
+            self.price_changes.push_back(change);
         }
         self.last_price = Some(trade_price);
 
@@ -360,13 +360,15 @@ impl StopBook {
         if self.price_changes.is_empty() || period == 0 {
             return 0;
         }
-        let window = if self.price_changes.len() >= period {
-            &self.price_changes[self.price_changes.len() - period..]
-        } else {
-            &self.price_changes
-        };
-        let total: i128 = window.iter().map(|&change| i128::from(change)).sum();
-        let sma_abs_change = total as f64 / window.len() as f64;
+        let window = period.min(self.price_changes.len());
+        let total: i128 = self
+            .price_changes
+            .iter()
+            .rev()
+            .take(window)
+            .map(|&change| i128::from(change))
+            .sum();
+        let sma_abs_change = total as f64 / window as f64;
         (sma_abs_change * multiplier) as i64
     }
 
