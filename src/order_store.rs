@@ -9,7 +9,9 @@
 //! short book then has one allocation, the same as with a hash table.
 //!
 //! Callers of `OrderBook::add_order` can choose any ID. An ID far beyond the
-//! pages in use goes to a small hash map, so a large ID costs no page memory.
+//! pages in use goes to a hash map, so a large ID costs no page memory. IDs with
+//! wide gaps go there too: a new page opens only while the store holds enough
+//! orders for the pages that are open.
 
 use rustc_hash::FxHashMap;
 
@@ -25,10 +27,16 @@ const PAGE_BITS: u32 = 10;
 /// the sequence is normal. A longer jump is a caller-chosen ID.
 const MAX_PAGE_JUMP: usize = 256;
 
-/// A cleanup keeps at most one page table entry for each `ORDERS_PER_ENTRY`
-/// orders in the table, rounded up. So the length of the table depends on the
-/// orders left, not on the number of orders that a session ever sent.
-const ORDERS_PER_ENTRY: usize = 64;
+/// Smallest number of stored orders for each page: a page is half full.
+///
+/// An insert opens a further page only while the store holds this many orders
+/// for each open page. So page memory depends on the number of orders, not on
+/// the gaps between their IDs.
+///
+/// A cleanup keeps at most one page table entry for this many orders in the
+/// table, rounded up. So the length of the table depends on the orders left,
+/// not on the number of orders that a session ever sent.
+const ORDERS_PER_PAGE: usize = PAGE_LEN / 2;
 
 /// A run of `PAGE_LEN` consecutive IDs. The vector ends at the last used slot.
 type Page = Vec<Option<Order>>;
@@ -51,8 +59,10 @@ struct Later {
     /// starts at ID `(1 + removed) * PAGE_LEN`.
     removed: u64,
     pages: Vec<Page>,
-    /// Orders whose ID was out of reach of the page table at insertion: far
-    /// beyond its end, or in a removed page.
+    /// Number of entries of `pages` that hold memory.
+    open: usize,
+    /// Orders whose ID had no page at insertion: far beyond the end of the
+    /// table, in a removed page, or in a page that could not open.
     sparse: FxHashMap<OrderId, Order>,
 }
 
@@ -117,8 +127,9 @@ impl Later {
         }
     }
 
-    /// Stores `order` and returns true if its ID was free.
-    fn insert(&mut self, order: Order) -> bool {
+    /// Stores `order` and returns true if its ID was free. `stored` is the
+    /// number of orders in the whole store.
+    fn insert(&mut self, order: Order, stored: usize) -> bool {
         let id = order.id;
         // The page table can grow past an ID that `sparse` already holds.
         // Replace such an order in place: an ID lives in one location only.
@@ -130,25 +141,34 @@ impl Later {
         }
 
         let (page, slot) = self.split(id);
+        if self.pages.get(page).is_none_or(|p| p.capacity() == 0) && !self.open_page(page, stored) {
+            return self.sparse.insert(id, order).is_none();
+        }
+        put(&mut self.pages[page], slot, order)
+    }
+
+    /// Gives entry `page` its memory. Returns false if the entry is out of reach
+    /// or if the `stored` orders are too few for one more page.
+    fn open_page(&mut self, page: usize, stored: usize) -> bool {
+        if page.saturating_sub(self.pages.len()) >= MAX_PAGE_JUMP
+            || self.open * ORDERS_PER_PAGE > stored
+        {
+            return false;
+        }
         if page >= self.pages.len() {
-            if page - self.pages.len() >= MAX_PAGE_JUMP {
-                return self.sparse.insert(id, order).is_none();
-            }
             self.pages.resize_with(page + 1, Page::new);
         }
-        let page = &mut self.pages[page];
         // A later page belongs to a busy book and gets its full size at once.
-        if page.capacity() == 0 {
-            page.reserve_exact(PAGE_LEN);
-        }
-        put(page, slot, order)
+        self.pages[page].reserve_exact(PAGE_LEN);
+        self.open += 1;
+        true
     }
 
     /// Removes the oldest pages while the table is too long for the `paged`
     /// orders in it. The orders of a removed page go to `sparse`.
     fn shorten(&mut self, mut paged: usize) {
         let mut removed = 0;
-        while self.pages.len() - removed > paged.div_ceil(ORDERS_PER_ENTRY) {
+        while self.pages.len() - removed > paged.div_ceil(ORDERS_PER_PAGE) {
             // The key comes from the slot, not from `order.id`: a caller can
             // change that field, and the price queue still holds the old ID.
             let start = (1 + self.removed + removed as u64) << PAGE_BITS;
@@ -202,7 +222,7 @@ impl OrderStore {
         let is_new = if id < PAGE_LEN as u64 {
             put(&mut self.first, id as usize, order)
         } else {
-            self.later.get_or_insert_default().insert(order)
+            self.later.get_or_insert_default().insert(order, self.len)
         };
         self.len += usize::from(is_new);
     }
@@ -228,6 +248,7 @@ impl OrderStore {
             later.sparse.retain(|_, order| keep(order));
             self.len += later.sparse.len();
             later.shorten(paged);
+            later.open = later.pages.iter().filter(|p| p.capacity() > 0).count();
         }
     }
 }
@@ -270,14 +291,64 @@ mod tests {
         let mut store = OrderStore::default();
         store.insert(order(far, 1));
         assert_eq!(later(&store).sparse.len(), 1);
-        store.insert(order(PAGE_LEN as u64, 1));
+        // Enough orders in one page, so that a second page can open.
+        for id in PAGE_LEN..PAGE_LEN + ORDERS_PER_PAGE {
+            store.insert(order(id as u64, 1));
+        }
         store.insert(order(far + 1, 1));
         assert!(later(&store).pages.len() > MAX_PAGE_JUMP);
 
         store.insert(order(far, 2));
-        assert_eq!(store.len(), 3);
+        assert_eq!(store.len(), ORDERS_PER_PAGE + 2);
         assert_eq!(store.get(OrderId(far)), Some(&order(far, 2)));
-        assert_eq!(store.values().count(), 3);
+        assert_eq!(store.values().count(), ORDERS_PER_PAGE + 2);
+    }
+
+    /// Memory of a hash map: one control byte per bucket, 7 of 8 in use.
+    fn map_bytes(map: &FxHashMap<OrderId, Order>) -> usize {
+        map.capacity().div_ceil(7) * 8 * (size_of::<(OrderId, Order)>() + 1)
+    }
+
+    fn page_bytes(page: &Page) -> usize {
+        page.capacity() * size_of::<Option<Order>>()
+    }
+
+    /// A market feed numbers the orders of all symbols together, so the book of
+    /// one symbol sees wide gaps. The store may use three times the memory of a
+    /// plain hash map, not more.
+    #[test]
+    fn gaps_between_ids_cost_little_more_memory_than_a_hash_map() {
+        let gaps = [1, 2, 3, 10, 100, 500, 1_000, 1_024, 5_000, 262_144, 1 << 40];
+        for gap in gaps {
+            let mut store = OrderStore::default();
+            let mut map = FxHashMap::default();
+            for i in 1..=20_000 {
+                let id = i * gap;
+                store.insert(order(id, id));
+                map.insert(OrderId(id), order(id, id));
+                if [1_000, 3_000, 10_000, 20_000].contains(&i) {
+                    let mut bytes = page_bytes(&store.first);
+                    if let Some(later) = &store.later {
+                        bytes += later.pages.iter().map(page_bytes).sum::<usize>()
+                            + later.pages.capacity() * size_of::<Page>()
+                            + map_bytes(&later.sparse);
+                    }
+                    let limit = 3 * map_bytes(&map);
+                    assert!(bytes <= limit, "gap {gap}, {i} orders: {bytes} > {limit}");
+                }
+            }
+            assert!(map.iter().all(|(id, order)| store.get(*id) == Some(order)));
+        }
+    }
+
+    #[test]
+    fn consecutive_ids_stay_in_pages() {
+        let mut store = OrderStore::default();
+        for id in 1..20 * PAGE_LEN as u64 {
+            store.insert(order(id, id));
+        }
+        assert!(later(&store).sparse.is_empty());
+        assert_eq!(later(&store).open, 19);
     }
 
     #[test]
@@ -404,6 +475,10 @@ mod tests {
                 prop_assert_eq!(store.get(key), model.get(&key));
                 prop_assert_eq!(store.contains(key), model.contains_key(&key));
                 prop_assert_eq!(store.len(), model.len());
+                if let Some(later) = &store.later {
+                    let open = later.pages.iter().filter(|p| p.capacity() > 0).count();
+                    prop_assert_eq!(open, later.open);
+                }
             }
             let mut stored: Vec<Order> = store.values().cloned().collect();
             let mut expected: Vec<Order> = model.values().cloned().collect();
