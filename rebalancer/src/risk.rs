@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use nanobook_risk::{RiskConfig as SharedRiskConfig, RiskEngine as RiskEngineImpl};
 
-use crate::config::RiskConfig;
+use crate::config::{AccountType, RiskConfig};
 use crate::diff::{Action, RebalanceOrder};
 
 pub use nanobook_risk::report::{RiskCheck, RiskReport, RiskStatus};
@@ -51,14 +51,16 @@ fn validation_failure(detail: impl Into<String>) -> RiskReport {
 ///
 /// # Arguments
 /// - `orders`: The computed rebalance orders
-/// - `equity_cents`: Total account equity
+/// - `account`: Balances that the broker reports
+/// - `account_type`: Decides which balance has to pay for the orders
 /// - `targets`: Target (symbol, weight) pairs
 /// - `prices`: Current market prices (symbol, price_cents)
 /// - `current_qty`: Current positions (symbol → quantity) including the effect of orders
 /// - `config`: Risk configuration
 pub fn check_risk(
     orders: &[RebalanceOrder],
-    equity_cents: i64,
+    account: &Account,
+    account_type: AccountType,
     targets: &[(Symbol, f64)],
     prices: &[(Symbol, i64)],
     current_qty: &FxHashMap<Symbol, i64>,
@@ -68,13 +70,6 @@ pub fn check_risk(
         Ok(e) => e,
         Err(e) => return validation_failure(e.to_string()),
     };
-    let account = Account {
-        equity_cents,
-        buying_power_cents: equity_cents,
-        cash_cents: equity_cents,
-        gross_position_value_cents: 0,
-    };
-
     let price_map: FxHashMap<Symbol, i64> = prices.iter().copied().collect();
     let mut broker_orders: Vec<(Symbol, BrokerSide, u64, i64)> =
         Vec::with_capacity(orders.len() + current_qty.len());
@@ -103,7 +98,10 @@ pub fn check_risk(
         if symbols_with_orders.contains(symbol) {
             continue;
         }
-        let price = price_map.get(symbol).copied().unwrap_or(0);
+        let Some(price) = price_map.get(symbol).copied().filter(|price| *price > 0) else {
+            // Without a price its exposure would count as zero.
+            return validation_failure(format!("no price for the position in {symbol}"));
+        };
         let side = if *qty >= 0 {
             BrokerSide::Buy
         } else {
@@ -115,7 +113,74 @@ pub fn check_risk(
     let current_positions: Vec<(Symbol, i64)> =
         current_qty.iter().map(|(sym, qty)| (*sym, *qty)).collect();
 
-    engine.check_batch(&broker_orders, &account, &current_positions, targets)
+    let mut report = engine.check_batch(&broker_orders, account, &current_positions, targets);
+    report
+        .checks
+        .push(funding_check(orders, account, account_type, current_qty));
+    report
+}
+
+/// Check that the account can pay for the orders at their limit prices.
+///
+/// A cash account pays with cash and the proceeds of its sales, and cannot
+/// sell short. A margin account pays with buying power. Fees are not included.
+fn funding_check(
+    orders: &[RebalanceOrder],
+    account: &Account,
+    account_type: AccountType,
+    current_qty: &FxHashMap<Symbol, i64>,
+) -> RiskCheck {
+    let cents =
+        |shares: i64, order: &RebalanceOrder| shares.saturating_mul(order.limit_price_cents);
+    let mut needed = 0_i64;
+    let mut freed = 0_i64;
+    for order in orders {
+        let held = current_qty.get(&order.symbol).copied().unwrap_or(0);
+        let side = action_to_side(order.action);
+        // The part of the order that closes a position. The rest opens one.
+        let closing = match side {
+            BrokerSide::Sell => held.max(0),
+            BrokerSide::Buy => held.min(0).saturating_abs(),
+        }
+        .min(order.shares);
+        let opening = order.shares - closing;
+        match account_type {
+            AccountType::Cash if side == BrokerSide::Sell && opening > 0 => {
+                return RiskCheck {
+                    name: "Funding",
+                    status: RiskStatus::Fail,
+                    detail: format!("a cash account cannot sell {} short", order.symbol),
+                };
+            }
+            AccountType::Cash if side == BrokerSide::Buy => {
+                needed = needed.saturating_add(cents(order.shares, order));
+            }
+            _ => {
+                needed = needed.saturating_add(cents(opening, order));
+                freed = freed.saturating_add(cents(closing, order));
+            }
+        }
+    }
+    let (available, source) = match account_type {
+        AccountType::Cash => (account.cash_cents, "cash"),
+        AccountType::Margin => (account.buying_power_cents, "buying power"),
+    };
+    // A run without new exposure is allowed even when the balance is negative.
+    let covered = needed <= available.saturating_add(freed) || needed == 0;
+    RiskCheck {
+        name: "Funding",
+        status: if covered {
+            RiskStatus::Pass
+        } else {
+            RiskStatus::Fail
+        },
+        detail: format!(
+            "${:.0} needed, ${:.0} {source} + ${:.0} from closing trades",
+            needed as f64 / 100.0,
+            available as f64 / 100.0,
+            freed as f64 / 100.0,
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +196,15 @@ mod tests {
             max_trade_usd: 100_000.0,
             allow_short: true,
             max_short_pct: 0.30,
+        }
+    }
+
+    fn account(equity_cents: i64) -> Account {
+        Account {
+            equity_cents,
+            buying_power_cents: equity_cents * 2,
+            cash_cents: equity_cents,
+            gross_position_value_cents: 0,
         }
     }
 
@@ -161,7 +235,8 @@ mod tests {
 
         let report = check_risk(
             &orders,
-            10_000_000, // $100K
+            &account(10_000_000),
+            AccountType::Margin, // $100K
             &targets,
             &prices,
             &current,
@@ -188,7 +263,8 @@ mod tests {
 
         let report = check_risk(
             &orders,
-            10_000_000,
+            &account(10_000_000),
+            AccountType::Margin,
             &targets,
             &prices,
             &current,
@@ -216,7 +292,15 @@ mod tests {
         let prices = vec![(spy(), 43_000)];
         let current: FxHashMap<Symbol, i64> = FxHashMap::default();
 
-        let report = check_risk(&orders, 10_000_000, &targets, &prices, &current, &config);
+        let report = check_risk(
+            &orders,
+            &account(10_000_000),
+            AccountType::Margin,
+            &targets,
+            &prices,
+            &current,
+            &config,
+        );
 
         assert!(report.has_failures());
     }
@@ -238,7 +322,8 @@ mod tests {
 
         let report = check_risk(
             &orders,
-            100_000_000,
+            &account(100_000_000),
+            AccountType::Margin,
             &targets,
             &prices,
             &current,
@@ -287,7 +372,15 @@ mod tests {
             },
         ];
         for cfg in cases {
-            let report = check_risk(&[], 10_000_000, &[], &[], &FxHashMap::default(), &cfg);
+            let report = check_risk(
+                &[],
+                &account(10_000_000),
+                AccountType::Margin,
+                &[],
+                &[],
+                &FxHashMap::default(),
+                &cfg,
+            );
             assert_eq!(report.checks.len(), 1);
             assert_eq!(report.checks[0].name, "Order validation");
             assert_eq!(report.checks[0].status, RiskStatus::Fail);
@@ -314,7 +407,8 @@ mod tests {
         };
         let report = check_risk(
             &orders,
-            1_000_000_000,
+            &account(1_000_000_000),
+            AccountType::Margin,
             &[(aapl(), 0.185)],
             &[(aapl(), 18_500)],
             &FxHashMap::default(),
@@ -340,7 +434,8 @@ mod tests {
         current.insert(spy(), -50);
         let report = check_risk(
             &orders,
-            100_000_000,
+            &account(100_000_000),
+            AccountType::Margin,
             &[(aapl(), 0.1)],
             &[(aapl(), 18_500), (spy(), 43_000)],
             &current,
@@ -368,7 +463,8 @@ mod tests {
         current.insert(aapl(), 1000);
         let report = check_risk(
             &orders,
-            10_000_000,
+            &account(10_000_000),
+            AccountType::Margin,
             &[(msft(), 0.001)],
             &[(msft(), 100), (aapl(), 18_500)],
             &current,

@@ -584,6 +584,15 @@ impl AuditLog {
         Ok(())
     }
 
+    /// Log an event and wait until it is on disk.
+    ///
+    /// Order events use this in every build. They must survive a crash.
+    pub fn log_durable(&mut self, event: &'static str, data: serde_json::Value) -> Result<()> {
+        self.log(event, data)?;
+        self.writer.get_ref().sync_all()?;
+        Ok(())
+    }
+
     /// Log a checkpoint event for crash recovery.
     ///
     /// Checkpoints are critical events that mark progress through a rebalance run.
@@ -932,7 +941,7 @@ pub fn log_order_submitted(
     order: &crate::diff::RebalanceOrder,
     ibkr_id: i32,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_submitted",
         serde_json::json!({
             "symbol": order.symbol.as_str(),
@@ -1014,6 +1023,57 @@ pub fn log_order_intent_checkpoint(
     )
 }
 
+/// Name of the event that a build without write-ahead logging writes before it
+/// sends an order. The write-ahead build writes the `order_intent` checkpoint.
+pub const ORDER_SENDING_EVENT: &str = "order_sending";
+
+/// Name of the event for a sent order without a confirmed end.
+pub const ORDER_UNCONFIRMED_EVENT: &str = "order_unconfirmed";
+
+/// Name of the event with the number of live orders that a run found at its start.
+/// A count of 0 settles every order that an earlier run left open.
+pub const OPEN_ORDERS_CHECKED_EVENT: &str = "open_orders_checked";
+
+/// Record that an order is about to be sent. Durable before the call returns.
+pub fn log_order_sending(
+    audit: &mut AuditLog,
+    order: &crate::diff::RebalanceOrder,
+    client_order_id: &str,
+    target_spec_reference: &str,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_SENDING_EVENT,
+        serde_json::json!({
+            "symbol": order.symbol.as_str(),
+            "action": format!("{}", order.action),
+            "shares": order.shares,
+            "limit": order.limit_price_cents as f64 / 100.0,
+            "client_order_id": client_order_id,
+            "target_spec_reference": target_spec_reference,
+        }),
+    )
+}
+
+/// Record that a sent order has no confirmed end. It may be live or filled.
+pub fn log_order_unconfirmed(
+    audit: &mut AuditLog,
+    order: &crate::diff::RebalanceOrder,
+    client_order_id: &str,
+    error_message: &str,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_UNCONFIRMED_EVENT,
+        serde_json::json!({
+            "symbol": order.symbol.as_str(),
+            "action": format!("{}", order.action),
+            "shares": order.shares,
+            "limit": order.limit_price_cents as f64 / 100.0,
+            "client_order_id": client_order_id,
+            "error_message": error_message,
+        }),
+    )
+}
+
 /// Convenience: log order submission failure (write-ahead logging).
 pub fn log_order_failed(
     audit: &mut AuditLog,
@@ -1021,7 +1081,7 @@ pub fn log_order_failed(
     error_message: &str,
     context: &str,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_failed",
         serde_json::json!({
             "error_type": error_type,
@@ -1395,7 +1455,7 @@ pub fn log_order_filled(
     audit: &mut AuditLog,
     result: &nanobook_broker::ibkr::orders::OrderResult,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_filled",
         serde_json::json!({
             "symbol": result.symbol.as_str(),

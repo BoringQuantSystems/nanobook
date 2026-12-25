@@ -49,6 +49,13 @@ impl ScriptedBroker {
 }
 
 impl BrokerGateway for ScriptedBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> nanobook_rebalancer::broker::BrokerResult<Account> {
         Ok(Account {
             equity_cents: 100_000_000,
@@ -98,6 +105,7 @@ impl BrokerGateway for ScriptedBroker {
         limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> nanobook_rebalancer::broker::BrokerResult<OrderResult> {
         if let Ok(contents) = std::fs::read_to_string(&self.pid_path)
             && let Ok(pid) = contents.trim().parse::<u32>()
@@ -246,6 +254,16 @@ fn t1_outcomes() -> Vec<ExecOutcome> {
     ]
 }
 
+fn assert_incomplete(result: Result<()>) {
+    match result {
+        Err(Error::Order(message)) => assert_eq!(
+            message,
+            "rebalance incomplete: of 6 orders, 2 filled, 1 filled in part, 3 failed, 0 not sent"
+        ),
+        other => panic!("expected an incomplete run, got {other:?}"),
+    }
+}
+
 fn assert_six_buys(executes: &[(String, BrokerSide, u64, i64)]) {
     assert_eq!(executes.len(), 6);
     for (i, (symbol, side, shares, limit)) in executes.iter().enumerate() {
@@ -274,7 +292,7 @@ fn force_cron_places_six_orders_and_skips_penny() {
     let shutdown = ShutdownFlag::new();
     let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), t1_outcomes());
     let mut confirm = || -> Result<bool> { panic!("confirm must not be called") };
-    run_with_client(
+    let result = run_with_client(
         &config,
         &spec,
         &opts(true, false, true),
@@ -282,8 +300,8 @@ fn force_cron_places_six_orders_and_skips_penny() {
         &shutdown,
         dir.path(),
         &mut confirm,
-    )
-    .unwrap();
+    );
+    assert_incomplete(result);
     assert_six_buys(&broker.executes.borrow());
     assert!(
         !broker
@@ -299,7 +317,10 @@ fn force_cron_places_six_orders_and_skips_penny() {
     assert!(!dir.path().join(DEFAULT_PID_FILE).exists());
     let audit = config.audit_path();
     assert_eq!(completed_counts(&audit, "run_completed"), (6, 3, 3));
-    assert_eq!(completed_counts(&audit, "cron_completed"), (6, 3, 3));
+    // Three orders failed and one filled in part: the window is not done, so
+    // the next cron call may run it again.
+    let events = parse_audit_events(&audit).unwrap();
+    assert!(events.iter().all(|e| e.event != "cron_completed"));
 }
 
 #[test]
@@ -314,7 +335,7 @@ fn confirm_yes_places_orders() {
         calls += 1;
         Ok(true)
     };
-    run_with_client(
+    let result = run_with_client(
         &config,
         &spec,
         &opts(false, false, false),
@@ -322,8 +343,8 @@ fn confirm_yes_places_orders() {
         &shutdown,
         dir.path(),
         &mut confirm,
-    )
-    .unwrap();
+    );
+    assert_incomplete(result);
     assert_eq!(calls, 1);
     assert_eq!(broker.executes.borrow().len(), 6);
     let events = parse_audit_events(&config.audit_path()).unwrap();
@@ -383,7 +404,7 @@ fn dry_run_places_no_orders_and_skips_confirm() {
 }
 
 #[test]
-fn shutdown_after_partial_cancels_current_and_skips_rest() {
+fn shutdown_after_partial_skips_the_rest_and_reports_the_stop() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let spec = spec_three();
@@ -398,7 +419,7 @@ fn shutdown_after_partial_cancels_current_and_skips_rest() {
     );
     broker.shutdown_on_first = true;
     let mut confirm = || Ok(true);
-    run_with_client(
+    let result = run_with_client(
         &config,
         &spec,
         &opts(true, false, false),
@@ -406,10 +427,16 @@ fn shutdown_after_partial_cancels_current_and_skips_rest() {
         &shutdown,
         dir.path(),
         &mut confirm,
-    )
-    .unwrap();
+    );
+    match result {
+        Err(Error::Aborted(message)) => {
+            assert!(message.contains("2 of 3 orders were not sent"), "{message}");
+        }
+        other => panic!("expected Aborted, got {other:?}"),
+    }
     assert_eq!(broker.executes.borrow().len(), 1);
-    assert_eq!(*broker.cancels.borrow(), vec![55]);
+    // The answer says that order 55 is over, so there is nothing to cancel.
+    assert!(broker.cancels.borrow().is_empty());
     let events = parse_audit_events(&config.audit_path()).unwrap();
     let kill = events.iter().find(|e| e.event == "kill_completed").unwrap();
     assert_eq!(
@@ -420,7 +447,7 @@ fn shutdown_after_partial_cancels_current_and_skips_rest() {
         kill.data
             .get("orders_cancelled_count")
             .and_then(|v| v.as_u64()),
-        Some(3)
+        Some(2)
     );
 }
 
@@ -530,4 +557,26 @@ fn confirm_error_is_aborted() {
         other => panic!("expected Aborted, got {other:?}"),
     }
     assert!(broker.executes.borrow().is_empty());
+}
+
+#[test]
+fn cron_mode_completes_the_window_when_every_order_filled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let shutdown = ShutdownFlag::new();
+    let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), Vec::new());
+    let mut confirm = || -> Result<bool> { panic!("confirm must not be called") };
+    run_with_client(
+        &config,
+        &spec_three(),
+        &opts(true, false, true),
+        &broker,
+        &shutdown,
+        dir.path(),
+        &mut confirm,
+    )
+    .unwrap();
+    let audit = config.audit_path();
+    assert_eq!(completed_counts(&audit, "run_completed"), (3, 3, 0));
+    assert_eq!(completed_counts(&audit, "cron_completed"), (3, 3, 0));
 }

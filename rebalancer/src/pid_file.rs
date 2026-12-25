@@ -70,6 +70,10 @@ pub fn read_pid_file(path: &Path) -> Result<u32> {
         .trim()
         .parse()
         .map_err(|_| Error::Aborted(format!("Invalid PID in file: {}", contents)))?;
+    // Signals read 0 and negative numbers as a group of processes.
+    if pid == 0 || i32::try_from(pid).is_err() {
+        return Err(Error::Aborted(format!("Invalid PID in file: {contents}")));
+    }
     Ok(pid)
 }
 
@@ -112,13 +116,7 @@ impl PidFileGuard {
     /// fails. Drop removes the PID file before it releases the lock. The
     /// empty lock file stays on disk.
     pub fn create(path: PathBuf) -> Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(lock_path(&path))
-            .map_err(Error::Audit)?;
+        let lock = open_lock_file(&path)?;
         if let Err(error) = lock.try_lock_exclusive() {
             return Err(lock_error(error, &path));
         }
@@ -130,13 +128,48 @@ impl PidFileGuard {
     }
 }
 
+/// Holds the lock on `<pid file>.lock` without writing a PID file.
+///
+/// While it exists, no rebalancer can start in this directory.
+#[derive(Debug)]
+pub struct RunLock {
+    _lock: File,
+}
+
+/// Take the lock on `<path>.lock`. `None` means that a live rebalancer holds it.
+///
+/// The operating system releases the lock when its process ends, also after a
+/// crash. The lock therefore tells whether the process in the PID file is still
+/// a rebalancer. The PID alone does not: the system can reuse it.
+pub fn lock_if_free(path: &Path) -> Result<Option<RunLock>> {
+    let lock = open_lock_file(path)?;
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(Some(RunLock { _lock: lock })),
+        Err(error) if is_contended(&error) => Ok(None),
+        Err(error) => Err(Error::Audit(error)),
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path(path))
+        .map_err(Error::Audit)
+}
+
+/// Unix reports a held lock as WouldBlock; Windows as ERROR_LOCK_VIOLATION (33).
+fn is_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
 /// The error `PidFileGuard::create` returns when locking `<path>.lock` fails:
 /// a held lock is `Aborted`, any other failure is `Audit`.
 fn lock_error(error: std::io::Error, path: &Path) -> Error {
-    // Unix reports a held lock as WouldBlock; Windows as ERROR_LOCK_VIOLATION (33).
-    if error.kind() == std::io::ErrorKind::WouldBlock
-        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-    {
+    if is_contended(&error) {
         Error::Aborted(format!(
             "PID file {} is in use by another rebalancer",
             path.display()
@@ -213,6 +246,21 @@ mod tests {
         fs::write(path, "not-a-number").unwrap();
         let result = read_pid_file(path);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_pid_that_addresses_a_group_of_processes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("test.pid");
+        for pid in ["0", "-1", "2147483648", "4294967295"] {
+            fs::write(&pid_path, pid).unwrap();
+            assert!(
+                matches!(read_pid_file(&pid_path), Err(Error::Aborted(_))),
+                "{pid}"
+            );
+        }
+        fs::write(&pid_path, "2147483647").unwrap();
+        assert_eq!(read_pid_file(&pid_path).unwrap(), 2_147_483_647);
     }
 
     #[test]

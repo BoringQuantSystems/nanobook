@@ -12,6 +12,7 @@ use nanobook_broker::ibkr::IbkrBroker;
 use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::execution::{self, RunOptions};
+use nanobook_rebalancer::pid_file::{DEFAULT_PID_FILE, PidFileGuard};
 use nanobook_rebalancer::recovery;
 use nanobook_rebalancer::target::TargetSpec;
 use nanobook_rebalancer::validator;
@@ -169,12 +170,23 @@ fn main() {
                 }
             };
 
+            // A live rebalancer still changes the state, and the gateway
+            // refuses a second connection with its client id.
+            let _guard = match PidFileGuard::create(DEFAULT_PID_FILE.into()) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    eprintln!("Error: {e}");
+                    process::exit(nanobook_rebalancer::error::exit_code(&e));
+                }
+            };
+
             // Try to connect to broker for state comparison
             let mut broker = IbkrBroker::new(
                 &config.connection.host,
                 config.connection.port,
                 config.connection.client_id,
-            );
+            )
+            .with_account(&config.account.id);
             let broker_ref = match broker.connect() {
                 Ok(()) => {
                     println!("Connected to IBKR for broker state comparison.");

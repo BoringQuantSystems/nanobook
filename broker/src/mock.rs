@@ -102,6 +102,7 @@ impl MockBrokerBuilder {
             next_order_id: AtomicU64::new(1),
             submitted_orders: Mutex::new(Vec::new()),
             open_orders: Mutex::new(Vec::new()),
+            cancelled_orders: Mutex::new(Vec::new()),
             open_order_statuses: Mutex::new(None),
         }
     }
@@ -117,7 +118,9 @@ pub struct MockBroker {
     cash_cents: i64,
     next_order_id: AtomicU64,
     submitted_orders: Mutex<Vec<RecordedOrder>>,
-    open_orders: Mutex<Vec<(OrderId, Symbol)>>,
+    open_orders: Mutex<Vec<(OrderId, Symbol, Option<ClientOrderId>)>>,
+    /// Orders ended by `cancel_order`, for `find_order`.
+    cancelled_orders: Mutex<Vec<BrokerOrderStatus>>,
     /// When set, `open_orders` returns these rows instead of `fill_mode`.
     open_order_statuses: Mutex<Option<Vec<BrokerOrderStatus>>>,
 }
@@ -224,7 +227,7 @@ impl Broker for MockBroker {
                 self.open_orders
                     .lock()
                     .expect("open_orders mutex poisoned")
-                    .push((id, order.symbol));
+                    .push((id, order.symbol, order.client_order_id.clone()));
                 Ok(id)
             }
         }
@@ -267,15 +270,14 @@ impl Broker for MockBroker {
 
         Ok(open_ids
             .iter()
-            .copied()
-            .map(|(id, symbol)| BrokerOrderStatus {
-                id,
-                symbol: Some(symbol),
+            .map(|(id, symbol, client_order_id)| BrokerOrderStatus {
+                id: *id,
+                symbol: Some(*symbol),
                 status,
                 filled_quantity: filled,
                 remaining_quantity: remaining,
                 avg_fill_price_cents: 0,
-                client_order_id: None,
+                client_order_id: client_order_id.as_ref().map(|id| id.as_str().to_string()),
             })
             .collect())
     }
@@ -284,11 +286,20 @@ impl Broker for MockBroker {
         if !self.connected {
             return Err(BrokerError::NotConnected);
         }
+        if let Some(order) = self.open_orders()?.into_iter().find(|order| order.id == id) {
+            self.cancelled_orders
+                .lock()
+                .expect("cancelled_orders mutex poisoned")
+                .push(BrokerOrderStatus {
+                    status: OrderState::Cancelled,
+                    ..order
+                });
+        }
         // Remove from open orders list
         self.open_orders
             .lock()
             .expect("open_orders mutex poisoned")
-            .retain(|&(oid, _)| oid != id);
+            .retain(|(oid, _, _)| *oid != id);
         // Rows set by `set_open_order_statuses` are open orders too.
         if let Some(rows) = self
             .open_order_statuses
@@ -299,6 +310,26 @@ impl Broker for MockBroker {
             rows.retain(|row| row.id != id);
         }
         Ok(())
+    }
+
+    /// Finds the order in the open rows and in the cancelled orders.
+    fn find_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+        let mut orders = self.open_orders()?;
+        orders.extend(
+            self.cancelled_orders
+                .lock()
+                .expect("cancelled_orders mutex poisoned")
+                .iter()
+                .cloned(),
+        );
+        Ok(orders.into_iter().find(|order| {
+            order.symbol == Some(*symbol)
+                && order.client_order_id.as_deref() == Some(client_order_id)
+        }))
     }
 
     fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError> {
@@ -491,6 +522,31 @@ mod tests {
             assert_eq!(order.filled_quantity, 100);
             assert_eq!(order.remaining_quantity, 0);
         }
+    }
+
+    #[test]
+    fn find_order_goes_by_symbol_and_client_order_id() {
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(0.5))
+            .build();
+        assert!(matches!(
+            broker.find_order(&aapl(), "nb-1"),
+            Err(BrokerError::NotConnected)
+        ));
+        broker.connect().unwrap();
+        let mut order = market_order();
+        order.client_order_id = Some(ClientOrderId::new("nb-1").unwrap());
+        let id = broker.submit_order(&order).unwrap();
+
+        let found = broker.find_order(&aapl(), "nb-1").unwrap().unwrap();
+        assert_eq!((found.id, found.is_live()), (id, true));
+        assert!(broker.find_order(&aapl(), "nb-2").unwrap().is_none());
+        let other = Symbol::new("MSFT");
+        assert!(broker.find_order(&other, "nb-1").unwrap().is_none());
+
+        broker.cancel_order(id).unwrap();
+        let found = broker.find_order(&aapl(), "nb-1").unwrap().unwrap();
+        assert_eq!(found.status, OrderState::Cancelled);
     }
 
     #[test]

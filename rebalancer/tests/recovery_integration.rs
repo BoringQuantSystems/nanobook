@@ -601,7 +601,7 @@ fn test_broker_reconciliation_incomplete_intent_found() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 0,
-        client_order_id: None,
+        client_order_id: Some("test_client_123".to_string()),
     }]);
 
     // Reconstruct state
@@ -655,7 +655,6 @@ fn test_broker_reconciliation_incomplete_intent_not_found() {
     // Create MockBroker without the order (order was never submitted)
     let mut broker = MockBroker::builder()
         .fill_mode(FillMode::ImmediateFull)
-        .with_position(Symbol::new("AAPL"), 100, 150_00)
         .build();
     broker.connect().unwrap();
 
@@ -735,7 +734,6 @@ fn test_broker_reconciliation_mixed_intents() {
     // 50-share order, 25 filled and 25 still open.
     let mut broker = MockBroker::builder()
         .with_position(Symbol::new("AAPL"), 100, 150_00)
-        .with_position(Symbol::new("MSFT"), 50, 300_00)
         .build();
     broker.connect().unwrap();
     broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
@@ -745,7 +743,7 @@ fn test_broker_reconciliation_mixed_intents() {
         filled_quantity: 25,
         remaining_quantity: 25,
         avg_fill_price_cents: 0,
-        client_order_id: None,
+        client_order_id: Some("client_aapl_123".to_string()),
     }]);
 
     // Reconstruct state
@@ -979,7 +977,7 @@ fn reconcile_appends_submitted_and_failed_in_sequence() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 16_000,
-        client_order_id: None,
+        client_order_id: Some("a".to_string()),
     }]);
     let (state, _) = reconstruct_state(&audit_path).unwrap();
     reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
@@ -1091,9 +1089,21 @@ impl Broker for FailOpenBroker {
         Vec<nanobook_broker::types::BrokerOrderStatus>,
         nanobook_broker::error::BrokerError,
     > {
-        self.calls.set(self.calls.get() + 1);
         Err(nanobook_broker::error::BrokerError::Connection(
             "open orders unavailable".into(),
+        ))
+    }
+    fn find_order(
+        &self,
+        _symbol: &Symbol,
+        _client_order_id: &str,
+    ) -> std::result::Result<
+        Option<nanobook_broker::types::BrokerOrderStatus>,
+        nanobook_broker::error::BrokerError,
+    > {
+        self.calls.set(self.calls.get() + 1);
+        Err(nanobook_broker::error::BrokerError::Connection(
+            "order lookup unavailable".into(),
         ))
     }
     fn cancel_order(

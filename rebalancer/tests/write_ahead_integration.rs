@@ -43,6 +43,13 @@ impl MockBroker {
 }
 
 impl BrokerGateway for MockBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> Result<nanobook_broker::types::Account, BrokerError> {
         unimplemented!()
     }
@@ -70,6 +77,7 @@ impl BrokerGateway for MockBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> Result<OrderResult, BrokerError> {
         *self.call_count.borrow_mut() += 1;
 
@@ -132,6 +140,7 @@ fn test_write_ahead_success() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_ok());
@@ -173,6 +182,7 @@ fn test_write_ahead_permanent_error_no_retry() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_err());
@@ -186,14 +196,15 @@ fn test_write_ahead_permanent_error_no_retry() {
     assert_eq!(events[1].event, "order_failed");
 }
 
-/// Test transient error with retry (but we can't test actual retry delay in unit tests).
+/// Only an order that was certainly not sent is sent again. After a timeout or
+/// a lost connection the order may be live, and a second send could double it.
 #[test]
 fn test_write_ahead_transient_error_classification() {
-    // This test verifies that transient errors are correctly classified
-    // The actual retry logic is tested via mock call count in a separate test
-    let transient_messages = vec!["timeout", "connection lost", "rate limit"];
-
-    for msg in transient_messages {
+    for (msg, calls, event) in [
+        ("timeout", 1, "order_unconfirmed"),
+        ("connection lost", 1, "order_unconfirmed"),
+        ("rate limit", 5, "order_failed"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("test_audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
@@ -208,35 +219,40 @@ fn test_write_ahead_transient_error_classification() {
             description: "Test order",
         };
         let client_order_id = ClientOrderId::derive("test_scope", "AAPL", BrokerSide::Buy, 100);
-        let timeout = Duration::from_secs(30);
-        let sequence_number = 1;
-        let target_spec = "test_target";
 
-        // This will attempt retries but eventually fail after max retries
-        // For testing purposes, we just verify it's classified as transient
         let result = execute_order_with_write_ahead(
             &broker,
             &mut audit,
             &order,
             &client_order_id,
-            timeout,
-            sequence_number,
-            target_spec,
+            Duration::from_secs(30),
+            1,
+            "test_target",
+            &|| false,
         );
 
-        assert!(result.is_err());
-        assert_eq!(broker.call_count(), 5);
-        match result {
-            Err(Error::Order(m)) => assert!(m.contains("after 5 retries")),
-            other => panic!("expected Order, got {other:?}"),
-        }
+        assert_eq!(broker.call_count(), calls, "{msg}");
         let events = parse_audit_events(&audit_path).unwrap();
+        assert_eq!(events.len(), 2, "{msg}");
+        assert_eq!(events[0].event, "order_intent");
         let last = events.last().unwrap();
-        assert_eq!(last.event, "order_failed");
-        assert_eq!(
-            last.data.get("error_type").and_then(|v| v.as_str()),
-            Some("max_retries_exceeded")
-        );
+        assert_eq!(last.event, event, "{msg}");
+        match result {
+            Err(Error::OrderUnconfirmed(m)) if calls == 1 => {
+                assert!(m.contains("may be live or filled"), "{m}");
+                assert!(m.contains(client_order_id.as_str()), "{m}");
+            }
+            Err(Error::Order(m)) if calls == 5 => {
+                assert!(m.contains("order failed"), "{m}");
+                assert_eq!(
+                    last.data.get("error_type").and_then(|v| v.as_str()),
+                    Some("not_sent")
+                );
+                let logged = last.data.to_string();
+                assert!(logged.contains("attempts: 5"), "{logged}");
+            }
+            other => panic!("{msg}: unexpected {other:?}"),
+        }
     }
 }
 
@@ -273,6 +289,7 @@ fn test_write_ahead_audit_write_failure() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_ok());

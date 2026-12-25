@@ -8,7 +8,7 @@ use nanobook_broker::ibkr::orders;
 use nanobook_broker::{
     BrokerSide, ClientOrderId,
     error::BrokerError,
-    types::{Account, Position, Quote},
+    types::{Account, BrokerOrderStatus, Position, Quote},
 };
 
 use crate::config::Config;
@@ -26,6 +26,26 @@ pub trait BrokerGateway {
     fn positions(&self) -> BrokerResult<Vec<Position>>;
     fn prices(&self, symbols: &[Symbol]) -> BrokerResult<Vec<(Symbol, i64)>>;
     fn quotes(&self, symbols: &[Symbol]) -> BrokerResult<Vec<Quote>>;
+    /// Live orders of the account in instruments that this gateway trades,
+    /// from every source: this program, other API clients and manual entry.
+    ///
+    /// Return an error when the list cannot be read in full. A run does not
+    /// start while one of these orders is in a symbol that it may trade.
+    fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>>;
+
+    /// Send one limit order and wait until it is over.
+    ///
+    /// After `timeout`, or as soon as `stop` returns true, the implementation
+    /// cancels what is left and waits for the confirmation.
+    ///
+    /// - `Ok`: the broker confirmed the end of the order. Nothing of it is live.
+    /// - [`BrokerError::OrderUnconfirmed`], [`BrokerError::ConnectionLost`] and
+    ///   [`BrokerError::Connection`]: the order may be live or filled. The
+    ///   rebalancer stops the run and sends nothing more.
+    /// - [`BrokerError::RateLimit`] and [`BrokerError::NotConnected`]: the order
+    ///   was **not** sent. Only these two are tried again.
+    /// - Any other error: the broker refused the order, or it was not sent.
+    #[allow(clippy::too_many_arguments)]
     fn execute_limit_order(
         &self,
         symbol: Symbol,
@@ -34,13 +54,12 @@ pub trait BrokerGateway {
         limit_price_cents: i64,
         client_order_id: Option<&ClientOrderId>,
         timeout: Duration,
+        stop: &dyn Fn() -> bool,
     ) -> BrokerResult<orders::OrderResult>;
 
-    /// Cancel a pending broker order.
+    /// Cancel a live broker order.
     ///
-    /// The rebalancer does not call this in the normal order path today
-    /// (timeouts are handled inside `execute_limit_order`), but exposing it here
-    /// lets cancellation paths use the same write-ahead audit discipline.
+    /// A run does not call this: `execute_limit_order` ends every order itself.
     fn cancel_order(&self, order_id: u64) -> BrokerResult<()> {
         let _ = order_id;
         Err(BrokerError::Other(
@@ -70,6 +89,15 @@ impl BrokerGateway for IbkrClient {
         Ok(quotes)
     }
 
+    fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
+        Ok(self
+            .all_open_orders()?
+            .into_iter()
+            .filter(|order| order.is_usd_stock && order.status.is_live())
+            .map(|order| order.status)
+            .collect())
+    }
+
     fn execute_limit_order(
         &self,
         symbol: Symbol,
@@ -78,35 +106,36 @@ impl BrokerGateway for IbkrClient {
         limit_price_cents: i64,
         client_order_id: Option<&ClientOrderId>,
         timeout: Duration,
+        stop: &dyn Fn() -> bool,
     ) -> BrokerResult<orders::OrderResult> {
         let shares = i64::try_from(shares)
             .map_err(|_| BrokerError::Order("share quantity exceeds i64::MAX".into()))?;
 
-        orders::execute_limit_order(
-            self.inner(),
+        self.execute_limit_order(
             symbol,
             side,
             shares,
             limit_price_cents,
             client_order_id,
             timeout,
-            None, // TODO: pass dedup cache when available
+            stop,
         )
     }
 
     fn cancel_order(&self, order_id: u64) -> BrokerResult<()> {
         let order_id = i32::try_from(order_id)
             .map_err(|_| BrokerError::Order("order id exceeds i32::MAX".into()))?;
-        orders::cancel_order(self.inner(), order_id)
+        self.cancel_order(order_id)
     }
 }
 
+/// Connect to IB Gateway or TWS. Reads and orders use only the configured account.
 pub fn connect_ibkr(config: &Config) -> Result<Box<dyn BrokerGateway>> {
     IbkrClient::connect(
         &config.connection.host,
         config.connection.port,
         config.connection.client_id,
     )
-    .map(|client| Box::new(client) as Box<dyn BrokerGateway>)
+    .map(|client| Box::new(client.with_account(&config.account.id)) as Box<dyn BrokerGateway>)
     .map_err(|e| Error::Connection(e.to_string()))
 }

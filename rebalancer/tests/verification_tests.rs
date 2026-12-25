@@ -101,7 +101,9 @@ fn test_no_duplicate_orders_idempotency() {
         side: BrokerSide::Buy,
         quantity: 50,
         order_type: BrokerOrderType::Market,
-        client_order_id: None,
+        client_order_id: Some(
+            nanobook_broker::types::ClientOrderId::new("client_aapl_idempotency").unwrap(),
+        ),
     };
     broker.submit_order(&order).unwrap();
 
@@ -649,7 +651,7 @@ fn test_broker_reconciliation_finds_order() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 0,
-        client_order_id: None,
+        client_order_id: Some("client_aapl_reconcile".to_string()),
     }]);
 
     // Run broker reconciliation
@@ -723,7 +725,9 @@ fn test_recovery_does_not_resubmit_idempotency() {
         side: BrokerSide::Buy,
         quantity: 50,
         order_type: BrokerOrderType::Market,
-        client_order_id: None,
+        client_order_id: Some(
+            nanobook_broker::types::ClientOrderId::new("client_aapl_no_resubmit").unwrap(),
+        ),
     };
     broker.submit_order(&order).unwrap();
 

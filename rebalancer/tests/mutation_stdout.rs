@@ -68,6 +68,13 @@ struct StubBroker {
 }
 
 impl BrokerGateway for StubBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> BrokerResult<Account> {
         Ok(Account {
             equity_cents: self.equity_cents,
@@ -113,6 +120,7 @@ impl BrokerGateway for StubBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> BrokerResult<OrderResult> {
         Err(BrokerError::Order("dry run only".into()))
     }

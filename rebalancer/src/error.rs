@@ -45,6 +45,11 @@ pub enum Error {
     #[error("IBKR order error: {0}")]
     Order(String),
 
+    /// A sent order has no confirmed end. It may be live or filled, so the run
+    /// stops and sends nothing more.
+    #[error("order state unknown: {0}")]
+    OrderUnconfirmed(String),
+
     #[error("execution aborted: {0}")]
     Aborted(String),
 

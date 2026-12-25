@@ -36,12 +36,46 @@ pub struct TargetPosition {
 }
 
 /// Optional per-run constraint overrides.
+///
+/// A value replaces the value of `config.toml` for this run, also when it is
+/// less strict. Whoever writes the target file can therefore raise these limits.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Constraints {
     pub max_position_pct: Option<f64>,
     pub max_leverage: Option<f64>,
     pub min_trade_usd: Option<f64>,
+}
+
+impl Constraints {
+    /// The same ranges as the `[risk]` section of `config.toml`.
+    fn validate(&self) -> Result<()> {
+        if self
+            .max_position_pct
+            .is_some_and(|value| !(value > 0.0 && value <= 1.0))
+        {
+            return Err(Error::Target(
+                "constraints.max_position_pct must be in (0.0, 1.0]".into(),
+            ));
+        }
+        if self
+            .max_leverage
+            .is_some_and(|value| !(value >= 1.0 && value.is_finite()))
+        {
+            return Err(Error::Target(
+                "constraints.max_leverage must be >= 1.0".into(),
+            ));
+        }
+        if self
+            .min_trade_usd
+            .is_some_and(|value| !(value >= 0.0 && value.is_finite()))
+        {
+            return Err(Error::Target(
+                "constraints.min_trade_usd must be >= 0".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TargetSpec {
@@ -104,6 +138,10 @@ impl TargetSpec {
                     t.symbol
                 )));
             }
+        }
+
+        if let Some(constraints) = &self.constraints {
+            constraints.validate()?;
         }
 
         // Sum of absolute weights should be reasonable (allow up to max_leverage)
@@ -306,6 +344,34 @@ mod tests {
         let c = spec.constraints.unwrap();
         assert_eq!(c.max_position_pct, Some(0.5));
         assert_eq!(c.max_leverage, Some(2.0));
+    }
+
+    #[test]
+    fn constraints_have_the_ranges_of_the_config() {
+        let parse = |field: &str, value: &str| {
+            TargetSpec::from_json(&format!(
+                r#"{{"timestamp": "2026-02-08T15:30:00Z",
+                     "targets": [{{"symbol": "AAPL", "weight": 0.5}}],
+                     "constraints": {{"{field}": {value}}}}}"#
+            ))
+        };
+        for (field, value) in [
+            ("max_position_pct", "0"),
+            ("max_position_pct", "1.01"),
+            ("max_leverage", "0.99"),
+            ("max_leverage", "-2"),
+            ("min_trade_usd", "-1"),
+        ] {
+            let error = parse(field, value).unwrap_err().to_string();
+            assert!(error.contains(field), "{field} = {value}: {error}");
+        }
+        for (field, value) in [
+            ("max_position_pct", "1.0"),
+            ("max_leverage", "1.0"),
+            ("min_trade_usd", "0"),
+        ] {
+            parse(field, value).unwrap();
+        }
     }
 
     #[test]

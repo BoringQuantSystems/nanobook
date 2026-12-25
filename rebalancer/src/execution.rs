@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use nanobook::Symbol;
 use nanobook_broker::error::BrokerError;
 use nanobook_broker::ibkr::orders::{self, OrderOutcome};
-use nanobook_broker::types::{Account, Position, Quote};
+use nanobook_broker::types::{Account, BrokerOrderStatus, Position, Quote};
 use nanobook_broker::{BrokerSide, ClientOrderId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{error, info, warn};
@@ -128,7 +128,6 @@ fn pause_after(index: usize, count: usize) -> bool {
 }
 
 /// Seconds to wait before retry after failed `attempt` (one-based): 1, 2, 4, 8, 16.
-#[cfg_attr(not(feature = "write_ahead_logging"), allow(dead_code))]
 fn retry_backoff_secs(attempt: u32) -> u64 {
     2u64.pow(attempt - 1)
 }
@@ -353,7 +352,15 @@ pub fn run_with_client(
         summary.cash_cents as f64 / 100.0,
     );
 
-    // 4. Fetch current positions (convert from broker types to rebalancer types)
+    // 4. Read the open orders, then the positions. In this order a fill in
+    // between is in the positions. The other order could miss it.
+    let open_orders = as_connection_error(client.open_orders())?;
+    audit.log(
+        audit::OPEN_ORDERS_CHECKED_EVENT,
+        serde_json::json!({ "count": open_orders.len() }),
+    )?;
+
+    // Fetch current positions (convert from broker types to rebalancer types)
     let broker_positions = {
         let _span =
             tracing::info_span!("fetch_positions", equity_cents = summary.equity_cents).entered();
@@ -381,6 +388,11 @@ pub fn run_with_client(
     // - This check prevents the rebalancer from making decisions based on outdated information
     let all_symbols = collect_all_symbols(&positions, target);
 
+    match refuse_open_orders(&open_orders, &all_symbols) {
+        Err(error) if opts.dry_run => println!("WARNING: a real run would stop here: {error}"),
+        result => result?,
+    }
+
     // Fetch quotes and check staleness
     let quotes = {
         let _span = tracing::info_span!("fetch_quotes", symbol_count = all_symbols.len()).entered();
@@ -393,23 +405,16 @@ pub fn run_with_client(
             config.execution.quote_staleness_threshold_sec,
         )?
     };
-    for quote in &quotes {
-        if quote.is_stale(config.execution.quote_staleness_threshold_sec) {
-            let age_sec = quote.timestamp.elapsed().unwrap_or_default().as_secs();
-            return Err(Error::StaleQuote {
-                symbol: quote.symbol.as_str().to_string(),
-                age_sec,
-                threshold_sec: config.execution.quote_staleness_threshold_sec,
-            });
-        }
-    }
+    require_fresh_quotes(&quotes, config.execution.quote_staleness_threshold_sec)?;
 
     // Extract mid prices from quotes for diff computation
     let prices = quote_mid_prices(&quotes);
+    require_prices(&all_symbols, &prices)?;
 
     // 6. Compute diff
     let targets = target.as_target_pairs();
-    let min_trade_cents = (config.risk.min_trade_usd * 100.0) as i64;
+    let risk_config = apply_constraint_overrides(&config.risk, target);
+    let min_trade_cents = (risk_config.min_trade_usd * 100.0) as i64;
 
     let orders = {
         let _span = tracing::info_span!(
@@ -444,16 +449,7 @@ pub fn run_with_client(
     if orders.is_empty() {
         println!("\nNo rebalancing needed — portfolio matches target.");
         audit.log_simple("no_rebalance_needed")?;
-        #[cfg(feature = "write_ahead_logging")]
-        audit::log_run_completed_checkpoint(
-            &mut audit,
-            next_checkpoint_sequence(&mut checkpoint_sequence),
-            0,
-            0,
-            0,
-        )?;
-        #[cfg(not(feature = "write_ahead_logging"))]
-        audit::log_run_completed(&mut audit, 0, 0, 0)?;
+        log_run_end(&mut audit, &mut checkpoint_sequence, 0, 0, 0)?;
         return Ok(());
     }
 
@@ -465,12 +461,12 @@ pub fn run_with_client(
     let current_qty: FxHashMap<Symbol, i64> =
         positions.iter().map(|p| (p.symbol, p.quantity)).collect();
 
-    let risk_config = apply_constraint_overrides(&config.risk, target);
     let risk_report = {
         let _span = tracing::info_span!("risk_check", order_count = orders.len()).entered();
         risk::check_risk(
             &orders,
-            summary.equity_cents,
+            &summary,
+            config.account.account_type,
             &targets,
             &prices,
             &current_qty,
@@ -497,6 +493,7 @@ pub fn run_with_client(
     // 9. Dry run stops here
     if opts.dry_run {
         println!("\n[DRY RUN] No orders submitted.");
+        log_run_end(&mut audit, &mut checkpoint_sequence, 0, 0, 0)?;
         return Ok(());
     }
 
@@ -507,10 +504,16 @@ pub fn run_with_client(
         if !confirmed {
             println!("Aborted.");
             audit.log("user_confirmed", serde_json::json!({"approved": false}))?;
+            log_run_end(&mut audit, &mut checkpoint_sequence, 0, 0, 0)?;
             return Ok(());
         }
 
         audit.log("user_confirmed", serde_json::json!({"approved": true}))?;
+
+        // The prompt can wait for minutes. The prices and the broker's state
+        // must still hold.
+        require_fresh_quotes(&quotes, config.execution.quote_staleness_threshold_sec)?;
+        refuse_open_orders(&as_connection_error(client.open_orders())?, &all_symbols)?;
     }
 
     // 11. Execute orders
@@ -519,24 +522,20 @@ pub fn run_with_client(
     let _execute_guard = execute_span.enter();
     let mut submitted = 0;
     let mut filled = 0;
+    let mut partial = 0;
     let mut failed = 0;
+    let mut skipped = 0;
+    let mut closing_trade_incomplete = false;
     let shutdown_started_at = Instant::now();
 
     for (i, order) in orders.iter().enumerate() {
         if shutdown.is_requested() {
-            let cancelled = orders.len().saturating_sub(i);
-            warn!(
-                "Graceful shutdown requested before order {}; skipping {} queued orders",
-                i + 1,
-                cancelled
-            );
-            audit::log_kill_completed(
+            return Err(stop_for_shutdown(
                 &mut audit,
-                "graceful",
-                cancelled,
-                shutdown_started_at.elapsed().as_secs_f64(),
-            )?;
-            return Ok(());
+                i,
+                orders.len(),
+                shutdown_started_at,
+            )?);
         }
 
         let _order_span = tracing::info_span!(
@@ -560,6 +559,22 @@ pub fn run_with_client(
             order.limit_price_cents as f64 / 100.0,
         );
 
+        // The risk check counted on the closing trades. Without them, a new
+        // position could exceed the limits or have no money behind it.
+        if closing_trade_incomplete && !order.action.reduces_exposure() {
+            println!("SKIPPED (a closing trade did not fill)");
+            warn!("Skip {}: a closing trade did not fill", order.symbol);
+            audit.log(
+                "order_skipped",
+                serde_json::json!({
+                    "symbol": order.symbol.as_str(),
+                    "reason": "closing_trade_incomplete",
+                }),
+            )?;
+            skipped += 1;
+            continue;
+        }
+
         submitted += 1;
 
         let client_order_id = derive_client_order_id(target, order)?;
@@ -573,11 +588,11 @@ pub fn run_with_client(
             timeout,
             order_sequence,
             &target_spec_ref,
+            &|| shutdown.is_requested(),
         );
         checkpoint_sequence = checkpoint_sequence.max(order_sequence.saturating_add(1));
-        let mut current_order_to_cancel = None;
 
-        match execution_result {
+        let complete = match execution_result {
             Ok(result) => {
                 #[cfg(feature = "write_ahead_logging")]
                 audit::log_order_filled_checkpoint(
@@ -605,8 +620,8 @@ pub fn run_with_client(
                             "Partial fill for {}: {}/{}",
                             order.symbol, result.filled_shares, order.shares
                         );
-                        current_order_to_cancel = Some(result.order_id);
                         filled += 1; // count as filled (partially)
+                        partial += 1;
                     }
                     OrderOutcome::Cancelled => {
                         println!("CANCELLED");
@@ -617,38 +632,37 @@ pub fn run_with_client(
                         failed += 1;
                     }
                 }
+                result.status == OrderOutcome::Filled
             }
-            Err(e) => {
+            // The broker refused this order. The other orders can still go out.
+            Err(Error::Order(e)) => {
                 println!("ERROR: {e}");
                 error!("Order execution failed for {}: {e}", order.symbol);
                 failed += 1;
+                false
             }
-        }
+            // An order in an unknown state, a lost connection or an audit log
+            // that cannot be written: nothing more may be sent.
+            Err(e) => {
+                println!("STOPPED: {e}");
+                error!(
+                    "Run stopped at order {}/{} ({}): {e}",
+                    i + 1,
+                    orders.len(),
+                    order.symbol
+                );
+                return Err(e);
+            }
+        };
+        closing_trade_incomplete |= !complete && order.action.reduces_exposure();
 
         if shutdown.is_requested() {
-            let mut cancelled = remaining_orders_after(i, orders.len());
-            if let Some(order_id) = current_order_to_cancel {
-                cancel_order_with_write_ahead(
-                    client,
-                    &mut audit,
-                    &mut checkpoint_sequence,
-                    u64::try_from(order_id).unwrap_or_default(),
-                    "graceful_shutdown_partial_fill",
-                )?;
-                cancelled += 1;
-            }
-            warn!(
-                "Graceful shutdown requested after order {}; cancelling/skipping {} remaining orders",
-                i + 1,
-                cancelled
-            );
-            audit::log_kill_completed(
+            return Err(stop_for_shutdown(
                 &mut audit,
-                "graceful",
-                cancelled,
-                shutdown_started_at.elapsed().as_secs_f64(),
-            )?;
-            return Ok(());
+                i + 1,
+                orders.len(),
+                shutdown_started_at,
+            )?);
         }
 
         // Rate limiting between orders
@@ -699,7 +713,11 @@ pub fn run_with_client(
 
     // 13. Log completion after post-execution reconciliation so the final
     // checkpoint means all broker-observed state was captured.
-    if let Some(cron) = cron_mode {
+    //
+    // A window is complete only when every order filled in full. Otherwise the
+    // next cron call may run it again: it starts from the real positions.
+    let complete = partial == 0 && failed == 0 && skipped == 0;
+    if complete && let Some(cron) = cron_mode {
         let window_id = target.window_id();
         audit::log_cron_completed(
             &mut audit,
@@ -710,23 +728,130 @@ pub fn run_with_client(
             failed,
         )?;
     }
-    #[cfg(feature = "write_ahead_logging")]
-    audit::log_run_completed_checkpoint(
+    log_run_end(
         &mut audit,
-        next_checkpoint_sequence(&mut checkpoint_sequence),
+        &mut checkpoint_sequence,
         submitted,
         filled,
         failed,
     )?;
-    #[cfg(not(feature = "write_ahead_logging"))]
-    audit::log_run_completed(&mut audit, submitted, filled, failed)?;
 
     println!(
         "\n{submitted} submitted, {filled} filled, {failed} failed. Audit logged to {}",
         audit_path.display()
     );
 
+    if complete {
+        Ok(())
+    } else {
+        Err(Error::Order(format!(
+            "rebalance incomplete: of {} orders, {} filled, {partial} filled in part, \
+             {failed} failed, {skipped} not sent",
+            orders.len(),
+            filled - partial,
+        )))
+    }
+}
+
+/// Log the end of a run whose state is known.
+fn log_run_end(
+    audit: &mut AuditLog,
+    checkpoint_sequence: &mut u64,
+    submitted: usize,
+    filled: usize,
+    failed: usize,
+) -> Result<()> {
+    #[cfg(feature = "write_ahead_logging")]
+    audit::log_run_completed_checkpoint(
+        audit,
+        next_checkpoint_sequence(checkpoint_sequence),
+        submitted,
+        filled,
+        failed,
+    )?;
+    #[cfg(not(feature = "write_ahead_logging"))]
+    {
+        let _ = checkpoint_sequence;
+        audit::log_run_completed(audit, submitted, filled, failed)?;
+    }
     Ok(())
+}
+
+/// Log a stop by SIGTERM and return the error that ends the run.
+///
+/// Every order that was sent is over: `execute_limit_order` ends them.
+fn stop_for_shutdown(
+    audit: &mut AuditLog,
+    sent: usize,
+    total: usize,
+    started_at: Instant,
+) -> Result<Error> {
+    let not_sent = total.saturating_sub(sent);
+    warn!("Shutdown requested after {sent} of {total} orders; {not_sent} orders are not sent");
+    audit::log_kill_completed(
+        audit,
+        "graceful",
+        not_sent,
+        started_at.elapsed().as_secs_f64(),
+    )?;
+    Ok(Error::Aborted(format!(
+        "stopped by a shutdown request: {not_sent} of {total} orders were not sent"
+    )))
+}
+
+fn require_fresh_quotes(quotes: &[Quote], threshold_sec: u64) -> Result<()> {
+    match quotes.iter().find(|quote| quote.is_stale(threshold_sec)) {
+        None => Ok(()),
+        Some(quote) => Err(Error::StaleQuote {
+            symbol: quote.symbol.as_str().to_string(),
+            age_sec: quote.timestamp.elapsed().unwrap_or_default().as_secs(),
+            threshold_sec,
+        }),
+    }
+}
+
+/// Without a price, the diff would leave a symbol out and the run would look
+/// complete.
+fn require_prices(symbols: &[Symbol], prices: &[(Symbol, i64)]) -> Result<()> {
+    let missing: Vec<&str> = symbols
+        .iter()
+        .filter(|symbol| !prices.iter().any(|(s, price)| s == *symbol && *price > 0))
+        .map(Symbol::as_str)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Order(format!(
+            "no usable price for {}",
+            missing.join(", ")
+        )))
+    }
+}
+
+/// A live order in a symbol that this run may trade makes the plan wrong: when
+/// it fills, the position is off by its size. An order without a readable
+/// symbol counts too.
+fn refuse_open_orders(open_orders: &[BrokerOrderStatus], symbols: &[Symbol]) -> Result<()> {
+    let conflicts: Vec<String> = open_orders
+        .iter()
+        .filter(|order| order.is_live())
+        .filter(|order| order.symbol.is_none_or(|symbol| symbols.contains(&symbol)))
+        .map(|order| {
+            let symbol = order
+                .symbol
+                .map_or_else(|| "unknown symbol".to_string(), |s| s.as_str().to_string());
+            format!("{} ({symbol})", order.id.0)
+        })
+        .collect();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Order(format!(
+            "the account has open orders in symbols of this run: {}. \
+             Cancel them or let them finish, then run again",
+            conflicts.join(", ")
+        )))
+    }
 }
 
 /// Show current IBKR positions.
@@ -1058,55 +1183,54 @@ pub fn cancel_order_with_write_ahead(
         .map_err(|e| Error::Order(format!("cancel failed for order {order_id}: {e}")))
 }
 
-/// Determine if a broker error is transient (retryable) or permanent.
-///
-/// Transient errors: network timeouts, connection resets, rate limits
-/// Permanent errors: invalid symbol, insufficient margin, authentication failures
-#[cfg_attr(not(feature = "write_ahead_logging"), allow(dead_code))]
-fn is_transient_error(error: &BrokerError) -> bool {
-    match error {
-        BrokerError::Connection(_) => true,
-        BrokerError::NotConnected => true,
-        BrokerError::RateLimit => true,
-        BrokerError::ConnectionLost { .. } => true,
-        BrokerError::ReconnectFailed { .. } => true,
-        // Permanent errors
-        BrokerError::InvalidSymbol(_) => false,
-        BrokerError::Auth(_) => false,
-        BrokerError::Order(_) => false, // Most order errors are permanent
-        BrokerError::DuplicateOrder { .. } => false,
-        BrokerError::CancelReject { .. } => false,
-        BrokerError::NonFiniteValue { .. } => false,
-        BrokerError::ValueOutOfRange { .. } => false,
-        BrokerError::NoQuoteForMarketOrder { .. } => false,
-        BrokerError::MarketOrderRejected => false,
-        BrokerError::Other(_) => false, // Conservative: treat as permanent
-    }
+/// True when the order was certainly not sent, so that sending it is safe.
+fn was_not_sent(error: &BrokerError) -> bool {
+    matches!(error, BrokerError::RateLimit | BrokerError::NotConnected)
 }
 
-/// Execute an order with write-ahead logging and retry logic.
+/// True when the order may be live or filled. It must not be sent again.
 ///
-/// This function encapsulates the order submission with write-ahead logging:
-/// 1. Log OrderIntent checkpoint BEFORE calling the broker
-/// 2. Execute the order via the broker
-/// 3. Log success (OrderSubmitted) or failure (OrderFailed)
-/// 4. Implement retry logic with exponential backoff for transient errors
+/// A plain connection error counts too: it does not say whether the request
+/// went out before the connection broke.
+fn may_be_live(error: &BrokerError) -> bool {
+    error.order_may_be_live()
+        || matches!(
+            error,
+            BrokerError::Connection(_) | BrokerError::ReconnectFailed { .. }
+        )
+}
+
+/// Wait before the next attempt. Return false when `stop` ends the wait.
+fn wait_before_retry(delay: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let started_at = Instant::now();
+    while started_at.elapsed() < delay {
+        if stop() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50).min(delay));
+    }
+    !stop()
+}
+
+/// Send one order, with an audit record before and after.
 ///
-/// # Arguments
+/// The record before the send is on disk before the broker is called:
+/// `order_intent` with the `write_ahead_logging` feature, `order_sending`
+/// without it. A crash in between therefore leaves a trace.
 ///
-/// * `broker` - The broker gateway to execute the order
-/// * `audit` - The audit log for write-ahead logging
-/// * `order` - The rebalance order to execute
-/// * `client_order_id` - The client-side idempotency key for the order
-/// * `timeout` - Timeout for the order execution
-/// * `sequence_number` - Sequence number for checkpoint logging
-/// * `target_spec` - Target spec reference for audit context
+/// The order is sent again only when the broker layer says that it was not
+/// sent (`RateLimit`, `NotConnected`), at most five times. It is never sent
+/// again after an unclear answer.
 ///
-/// # Returns
+/// `stop` ends the order early: what is left of it is cancelled.
 ///
-/// * `Ok(OrderResult)` - The order execution result
-/// * `Err(Error)` - The error if all retries are exhausted or a permanent error occurs
-#[cfg(feature = "write_ahead_logging")]
+/// # Errors
+///
+/// - [`Error::Order`]: refused or not sent. The next order can go out.
+/// - [`Error::OrderUnconfirmed`]: the order may be live or filled. Stop the run.
+/// - [`Error::Connection`]: not sent, and no connection. Stop the run.
+/// - [`Error::Audit`]: the audit log cannot be written. Stop the run.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_order_with_write_ahead(
     broker: &dyn BrokerGateway,
     audit: &mut AuditLog,
@@ -1115,134 +1239,105 @@ pub fn execute_order_with_write_ahead(
     timeout: Duration,
     sequence_number: u64,
     target_spec: &str,
+    stop: &dyn Fn() -> bool,
 ) -> Result<orders::OrderResult> {
+    const MAX_ATTEMPTS: u32 = 5;
+
     let side = action_to_side(order.action);
     let shares = u64::try_from(order.shares)
         .map_err(|_| Error::Order(format!("invalid share quantity for order {order:?}")))?;
-    let client_order_id_str = client_order_id.as_str();
-    let timestamp = Utc::now();
-    let execution_context = format!("rebalance_run:{sequence_number}");
+    let id = client_order_id.as_str();
 
-    // Log OrderIntent checkpoint BEFORE calling the broker (write-ahead logging)
+    #[cfg(feature = "write_ahead_logging")]
     audit::log_order_intent_checkpoint(
         audit,
         sequence_number,
         order,
-        client_order_id_str,
-        timestamp,
+        id,
+        Utc::now(),
         target_spec,
-        &execution_context,
+        &format!("rebalance_run:{sequence_number}"),
     )?;
+    #[cfg(not(feature = "write_ahead_logging"))]
+    {
+        let _ = sequence_number;
+        audit::log_order_sending(audit, order, id, target_spec)?;
+    }
 
-    // Retry loop with exponential backoff
-    let mut attempt = 0;
-    let max_retries = 5;
-
-    loop {
-        attempt += 1;
-
-        match broker.execute_limit_order(
+    let mut attempt = 1;
+    let broker_error = loop {
+        let error = match broker.execute_limit_order(
             order.symbol,
             side,
             shares,
             order.limit_price_cents,
             Some(client_order_id),
             timeout,
+            stop,
         ) {
             Ok(result) => {
-                // Log OrderSubmitted checkpoint on success
+                #[cfg(feature = "write_ahead_logging")]
                 audit::log_order_submitted_checkpoint(
                     audit,
                     sequence_number.saturating_add(1),
                     order,
                     result.order_id,
                 )?;
+                #[cfg(not(feature = "write_ahead_logging"))]
+                audit::log_order_submitted(audit, order, result.order_id)?;
                 return Ok(result);
             }
-            Err(broker_error) => {
-                // Check if error is transient (retryable)
-                if is_transient_error(&broker_error) {
-                    if attempt < max_retries {
-                        // Calculate exponential backoff: 1s, 2s, 4s, 8s, 16s
-                        let backoff_secs = retry_backoff_secs(attempt);
-                        warn!(
-                            "Transient error on attempt {}/{} (will retry in {}s): {}",
-                            attempt, max_retries, backoff_secs, broker_error
-                        );
-                        std::thread::sleep(Duration::from_secs(backoff_secs));
-                        continue;
-                    } else {
-                        // Max retries exceeded - log failure and return error
-                        error!(
-                            "Max retries ({}) exceeded for order {}: {}",
-                            max_retries, order.symbol, broker_error
-                        );
-                        audit::log_order_failed_checkpoint(
-                            audit,
-                            sequence_number.saturating_add(1),
-                            "max_retries_exceeded",
-                            &format!("{} (attempts: {})", broker_error, attempt),
-                            &format!(
-                                "symbol:{}, client_order_id:{}",
-                                order.symbol, client_order_id_str
-                            ),
-                        )?;
-                        return Err(Error::Order(format!(
-                            "order failed after {} retries: {}",
-                            max_retries, broker_error
-                        )));
-                    }
-                } else {
-                    // Permanent error - log failure and return immediately
-                    error!(
-                        "Permanent error for order {}: {}",
-                        order.symbol, broker_error
-                    );
-                    audit::log_order_failed_checkpoint(
-                        audit,
-                        sequence_number.saturating_add(1),
-                        "permanent_error",
-                        &broker_error.to_string(),
-                        &format!(
-                            "symbol:{}, client_order_id:{}",
-                            order.symbol, client_order_id_str
-                        ),
-                    )?;
-                    return Err(Error::Order(format!("order failed: {}", broker_error)));
-                }
-            }
+            Err(error) => error,
+        };
+        if !was_not_sent(&error) || attempt == MAX_ATTEMPTS {
+            break error;
         }
+        let delay = Duration::from_secs(retry_backoff_secs(attempt));
+        warn!(
+            "{} was not sent on attempt {attempt}/{MAX_ATTEMPTS} (next in {delay:?}): {error}",
+            order.symbol
+        );
+        if !wait_before_retry(delay, stop) {
+            break error;
+        }
+        attempt += 1;
+    };
+
+    if may_be_live(&broker_error) {
+        error!("{} has no confirmed end: {broker_error}", order.symbol);
+        audit::log_order_unconfirmed(audit, order, id, &broker_error.to_string())?;
+        return Err(Error::OrderUnconfirmed(format!(
+            "{} {} {} (client order id {id}) may be live or filled: {broker_error}. \
+             No more orders are sent. Check the account, then use `rebalancer recover`",
+            order.action, order.shares, order.symbol
+        )));
     }
-}
 
-/// Fallback function for when write_ahead_logging feature is disabled.
-///
-/// This function provides backward compatibility by directly calling the broker
-/// without write-ahead logging or retry logic.
-#[cfg(not(feature = "write_ahead_logging"))]
-pub fn execute_order_with_write_ahead(
-    broker: &dyn BrokerGateway,
-    _audit: &mut AuditLog,
-    order: &RebalanceOrder,
-    client_order_id: &ClientOrderId,
-    timeout: Duration,
-    _sequence_number: u64,
-    _target_spec: &str,
-) -> Result<orders::OrderResult> {
-    let side = action_to_side(order.action);
-    let shares = u64::try_from(order.shares)
-        .map_err(|_| Error::Order(format!("invalid share quantity for order {order:?}")))?;
+    error!("Order for {} failed: {broker_error}", order.symbol);
+    let error_type = if was_not_sent(&broker_error) {
+        "not_sent"
+    } else {
+        "permanent_error"
+    };
+    let message = format!("{broker_error} (attempts: {attempt})");
+    let context = format!("symbol:{}, client_order_id:{id}", order.symbol);
+    #[cfg(feature = "write_ahead_logging")]
+    audit::log_order_failed_checkpoint(
+        audit,
+        sequence_number.saturating_add(1),
+        error_type,
+        &message,
+        &context,
+    )?;
+    #[cfg(not(feature = "write_ahead_logging"))]
+    audit::log_order_failed(audit, error_type, &message, &context)?;
 
-    broker
-        .execute_limit_order(
-            order.symbol,
-            side,
-            shares,
-            order.limit_price_cents,
-            Some(client_order_id),
-            timeout,
-        )
-        .map_err(|e| Error::Order(e.to_string()))
+    match broker_error {
+        BrokerError::NotConnected | BrokerError::Auth(_) => {
+            Err(Error::Connection(format!("order not sent: {broker_error}")))
+        }
+        _ => Err(Error::Order(format!("order failed: {broker_error}"))),
+    }
 }
 
 #[cfg(test)]
@@ -1268,68 +1363,62 @@ mod tests {
         assert_eq!(secs, vec![1, 2, 4, 8, 16]);
     }
 
+    /// Every error that is safe to send again, may be live, or is neither.
+    /// Sending again after an unclear answer can double an order.
     #[test]
-    fn test_is_transient_error_connection() {
-        assert!(is_transient_error(&BrokerError::Connection(
-            "timeout".to_string()
-        )));
-        assert!(is_transient_error(&BrokerError::NotConnected));
+    fn broker_errors_are_sorted_by_what_happened_to_the_order() {
+        let not_sent = [BrokerError::NotConnected, BrokerError::RateLimit];
+        for error in &not_sent {
+            assert!(was_not_sent(error), "{error}");
+            assert!(!may_be_live(error), "{error}");
+        }
+
+        let unclear = [
+            BrokerError::Connection("timeout".into()),
+            BrokerError::ConnectionLost {
+                order_id: 123,
+                filled_quantity: 100,
+            },
+            BrokerError::ReconnectFailed {
+                attempts: 3,
+                reason: "timeout".into(),
+            },
+            BrokerError::OrderUnconfirmed {
+                order_id: None,
+                filled_quantity: 0,
+                reason: "no answer".into(),
+            },
+        ];
+        for error in &unclear {
+            assert!(!was_not_sent(error), "{error}");
+            assert!(may_be_live(error), "{error}");
+        }
+
+        let refused = [
+            BrokerError::InvalidSymbol("BAD".into()),
+            BrokerError::Auth("unauthorized".into()),
+            BrokerError::Order("insufficient margin".into()),
+            BrokerError::OrderRejected {
+                order_id: Some(1),
+                reason: "margin".into(),
+            },
+            BrokerError::DuplicateOrder {
+                client_order_id: "test-123".into(),
+            },
+            BrokerError::Other("unknown error".into()),
+        ];
+        for error in &refused {
+            assert!(!was_not_sent(error), "{error}");
+            assert!(!may_be_live(error), "{error}");
+        }
     }
 
     #[test]
-    fn test_is_transient_error_rate_limit() {
-        assert!(is_transient_error(&BrokerError::RateLimit));
-    }
-
-    #[test]
-    fn test_is_transient_error_connection_lost() {
-        assert!(is_transient_error(&BrokerError::ConnectionLost {
-            order_id: 123,
-            filled_quantity: 100
-        }));
-    }
-
-    #[test]
-    fn test_is_transient_error_reconnect_failed() {
-        assert!(is_transient_error(&BrokerError::ReconnectFailed {
-            attempts: 3,
-            reason: "timeout".to_string()
-        }));
-    }
-
-    #[test]
-    fn test_is_not_transient_error_invalid_symbol() {
-        assert!(!is_transient_error(&BrokerError::InvalidSymbol(
-            "BAD".to_string()
-        )));
-    }
-
-    #[test]
-    fn test_is_not_transient_error_auth() {
-        assert!(!is_transient_error(&BrokerError::Auth(
-            "unauthorized".to_string()
-        )));
-    }
-
-    #[test]
-    fn test_is_not_transient_error_order() {
-        assert!(!is_transient_error(&BrokerError::Order(
-            "insufficient margin".to_string()
-        )));
-    }
-
-    #[test]
-    fn test_is_not_transient_error_duplicate_order() {
-        assert!(!is_transient_error(&BrokerError::DuplicateOrder {
-            client_order_id: "test-123".to_string()
-        }));
-    }
-
-    #[test]
-    fn test_is_not_transient_error_other() {
-        assert!(!is_transient_error(&BrokerError::Other(
-            "unknown error".to_string()
-        )));
+    fn a_stop_request_ends_the_wait_before_a_retry() {
+        assert!(wait_before_retry(Duration::from_millis(1), &|| false));
+        let started_at = Instant::now();
+        assert!(!wait_before_retry(Duration::from_secs(16), &|| true));
+        assert!(started_at.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

@@ -48,9 +48,7 @@ fn open_status(id: u64, symbol: &str, remaining: u64) -> nanobook_broker::types:
         filled_quantity: 0,
         remaining_quantity: remaining,
         avg_fill_price_cents: 0,
-    }
-    client_order_id: None,
-        client_order_id: None,
+        client_order_id: Some(format!("c-{symbol}")),
     }
 }
 
@@ -61,7 +59,7 @@ fn one_open_order_does_not_submit_two_intents_of_the_same_quantity() {
     write_two_incomplete_intents(&path, dir.path(), 50, 50);
 
     // One live 50-share MSFT order, nothing filled. Both intents ask for 50.
-    // The order belongs to MSFT only: the AAPL intent finds no order.
+    // The order carries the id of the MSFT intent: the AAPL intent finds none.
     let mut broker = MockBroker::builder().build();
     broker.connect().unwrap();
     broker.set_open_order_statuses(vec![open_status(7, "MSFT", 50)]);
@@ -87,21 +85,34 @@ fn one_open_order_does_not_submit_two_intents_of_the_same_quantity() {
 }
 
 #[test]
-fn two_open_orders_of_one_quantity_match_neither_intent() {
+fn open_orders_of_another_program_match_no_intent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     write_two_incomplete_intents(&path, dir.path(), 50, 50);
 
-    let mut broker = MockBroker::builder().build();
-    broker.connect().unwrap();
-    // Two open orders per symbol, so each intent has two candidates.
-    broker.set_open_order_statuses(vec![
-        open_status(7, "AAPL", 50),
-        open_status(8, "AAPL", 50),
-        open_status(9, "MSFT", 50),
-        open_status(10, "MSFT", 50),
-    ]);
+    // Same symbols and same quantities as the intents, but the orders carry
+    // no client order id or that of another program.
+    let foreign = |id, symbol: &str, client_order_id: Option<&str>| {
+        nanobook_broker::types::BrokerOrderStatus {
+            client_order_id: client_order_id.map(str::to_string),
+            ..open_status(id, symbol, 50)
+        }
+    };
+    let rows = vec![
+        foreign(7, "AAPL", None),
+        foreign(8, "AAPL", Some("other-1")),
+        foreign(9, "MSFT", None),
+        foreign(10, "MSFT", Some("other-2")),
+    ];
 
+    // A changed position of an unknown order proves nothing, so both intents
+    // stay open and the audit does not change.
+    let mut broker = MockBroker::builder()
+        .with_position(nanobook::Symbol::new("AAPL"), 50, 160_00)
+        .with_position(nanobook::Symbol::new("MSFT"), 50, 160_00)
+        .build();
+    broker.connect().unwrap();
+    broker.set_open_order_statuses(rows.clone());
     let (state, _) = reconstruct_state(&path).unwrap();
     let err = reconcile_incomplete_intents(&broker, &state, &path).unwrap_err();
     match err {
@@ -110,6 +121,7 @@ fn two_open_orders_of_one_quantity_match_neither_intent() {
                 message.contains("Failed to reconcile 2 incomplete intents"),
                 "{message}"
             );
+            assert!(message.contains("went from 0 to 50"), "{message}");
         }
         other => panic!("expected Recovery, got {other:?}"),
     }
@@ -117,6 +129,17 @@ fn two_open_orders_of_one_quantity_match_neither_intent() {
     assert_eq!(events.len(), 3);
     assert!(events.iter().all(|event| event.event != "order_submitted"));
     assert!(events.iter().all(|event| event.event != "order_failed"));
+
+    // With unchanged positions the intents never became orders.
+    let mut broker = MockBroker::builder().build();
+    broker.connect().unwrap();
+    broker.set_open_order_statuses(rows);
+    reconcile_incomplete_intents(&broker, &state, &path).unwrap();
+    let events = parse_audit_events(&path).unwrap();
+    assert_eq!(events.len(), 5);
+    assert!(events.iter().all(|event| event.event != "order_submitted"));
+    assert_eq!(events[3].event, "order_failed");
+    assert_eq!(events[4].event, "order_failed");
 }
 
 #[test]
@@ -154,15 +177,15 @@ fn two_open_orders_of_different_quantities_submit_both_intents() {
 }
 
 #[test]
-fn intents_match_open_orders_by_quantity_not_by_the_broker_list_order() {
+fn intents_match_open_orders_by_client_order_id_not_by_the_broker_list_order() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
-    write_two_incomplete_intents(&path, dir.path(), 50, 25);
+    write_two_incomplete_intents(&path, dir.path(), 50, 50);
 
-    // The 25-share order is listed first, the reverse of the intent order.
+    // Equal quantities, listed in the reverse of the intent order.
     let mut broker = MockBroker::builder().build();
     broker.connect().unwrap();
-    broker.set_open_order_statuses(vec![open_status(8, "MSFT", 25), open_status(7, "AAPL", 50)]);
+    broker.set_open_order_statuses(vec![open_status(8, "MSFT", 50), open_status(7, "AAPL", 50)]);
 
     let (state, _) = reconstruct_state(&path).unwrap();
     reconcile_incomplete_intents(&broker, &state, &path).unwrap();
@@ -233,7 +256,7 @@ fn reconciliation_summary_counts_intents_found_at_the_broker() {
 }
 
 #[test]
-fn open_order_with_nothing_remaining_does_not_match_an_intent() {
+fn an_order_that_ended_is_recorded_with_its_filled_quantity() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     write_two_incomplete_intents(&path, dir.path(), 50, 25);
@@ -241,8 +264,8 @@ fn open_order_with_nothing_remaining_does_not_match_an_intent() {
     let mut broker = MockBroker::builder().build();
     broker.connect().unwrap();
     // Order 7 was 50 shares, 20 filled and 30 still open: it is the AAPL intent.
-    // Order 8 is a finished 25-share order: its filled shares equal the MSFT
-    // intent, but nothing remains open, so it is no match.
+    // Order 8 is the MSFT intent and finished: it must not be recorded as
+    // never sent, because its 25 shares were bought.
     broker.set_open_order_statuses(vec![
         nanobook_broker::types::BrokerOrderStatus {
             filled_quantity: 20,
@@ -259,7 +282,7 @@ fn open_order_with_nothing_remaining_does_not_match_an_intent() {
     reconcile_incomplete_intents(&broker, &state, &path).unwrap();
 
     let events = parse_audit_events(&path).unwrap();
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 6);
     assert_eq!(events[3].event, "order_submitted");
     assert_eq!(
         events[3].data.get("symbol").and_then(|v| v.as_str()),
@@ -269,10 +292,19 @@ fn open_order_with_nothing_remaining_does_not_match_an_intent() {
         events[3].data.get("ibkr_id").and_then(|v| v.as_u64()),
         Some(7)
     );
-    assert_eq!(events[4].event, "order_failed");
+    assert_eq!(events[4].event, "order_submitted");
     assert_eq!(
         events[4].data.get("symbol").and_then(|v| v.as_str()),
         Some("MSFT")
+    );
+    assert_eq!(events[5].event, "order_filled");
+    assert_eq!(
+        events[5].data.get("ibkr_id").and_then(|v| v.as_u64()),
+        Some(8)
+    );
+    assert_eq!(
+        events[5].data.get("filled").and_then(|v| v.as_u64()),
+        Some(25)
     );
 }
 

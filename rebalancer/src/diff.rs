@@ -40,6 +40,13 @@ impl std::fmt::Display for Action {
     }
 }
 
+impl Action {
+    /// True for a trade that closes exposure. These trades go first.
+    pub fn reduces_exposure(self) -> bool {
+        matches!(self, Action::Sell | Action::BuyCover)
+    }
+}
+
 /// Current position snapshot from IBKR (or test data).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurrentPosition {
@@ -59,6 +66,9 @@ pub struct CurrentPosition {
 /// - `min_trade_cents`: Skip trades smaller than this notional
 ///
 /// Positions in current but NOT in targets get closed.
+///
+/// Trades that close exposure come first, so that their proceeds and their
+/// buying power are there before the trades that open exposure.
 pub fn compute_diff(
     equity_cents: i64,
     current_positions: &[CurrentPosition],
@@ -152,6 +162,8 @@ pub fn compute_diff(
         });
     }
 
+    // Stable: the order inside each group does not change.
+    orders.sort_by_key(|order| !order.action.reduces_exposure());
     orders
 }
 

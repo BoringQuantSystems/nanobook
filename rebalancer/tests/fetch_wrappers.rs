@@ -89,6 +89,13 @@ fn sample_quotes() -> Vec<Quote> {
 }
 
 impl BrokerGateway for FetchStub {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> nanobook_rebalancer::broker::BrokerResult<Account> {
         if self.fail_connection {
             return Err(BrokerError::Connection("down".into()));
@@ -130,6 +137,7 @@ impl BrokerGateway for FetchStub {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> nanobook_rebalancer::broker::BrokerResult<OrderResult> {
         self.execute_calls.set(self.execute_calls.get() + 1);
         if !self.execute_ok {
@@ -308,6 +316,7 @@ fn execute_wrapper_maps_order_error() {
         Duration::from_secs(1),
         1,
         "ref",
+        &|| false,
     ) {
         Err(Error::Order(_)) => {}
         other => panic!("expected Order, got {other:?}"),

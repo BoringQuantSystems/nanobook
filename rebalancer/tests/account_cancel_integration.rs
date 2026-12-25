@@ -59,6 +59,13 @@ impl MockBroker {
 }
 
 impl BrokerGateway for MockBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> Result<Account, BrokerError> {
         *self.account_calls.borrow_mut() += 1;
         if self.fail_account {
@@ -94,6 +101,7 @@ impl BrokerGateway for MockBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
         unimplemented!()
     }
