@@ -372,3 +372,65 @@ fn many_orders_emptied_by_an_edit_do_not_stop_a_sweep() {
         assert_no_level(exchange.book(), Side::Sell);
     });
 }
+
+/// Three one-unit sells of owner 7. An edit empties the first and the third.
+fn first_and_third_order_emptied(policy: StpPolicy) -> Exchange {
+    let mut exchange = Exchange::new();
+    exchange.set_stp_policy(policy);
+    let book = exchange.book_mut();
+    for id in 1..=3 {
+        book.add_order(stored(id, Side::Sell, 1).with_owner(OrderOwner(7)));
+    }
+    for id in [1, 3] {
+        book.get_order_mut(OrderId(id)).unwrap().remaining_quantity = 0;
+    }
+    exchange
+}
+
+/// The emptied third order must not cancel an order of a new level.
+fn assert_new_level_is_safe(exchange: &mut Exchange) {
+    assert_no_level(exchange.book(), Side::Sell);
+    assert_eq!(exchange.book().active_order_count(), 0);
+    let emptied = exchange.get_order(OrderId(3)).unwrap();
+    assert_eq!(emptied.status, OrderStatus::Cancelled);
+
+    for _ in 0..3 {
+        exchange.submit_limit(Side::Sell, PRICE, 1, TimeInForce::GTC);
+    }
+    assert_eq!(exchange.book_mut().cancel_order(OrderId(3)), None);
+    let buy = exchange.submit_limit(Side::Buy, PRICE, 3, TimeInForce::GTC);
+    assert_eq!(buy.filled_quantity, 3);
+    assert_no_level(exchange.book(), Side::Sell);
+}
+
+#[test]
+fn emptied_order_behind_a_filled_order_cannot_cancel_a_later_order() {
+    within_limit(|| {
+        let mut exchange = first_and_third_order_emptied(StpPolicy::Off);
+        let buy = exchange.submit_limit(Side::Buy, PRICE, 1, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, 1);
+        assert_new_level_is_safe(&mut exchange);
+    });
+}
+
+#[test]
+fn emptied_order_behind_a_self_trade_cancel_cannot_cancel_a_later_order() {
+    within_limit(|| {
+        for policy in [StpPolicy::CancelOldest, StpPolicy::DecrementAndCancel] {
+            let mut exchange = first_and_third_order_emptied(policy);
+            let buy = exchange.submit_limit_with_owner(
+                Side::Buy,
+                PRICE,
+                1,
+                TimeInForce::IOC,
+                OrderOwner(7),
+            );
+            assert_eq!(buy.filled_quantity, 0);
+            assert_eq!(
+                exchange.get_order(OrderId(2)).unwrap().status,
+                OrderStatus::Cancelled
+            );
+            assert_new_level_is_safe(&mut exchange);
+        }
+    });
+}

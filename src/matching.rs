@@ -145,9 +145,6 @@ impl OrderBook {
         policy: StpPolicy,
         result: &mut MatchResult,
     ) {
-        // True after the level total was computed again from its orders.
-        let mut total_is_exact = false;
-
         // Process orders at this price level until exhausted or incoming filled
         while incoming.remaining_quantity > 0 {
             // Get the front order at this price (skips tombstones)
@@ -170,8 +167,7 @@ impl OrderBook {
                 _ => {
                     // The entry has no order that can trade. This happens only
                     // when a caller edits a resting order.
-                    self.drop_stale_front(incoming.side.opposite(), price, total_is_exact);
-                    total_is_exact = true;
+                    self.drop_stale_orders(incoming.side.opposite(), price);
                     continue;
                 }
             };
@@ -258,16 +254,14 @@ impl OrderBook {
         }
     }
 
-    /// Remove the entries at the front of a level that cannot trade.
+    /// Drop every order that cannot trade from one level, and compute the level
+    /// total again.
     ///
-    /// An order that is still active there has no quantity left. It ends as
-    /// cancelled, so that its ID cannot cancel a later order at the same place
-    /// in the queue. The level total is then computed again from the orders
-    /// that remain, because the quantity that the entries added is not known.
-    /// That total counts no entry that cannot trade, so one count is enough for
-    /// one sweep of the level: pass `total_is_exact` after the first call.
+    /// Such an order was edited by a caller through `get_order_mut`. It becomes
+    /// cancelled, so that it cannot cancel a later order at the same price. One
+    /// call handles the whole level, so a sweep stays linear in its orders.
     #[cold]
-    fn drop_stale_front(&mut self, side: Side, price: Price, total_is_exact: bool) {
+    fn drop_stale_orders(&mut self, side: Side, price: Price) {
         let levels = match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
@@ -275,26 +269,15 @@ impl OrderBook {
         let Some(level) = levels.get_level_mut(price) else {
             return;
         };
-        while let Some(id) = level.front() {
-            if let Some(order) = self.orders.get_mut(&id)
-                && order.is_active()
-            {
-                if order.remaining_quantity > 0 {
-                    break;
-                }
+        let orders = &mut self.orders;
+        level.rebuild(|id| {
+            let order = orders.get_mut(&id).filter(|order| order.is_active())?;
+            if order.remaining_quantity == 0 {
                 order.cancel();
+                return None;
             }
-            level.pop_front(0);
-        }
-        if !total_is_exact {
-            let total = level
-                .iter()
-                .filter_map(|id| self.orders.get(&id))
-                .filter(|order| order.is_active())
-                .map(|order| u128::from(order.remaining_quantity))
-                .sum();
-            level.set_total_quantity(total);
-        }
+            Some(order.remaining_quantity)
+        });
         if level.is_empty() {
             levels.remove_level(price);
         }
