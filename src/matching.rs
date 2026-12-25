@@ -168,12 +168,20 @@ impl OrderBook {
         while incoming.remaining_quantity > 0 {
             // Get the front order at this price (skips tombstones)
             let Some(resting_id) = level.front() else {
-                return; // Only tombstones left
+                // No order is left, but the cached total is not zero. Remove
+                // the level, or the caller finds the same best price for ever.
+                opposite.remove_level(price);
+                return;
             };
-            let Some(resting) = orders.get_mut(resting_id) else {
-                // Orphaned order ID in level — shouldn't happen, but handle gracefully
-                level.pop_front(0);
-                continue;
+            let Some(resting) = orders
+                .get_mut(resting_id)
+                .filter(|o| o.is_active() && o.remaining_quantity > 0)
+            else {
+                // The entry has no order that can trade. This happens only when
+                // a caller edits a resting order. The caller of this function
+                // looks for the best price again.
+                self.drop_stale_orders(incoming.side.opposite(), price);
+                return;
             };
 
             // Self-trade prevention: only kicks in when both sides set a
@@ -231,6 +239,35 @@ impl OrderBook {
                 opposite.remove_level(price);
                 return;
             }
+        }
+    }
+
+    /// Drop every order that cannot trade from one level, and compute the level
+    /// total again.
+    ///
+    /// Such an order was edited by a caller through `get_order_mut`. It becomes
+    /// cancelled, so that it cannot cancel a later order at the same price. One
+    /// call handles the whole level, so a sweep stays linear in its orders.
+    #[cold]
+    fn drop_stale_orders(&mut self, side: Side, price: Price) {
+        let levels = match side {
+            Side::Buy => &mut self.bids,
+            Side::Sell => &mut self.asks,
+        };
+        let Some(level) = levels.get_level_mut(price) else {
+            return;
+        };
+        let orders = &mut self.orders;
+        level.rebuild(|id| {
+            let order = orders.get_mut(id).filter(|order| order.is_active())?;
+            if order.remaining_quantity == 0 {
+                order.cancel();
+                return None;
+            }
+            Some(order.remaining_quantity)
+        });
+        if level.is_empty() {
+            levels.remove_level(price);
         }
     }
 
