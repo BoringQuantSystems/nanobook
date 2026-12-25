@@ -41,9 +41,7 @@ include = [
     "/README.md",
     "/CHANGELOG.md",
     "/LICENSE",
-    "/SECURITY.md",
     "/SEMVER.md",
-    "/VERIFICATION.md",
     "/oracle-ocaml/test/corpus/01-simple-cross/input.jsonl",
 ]
 
