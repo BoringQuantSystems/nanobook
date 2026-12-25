@@ -244,6 +244,7 @@ impl Broker for MockBroker {
             filled_quantity: filled,
             remaining_quantity: remaining,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         })
     }
 
@@ -274,6 +275,7 @@ impl Broker for MockBroker {
                 filled_quantity: filled,
                 remaining_quantity: remaining,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             })
             .collect())
     }
@@ -520,6 +522,7 @@ mod tests {
             filled_quantity: 0,
             remaining_quantity: 50,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         };
         broker.set_open_order_statuses(vec![row(7), row(8)]);
 
@@ -543,6 +546,7 @@ mod tests {
             filled_quantity: 25,
             remaining_quantity: 55,
             avg_fill_price_cents: 12_345,
+            client_order_id: None,
         }]);
 
         let open = broker.open_orders().unwrap();

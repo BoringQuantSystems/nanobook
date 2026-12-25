@@ -49,6 +49,9 @@ fn open_status(id: u64, symbol: &str, remaining: u64) -> nanobook_broker::types:
         remaining_quantity: remaining,
         avg_fill_price_cents: 0,
     }
+    client_order_id: None,
+        client_order_id: None,
+    }
 }
 
 #[test]

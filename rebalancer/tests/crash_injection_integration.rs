@@ -235,6 +235,7 @@ fn test_crash_after_broker_call_before_order_submitted_logging() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 0,
+        client_order_id: None,
     }]);
 
     // Run broker reconciliation

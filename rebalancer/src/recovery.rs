@@ -1319,6 +1319,7 @@ mod tests {
             filled_quantity: 0,
             remaining_quantity: 50,
             avg_fill_price_cents: 16_000,
+            client_order_id: None,
         }]);
 
         let matched = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
@@ -1344,6 +1345,7 @@ mod tests {
             filled_quantity: 25,
             remaining_quantity: 25,
             avg_fill_price_cents: 16_000,
+            client_order_id: None,
         }]);
 
         let matched = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
@@ -1359,6 +1361,7 @@ mod tests {
             filled_quantity: 20,
             remaining_quantity: 30,
             avg_fill_price_cents: 16_000,
+            client_order_id: None,
         }]);
         assert_eq!(
             reconcile_order_intent(&broker, &Symbol::new("AAPL"), 30).unwrap(),
@@ -1384,6 +1387,7 @@ mod tests {
             filled_quantity: 0,
             remaining_quantity: 50,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         };
         let mut broker = MockBroker::builder().build();
         broker.connect().unwrap();
@@ -1428,6 +1432,7 @@ mod tests {
                 filled_quantity: 0,
                 remaining_quantity: 50,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(5),
@@ -1436,6 +1441,7 @@ mod tests {
                 filled_quantity: 0,
                 remaining_quantity: 50,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
         ]);
 
@@ -2105,6 +2111,7 @@ mod tests {
             filled_quantity: 0,
             remaining_quantity: 50,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         }]);
 
         let result = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
@@ -2762,6 +2769,7 @@ mod tests {
                 filled_quantity: 0,
                 remaining_quantity: 1,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             })
         }
         fn open_orders(

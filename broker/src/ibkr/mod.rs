@@ -3,6 +3,7 @@
 pub mod client;
 pub mod market_data;
 pub mod orders;
+mod tracker;
 
 use nanobook::Symbol;
 use std::thread;
@@ -52,6 +53,7 @@ pub struct IbkrBroker {
     host: String,
     port: u16,
     client_id: i32,
+    account: Option<String>,
     client: Option<IbkrClient>,
     connection_state: ConnectionState,
     reconciliation_blocked: bool,
@@ -64,10 +66,18 @@ impl IbkrBroker {
             host: host.to_string(),
             port,
             client_id,
+            account: None,
             client: None,
             connection_state: ConnectionState::Disconnected,
             reconciliation_blocked: false,
         }
+    }
+
+    /// Trade and read only `account`. See [`IbkrClient::with_account`].
+    #[must_use]
+    pub fn with_account(mut self, account: &str) -> Self {
+        self.account = Some(account.to_string());
+        self
     }
 
     /// Get the underlying client (for advanced operations).
@@ -220,6 +230,14 @@ fn diff_orders(
     }
 
     for cached in cached_orders {
+        // A finished order is not open, so the broker does not list it.
+        let finished = matches!(
+            orders::map_ibkr_order_status(&cached.status),
+            OrderState::Filled | OrderState::Cancelled | OrderState::Rejected
+        );
+        if finished {
+            continue;
+        }
         if !open_orders
             .iter()
             .any(|broker_order| broker_order.id.0 == cached.order_id as u64)
@@ -238,9 +256,18 @@ fn diff_orders(
     })
 }
 
+/// IBKR order ids are 32-bit. A cut-off id would address another order.
+fn ibkr_order_id(id: OrderId) -> Result<i32, BrokerError> {
+    i32::try_from(id.0)
+        .map_err(|_| BrokerError::Order(format!("order id {} is not an IBKR order id", id.0)))
+}
+
 impl Broker for IbkrBroker {
     fn connect(&mut self) -> Result<(), BrokerError> {
-        let client = IbkrClient::connect(&self.host, self.port, self.client_id)?;
+        let mut client = IbkrClient::connect(&self.host, self.port, self.client_id)?;
+        if let Some(account) = &self.account {
+            client = client.with_account(account);
+        }
         self.client = Some(client);
         self.connection_state = ConnectionState::Connected;
         Ok(())
@@ -271,34 +298,23 @@ impl Broker for IbkrBroker {
     }
 
     fn order_status(&self, id: OrderId) -> Result<BrokerOrderStatus, BrokerError> {
-        let _client = self.require_client()?;
-        // IBKR order status is tracked via the PlaceOrder subscription;
-        // for now return a basic pending status. Full implementation requires
-        // storing active order subscriptions.
-        Ok(BrokerOrderStatus {
-            id,
-            symbol: None,
-            status: OrderState::Submitted,
-            filled_quantity: 0,
-            remaining_quantity: 0,
-            avg_fill_price_cents: 0,
-        })
+        self.require_client()?.order_status(ibkr_order_id(id)?)
     }
 
     fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
-        let client = self.require_client()?;
-        match client.open_orders() {
-            Ok(orders) => Ok(orders),
-            Err(err) => {
-                log::warn!("IBKR open-orders query failed: {err}");
-                Ok(Vec::new())
-            }
-        }
+        self.require_client()?.open_orders()
     }
 
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
-        let client = self.require_client()?;
-        orders::cancel_order(client.inner(), id.0 as i32)
+        self.require_client()?.cancel_order(ibkr_order_id(id)?)
+    }
+
+    fn find_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+        self.require_client()?.find_order(symbol, client_order_id)
     }
 
     fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError> {
@@ -342,6 +358,7 @@ mod tests {
             filled_quantity: 0,
             remaining_quantity: 0,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         }
     }
 
@@ -423,6 +440,20 @@ mod tests {
             }]
         );
         assert!(report.has_critical_issues);
+    }
+
+    #[test]
+    fn diff_orders_does_not_miss_a_finished_order() {
+        for status in ["Filled", "Cancelled", "ApiCancelled", "Inactive"] {
+            let report = diff(&[], vec![cached(3, status)]);
+            assert!(report.discrepancies.is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_order_id_over_32_bits_is_refused() {
+        assert_eq!(ibkr_order_id(OrderId(7)).unwrap(), 7);
+        assert!(ibkr_order_id(OrderId((1 << 32) + 7)).is_err());
     }
 
     #[test]

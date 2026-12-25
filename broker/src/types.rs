@@ -213,6 +213,18 @@ pub struct BrokerOrderStatus {
     pub filled_quantity: u64,
     pub remaining_quantity: u64,
     pub avg_fill_price_cents: i64,
+    /// The client order id sent with the order, when the broker reports it.
+    pub client_order_id: Option<String>,
+}
+
+impl BrokerOrderStatus {
+    /// True when the order can still fill.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.status,
+            OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
+        )
+    }
 }
 
 /// Lifecycle state of an order.

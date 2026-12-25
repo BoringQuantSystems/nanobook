@@ -675,6 +675,7 @@ mod tests {
                             filled_quantity: 0,
                             remaining_quantity: *remaining_quantity,
                             avg_fill_price_cents: 0,
+                            client_order_id: None,
                         })
                         .collect(),
                 ),
@@ -720,6 +721,7 @@ mod tests {
                 filled_quantity: 0,
                 remaining_quantity: 1,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             })
         }
 
@@ -1107,6 +1109,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 0,
                 remaining_quantity: 1,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(2),
@@ -1115,6 +1118,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 0,
                 remaining_quantity: 1,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(3),
@@ -1123,6 +1127,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 1,
                 remaining_quantity: 1,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(4),
@@ -1131,6 +1136,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 1,
                 remaining_quantity: 0,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(5),
@@ -1139,6 +1145,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 0,
                 remaining_quantity: 0,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
             BrokerOrderStatus {
                 id: OrderId(6),
@@ -1147,6 +1154,7 @@ timeout_secs = {timeout_secs}
                 filled_quantity: 1,
                 remaining_quantity: 0,
                 avg_fill_price_cents: 0,
+                client_order_id: None,
             },
         ];
 

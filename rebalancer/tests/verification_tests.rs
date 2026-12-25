@@ -649,6 +649,7 @@ fn test_broker_reconciliation_finds_order() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 0,
+        client_order_id: None,
     }]);
 
     // Run broker reconciliation

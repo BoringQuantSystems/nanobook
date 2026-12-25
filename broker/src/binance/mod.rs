@@ -815,6 +815,7 @@ impl Broker for BinanceBroker {
             filled_quantity: 0,
             remaining_quantity: 0,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         })
     }
 
@@ -835,6 +836,7 @@ impl Broker for BinanceBroker {
                     remaining_quantity: orig.saturating_sub(executed),
                     // openOrders reports no average price.
                     avg_fill_price_cents: 0,
+                    client_order_id: None,
                 }
             })
             .collect())

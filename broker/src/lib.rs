@@ -69,6 +69,7 @@ use nanobook::Symbol;
 ///             filled_quantity: 0,
 ///             remaining_quantity: 10,
 ///             avg_fill_price_cents: 0,
+///             client_order_id: None,
 ///         })
 ///     }
 ///
@@ -114,16 +115,42 @@ pub trait Broker {
     fn account(&self) -> Result<Account, BrokerError>;
 
     /// Submit an order. Returns order ID.
+    ///
+    /// On [`BrokerError::OrderUnconfirmed`] the order may be live. Do not send
+    /// it again: look it up with [`find_order`](Self::find_order) first.
     fn submit_order(&self, order: &BrokerOrder) -> Result<OrderId, BrokerError>;
 
     /// Get status of a submitted order.
     fn order_status(&self, id: OrderId) -> Result<BrokerOrderStatus, BrokerError>;
 
-    /// Get all open orders from the broker.
+    /// Get the open orders that [`cancel_order`](Self::cancel_order) can address.
+    ///
+    /// An error means that the open orders are unknown, never that there are none.
     fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError>;
 
-    /// Cancel a pending order.
+    /// Cancel an order. `Ok` means that the broker confirmed that the order is
+    /// no longer live: it is cancelled, or it filled before the cancel.
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError>;
+
+    /// Look up an order by its client order id, open or finished.
+    ///
+    /// `Ok(None)` means that the broker answered and has no such order in the
+    /// period that it can report (IBKR: the current trading day).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the broker cannot tell. The default
+    /// implementation always does, so a caller must treat the order as unknown.
+    fn find_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+        let _ = (symbol, client_order_id);
+        Err(BrokerError::Other(
+            "this broker adapter cannot look up an order by client order id".into(),
+        ))
+    }
 
     /// Get current quote for a symbol.
     fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError>;

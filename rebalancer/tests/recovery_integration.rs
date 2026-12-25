@@ -601,6 +601,7 @@ fn test_broker_reconciliation_incomplete_intent_found() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 0,
+        client_order_id: None,
     }]);
 
     // Reconstruct state
@@ -744,6 +745,7 @@ fn test_broker_reconciliation_mixed_intents() {
         filled_quantity: 25,
         remaining_quantity: 25,
         avg_fill_price_cents: 0,
+        client_order_id: None,
     }]);
 
     // Reconstruct state
@@ -977,6 +979,7 @@ fn reconcile_appends_submitted_and_failed_in_sequence() {
         filled_quantity: 0,
         remaining_quantity: 50,
         avg_fill_price_cents: 16_000,
+        client_order_id: None,
     }]);
     let (state, _) = reconstruct_state(&audit_path).unwrap();
     reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
@@ -1079,6 +1082,7 @@ impl Broker for FailOpenBroker {
             filled_quantity: 0,
             remaining_quantity: 1,
             avg_fill_price_cents: 0,
+            client_order_id: None,
         })
     }
     fn open_orders(
