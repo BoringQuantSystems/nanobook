@@ -381,7 +381,10 @@ fn a_submitted_order_is_followed_until_its_end() {
 
     let status = client.order_status(FIRST_ID).unwrap();
     assert_eq!(status.status, OrderState::PartiallyFilled);
-    assert_eq!((status.filled_quantity, status.remaining_quantity), (10, 90));
+    assert_eq!(
+        (status.filled_quantity, status.remaining_quantity),
+        (10, 90)
+    );
 
     client.cancel_order(FIRST_ID).unwrap();
     let status = client.order_status(FIRST_ID).unwrap();
@@ -509,7 +512,9 @@ fn an_order_is_found_by_its_client_order_id() {
 
 fn summary(gw: &mut Gateway, request: &str, account: &str, tags: &[(&str, &str, &str)]) {
     for (tag, value, currency) in tags {
-        gw.send(&format!("63|1|{request}|{account}|{tag}|{value}|{currency}|"));
+        gw.send(&format!(
+            "63|1|{request}|{account}|{tag}|{value}|{currency}|"
+        ));
     }
 }
 
@@ -577,7 +582,10 @@ fn positions_are_complete_stocks_of_one_account() {
     let positions = client.with_account("DU1").positions().unwrap();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, aapl());
-    assert_eq!(positions[0].quantity, 6, "the later report replaces the first");
+    assert_eq!(
+        positions[0].quantity, 6,
+        "the later report replaces the first"
+    );
 
     let (client, _) = connect(|gw, req| {
         if req[0] == POSITIONS {
@@ -613,9 +621,6 @@ fn a_reconnect_frees_the_client_id_and_allows_orders_again() {
     assert!(buy_100(&client, LONG).is_err());
     client.reconnect("127.0.0.1", port, CLIENT_ID).unwrap();
     assert!(client.is_reliable());
-    assert_eq!(
-        buy_100(&client, LONG).unwrap().status,
-        OrderOutcome::Filled
-    );
+    assert_eq!(buy_100(&client, LONG).unwrap().status, OrderOutcome::Filled);
     assert_eq!(count(&log, PLACE), 1);
 }

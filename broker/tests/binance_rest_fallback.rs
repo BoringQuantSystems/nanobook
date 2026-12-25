@@ -32,6 +32,7 @@ mod binance_rest_fallback_tests {
                 side: "BUY".to_string(),
                 orig_qty: "7".to_string(),
                 executed_qty: "0".to_string(),
+                client_order_id: String::new(),
             }],
             can_trade: true,
         }
@@ -53,7 +54,9 @@ mod binance_rest_fallback_tests {
 
         let info = account_info_fixture();
         broker.update_state_from_account_info(&info).unwrap();
-        broker.update_order_cache_from_open_orders(&info.open_orders);
+        broker
+            .update_order_cache_from_open_orders(&info.open_orders)
+            .unwrap();
 
         let positions = broker.cached_positions();
         assert_eq!(positions.len(), 2);
@@ -154,6 +157,7 @@ mod binance_rest_fallback_tests {
             side: side.to_string(),
             orig_qty: qty.to_string(),
             executed_qty: "0".to_string(),
+            client_order_id: String::new(),
         };
         let info = AccountInfo {
             balances: Vec::new(),
@@ -170,7 +174,9 @@ mod binance_rest_fallback_tests {
         };
         let broker = BinanceBroker::new("api-key", "secret-key", true);
 
-        broker.update_order_cache_from_open_orders(&info.open_orders);
+        broker
+            .update_order_cache_from_open_orders(&info.open_orders)
+            .unwrap();
 
         let expected = [
             (1, "BTC", BrokerSide::Sell, OrderState::Submitted, 3),

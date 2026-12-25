@@ -52,9 +52,15 @@ pub(super) enum OrderEvent {
         price: f64,
     },
     /// Commission of an execution. It may belong to another order.
-    Commission { execution_id: String, amount: f64 },
+    Commission {
+        execution_id: String,
+        amount: f64,
+    },
     /// An error or notice that the broker sent for this order id.
-    Notice { code: i32, message: String },
+    Notice {
+        code: i32,
+        message: String,
+    },
 }
 
 /// Result of one look at the broker connection.
@@ -695,7 +701,10 @@ mod tests {
     #[test]
     fn a_full_fill_that_beats_the_cancel_is_filled() {
         let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))]).on_cancel(vec![
-            (20, notice(10148, "order cannot be cancelled, state: Filled")),
+            (
+                20,
+                notice(10148, "order cannot be cancelled, state: Filled"),
+            ),
             (40, status("Filled", 100.0, 10.0)),
         ]);
         let report = s.run(100.0, 1_000).unwrap();

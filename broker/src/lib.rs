@@ -16,6 +16,7 @@ pub mod types;
 /// when at least one HTTP-based adapter is active (IBKR's ibapi is
 /// binary, but its account-summary strings share the same concerns).
 #[cfg(any(feature = "binance", feature = "ibkr"))]
+#[cfg(feature = "binance")]
 pub(crate) mod parse;
 
 #[cfg(feature = "ibkr")]

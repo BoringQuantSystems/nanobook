@@ -276,9 +276,11 @@ pub(super) fn build_limit_order(
 /// Never fails today. The `Result` leaves room for a broker query.
 pub fn reconcile_filled_order(order_id: i32, rejection_reason: &str) -> Result<bool, BrokerError> {
     let reason = rejection_reason.to_lowercase();
-    let denied = reason.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|word| {
-        matches!(word, "not" | "never" | "partially" | "unfilled") || word.ends_with("n't")
-    });
+    let denied = reason
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .any(|word| {
+            matches!(word, "not" | "never" | "partially" | "unfilled") || word.ends_with("n't")
+        });
     let is_filled = !denied
         && ["filled", "completed", "executed"]
             .iter()
@@ -521,7 +523,10 @@ mod tests {
 
     #[test]
     fn a_pending_cancel_is_still_live() {
-        assert_eq!(map_ibkr_order_status("PendingCancel"), OrderState::Submitted);
+        assert_eq!(
+            map_ibkr_order_status("PendingCancel"),
+            OrderState::Submitted
+        );
         assert_eq!(map_ibkr_order_status("SomethingNew"), OrderState::Submitted);
     }
 

@@ -34,6 +34,8 @@ pub struct OrderInfo {
     pub orig_qty: String,
     #[serde(default)]
     pub executed_qty: String,
+    #[serde(default)]
+    pub client_order_id: String,
 }
 
 /// Binance account info response.
@@ -89,6 +91,10 @@ pub struct OrderResponse {
     pub executed_qty: String,
     #[serde(default)]
     pub cummulative_quote_qty: String,
+    #[serde(default)]
+    pub orig_qty: String,
+    #[serde(default)]
+    pub client_order_id: String,
 }
 
 /// Binance ticker response.

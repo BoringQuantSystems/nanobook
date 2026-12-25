@@ -496,12 +496,8 @@ impl IbkrClient {
             Some(_) => Ok(()),
             None => {
                 // A zero timeout sends the cancel at once.
-                match tracker::wait_for_end(
-                    &mut wire,
-                    &mut order_tracker,
-                    order_id,
-                    Duration::ZERO,
-                ) {
+                match tracker::wait_for_end(&mut wire, &mut order_tracker, order_id, Duration::ZERO)
+                {
                     // "Never accepted" is no proof for an order that this
                     // connection did not send.
                     Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
@@ -535,7 +531,7 @@ impl IbkrClient {
     pub fn order_status(&self, order_id: i32) -> Result<BrokerOrderStatus, BrokerError> {
         {
             let updates = self.lock_updates()?;
-        let updates = updates.as_ref().ok_or_else(not_connected)?;
+            let updates = updates.as_ref().ok_or_else(not_connected)?;
             self.pump(updates)?;
             if let Some(order) = self.lock_sent()?.get(&order_id) {
                 return sent_order_status(order_id, order);
@@ -852,12 +848,9 @@ impl IbkrClient {
             .positions()
             .map_err(|e| BrokerError::Connection(format!("failed to request positions: {e}")))?;
 
-        let updates = read_until(
-            &subscription,
-            QUERY_TIMEOUT,
-            "positions",
-            |update| matches!(update, PositionUpdate::PositionEnd),
-        )
+        let updates = read_until(&subscription, QUERY_TIMEOUT, "positions", |update| {
+            matches!(update, PositionUpdate::PositionEnd)
+        })
         // The answers of all position requests share one channel. After an
         // incomplete answer the rest could end up in the next one.
         .inspect_err(|_| self.mark_unreliable())?;
@@ -927,9 +920,8 @@ impl IbkrClient {
         symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
-        let matches = |status: &BrokerOrderStatus| {
-            status.client_order_id.as_deref() == Some(client_order_id)
-        };
+        let matches =
+            |status: &BrokerOrderStatus| status.client_order_id.as_deref() == Some(client_order_id);
         // Open orders go first. An order that ends in between shows up in the
         // executions or in the completed orders, which are read later.
         if let Some(open) = self
@@ -1016,12 +1008,9 @@ impl IbkrClient {
                 BrokerError::Connection(format!("failed to request account summary: {e}"))
             })?;
 
-        let summaries = read_until(
-            &subscription,
-            QUERY_TIMEOUT,
-            "account summary",
-            |update| matches!(update, AccountSummaryResult::End),
-        )?;
+        let summaries = read_until(&subscription, QUERY_TIMEOUT, "account summary", |update| {
+            matches!(update, AccountSummaryResult::End)
+        })?;
         account_from_summaries(summaries, self.account.as_deref())
     }
 
@@ -1189,10 +1178,7 @@ fn order_event(update: &OrderUpdate, client_id: i32) -> Option<(Option<i32>, Ord
     }
 }
 
-fn sent_order_status(
-    order_id: i32,
-    order: &SentOrder,
-) -> Result<BrokerOrderStatus, BrokerError> {
+fn sent_order_status(order_id: i32, order: &SentOrder) -> Result<BrokerOrderStatus, BrokerError> {
     let filled = order.tracker.filled();
     Ok(BrokerOrderStatus {
         id: OrderId(order_id as u64),
@@ -1426,9 +1412,7 @@ fn is_usd_stock(contract: &Contract) -> bool {
 }
 
 /// Fail when the items belong to several accounts and none is chosen.
-fn require_one_account<'a>(
-    accounts: impl IntoIterator<Item = &'a str>,
-) -> Result<(), BrokerError> {
+fn require_one_account<'a>(accounts: impl IntoIterator<Item = &'a str>) -> Result<(), BrokerError> {
     let distinct: HashSet<&str> = accounts.into_iter().filter(|a| !a.is_empty()).collect();
     if distinct.len() > 1 {
         return Err(BrokerError::Other(format!(
