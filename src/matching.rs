@@ -145,6 +145,9 @@ impl OrderBook {
         policy: StpPolicy,
         result: &mut MatchResult,
     ) {
+        // True after the level total was computed again from its orders.
+        let mut total_is_exact = false;
+
         // Process orders at this price level until exhausted or incoming filled
         while incoming.remaining_quantity > 0 {
             // Get the front order at this price (skips tombstones)
@@ -167,7 +170,8 @@ impl OrderBook {
                 _ => {
                     // The entry has no order that can trade. This happens only
                     // when a caller edits a resting order.
-                    self.drop_stale_front(incoming.side.opposite(), price);
+                    self.drop_stale_front(incoming.side.opposite(), price, total_is_exact);
+                    total_is_exact = true;
                     continue;
                 }
             };
@@ -260,8 +264,10 @@ impl OrderBook {
     /// cancelled, so that its ID cannot cancel a later order at the same place
     /// in the queue. The level total is then computed again from the orders
     /// that remain, because the quantity that the entries added is not known.
+    /// That total counts no entry that cannot trade, so one count is enough for
+    /// one sweep of the level: pass `total_is_exact` after the first call.
     #[cold]
-    fn drop_stale_front(&mut self, side: Side, price: Price) {
+    fn drop_stale_front(&mut self, side: Side, price: Price, total_is_exact: bool) {
         let levels = match side {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
@@ -280,13 +286,15 @@ impl OrderBook {
             }
             level.pop_front(0);
         }
-        let total = level
-            .iter()
-            .filter_map(|id| self.orders.get(&id))
-            .filter(|order| order.is_active())
-            .map(|order| u128::from(order.remaining_quantity))
-            .sum();
-        level.set_total_quantity(total);
+        if !total_is_exact {
+            let total = level
+                .iter()
+                .filter_map(|id| self.orders.get(&id))
+                .filter(|order| order.is_active())
+                .map(|order| u128::from(order.remaining_quantity))
+                .sum();
+            level.set_total_quantity(total);
+        }
         if level.is_empty() {
             levels.remove_level(price);
         }

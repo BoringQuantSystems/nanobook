@@ -771,6 +771,9 @@ impl Exchange {
     }
 
     /// Get mutable access to the underlying order book.
+    ///
+    /// The event log does not record a change made through this reference, so
+    /// `Exchange::replay` does not repeat it.
     pub fn book_mut(&mut self) -> &mut OrderBook {
         &mut self.book
     }

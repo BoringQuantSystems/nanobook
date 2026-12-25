@@ -346,3 +346,29 @@ fn empty_order_of_the_same_owner_does_not_stop_fill_or_kill() {
         exchange.submit_limit_with_owner(Side::Buy, PRICE, 100, TimeInForce::FOK, OrderOwner(7));
     assert_eq!(buy.filled_quantity, 100);
 }
+
+#[test]
+fn many_orders_emptied_by_an_edit_do_not_stop_a_sweep() {
+    const PAIRS: u64 = 50_000;
+    within_limit(|| {
+        let mut exchange = Exchange::new();
+        let book = exchange.book_mut();
+        for pair in 0..PAIRS {
+            book.add_order(stored(2 * pair + 1, Side::Sell, 3));
+            book.add_order(stored(2 * pair + 2, Side::Sell, 1));
+        }
+        for pair in 0..PAIRS {
+            book.get_order_mut(OrderId(2 * pair + 1))
+                .unwrap()
+                .remaining_quantity = 0;
+        }
+        // The sweep stops one unit early, so the level total can be read.
+        let buy = exchange.submit_limit(Side::Buy, PRICE, PAIRS - 1, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, PAIRS - 1);
+        assert_eq!(exchange.book().best_ask(), Some(PRICE));
+        assert_eq!(exchange.book().available_to_fill(Side::Buy, PRICE), 1);
+        let last = exchange.submit_limit(Side::Buy, PRICE, 1, TimeInForce::GTC);
+        assert_eq!(last.filled_quantity, 1);
+        assert_no_level(exchange.book(), Side::Sell);
+    });
+}
