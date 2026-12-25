@@ -42,9 +42,9 @@ use crate::OrderStatus;
 #[derive(Clone, Debug)]
 pub struct OrderBook {
     /// Buy orders, sorted by price descending (best = highest)
-    bids: PriceLevels,
+    pub(crate) bids: PriceLevels,
     /// Sell orders, sorted by price ascending (best = lowest)
-    asks: PriceLevels,
+    pub(crate) asks: PriceLevels,
     /// All orders indexed by ID (includes filled/cancelled for history)
     pub(crate) orders: FxHashMap<OrderId, Order>,
     /// Next order ID to assign
@@ -71,10 +71,18 @@ impl OrderBook {
     // === ID and timestamp generation ===
 
     /// Generate the next order ID (monotonically increasing).
+    ///
+    /// The ID is larger than every ID that this method returned before and
+    /// every ID that `add_order()` stored before.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no larger ID is left. The last ID that this method returns
+    /// is `u64::MAX - 1`.
     pub fn next_order_id(&mut self) -> OrderId {
-        let id = OrderId(self.next_order_id);
-        self.next_order_id += 1;
-        id
+        let id = self.next_order_id;
+        self.next_order_id = id.checked_add(1).expect("no order ID is left");
+        OrderId(id)
     }
 
     /// Generate the next trade ID (monotonically increasing).
@@ -104,6 +112,11 @@ impl OrderBook {
     }
 
     /// Get a mutable reference to an order by ID.
+    ///
+    /// The book keeps the total quantity and the queue position of each order.
+    /// It does not see a change made through this reference. Do not change the
+    /// ID, side, price, quantities or status of an order that rests on the
+    /// book. Use `cancel_order()` to remove an order.
     pub fn get_order_mut(&mut self, order_id: OrderId) -> Option<&mut Order> {
         self.orders.get_mut(&order_id)
     }
@@ -213,6 +226,9 @@ impl OrderBook {
     /// The order is stored in the central index and added to the appropriate
     /// price level based on its side and price.
     ///
+    /// The caller can choose the ID. `next_order_id()` then continues after
+    /// the largest ID in use, so a generated ID never equals a stored one.
+    ///
     /// # Panics
     ///
     /// Panics if an order with the same ID already exists.
@@ -231,6 +247,9 @@ impl OrderBook {
         // Add to appropriate price level and get its index
         let index = self.side_mut(side).insert_order(price, order_id, quantity);
         order.position_in_level = index;
+
+        // Keep generated IDs above every stored ID.
+        self.next_order_id = self.next_order_id.max(order_id.0.saturating_add(1));
 
         // Store in central index
         self.orders.insert(order_id, order);

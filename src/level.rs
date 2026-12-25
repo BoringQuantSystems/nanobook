@@ -199,6 +199,11 @@ impl Level {
         self.total_quantity = self.total_quantity.saturating_sub(u128::from(amount));
     }
 
+    /// Replace the total quantity with a value computed from the orders.
+    pub(crate) fn set_total_quantity(&mut self, total: u128) {
+        self.total_quantity = total;
+    }
+
     /// Returns an iterator over the active order IDs in FIFO order.
     pub fn iter(&self) -> impl Iterator<Item = OrderId> + '_ {
         self.orders.iter().copied().filter(|id| id.0 != 0)

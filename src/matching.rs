@@ -149,19 +149,25 @@ impl OrderBook {
         while incoming.remaining_quantity > 0 {
             // Get the front order at this price (skips tombstones)
             let opposite = self.opposite_side_mut(incoming.side);
-            let resting_id = match opposite.get_level_mut(price).and_then(|l| l.front()) {
-                Some(id) => id,
-                _ => break, // Level exhausted or only tombstones left
+            let Some(level) = opposite.get_level_mut(price) else {
+                break; // Level exhausted
+            };
+            let Some(resting_id) = level.front() else {
+                // No order is left, but the cached total is not zero. Remove
+                // the level, or the caller finds the same best price for ever.
+                opposite.remove_level(price);
+                break;
             };
 
             // Get the resting order's remaining quantity and owner
             let (resting_remaining, resting_owner) = match self.get_order(resting_id) {
-                Some(o) => (o.remaining_quantity, o.owner),
-                None => {
-                    // Orphaned order ID in level — shouldn't happen, but handle gracefully
-                    self.opposite_side_mut(incoming.side)
-                        .get_level_mut(price)
-                        .map(|l| l.pop_front(0));
+                Some(o) if o.is_active() && o.remaining_quantity > 0 => {
+                    (o.remaining_quantity, o.owner)
+                }
+                _ => {
+                    // The entry has no order that can trade. This happens only
+                    // when a caller edits a resting order.
+                    self.drop_stale_front(incoming.side.opposite(), price);
                     continue;
                 }
             };
@@ -245,6 +251,32 @@ impl OrderBook {
                     level.decrease_quantity(fill_qty);
                 }
             }
+        }
+    }
+
+    /// Remove the front entry of a level without a trade.
+    ///
+    /// The level total is then computed again from the orders that remain,
+    /// because the quantity that the entry added is not known.
+    #[cold]
+    fn drop_stale_front(&mut self, side: Side, price: Price) {
+        let levels = match side {
+            Side::Buy => &mut self.bids,
+            Side::Sell => &mut self.asks,
+        };
+        let Some(level) = levels.get_level_mut(price) else {
+            return;
+        };
+        level.pop_front(0);
+        let total = level
+            .iter()
+            .filter_map(|id| self.orders.get(&id))
+            .filter(|order| order.is_active())
+            .map(|order| u128::from(order.remaining_quantity))
+            .sum();
+        level.set_total_quantity(total);
+        if level.is_empty() {
+            levels.remove_level(price);
         }
     }
 
