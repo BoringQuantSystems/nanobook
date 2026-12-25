@@ -41,6 +41,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependency updates for RustSec advisories.** `serde_json` 1.0.154 → 1.0.157
   (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and `url`
   2.5.8 → 2.5.9 (RUSTSEC-2026-0592) in `Cargo.lock`.
+- Updated the Rust and Python dependencies and the pinned versions of the workflow actions. The minimum versions stay at Rust 1.88 and Python 3.11.
 
 ## [0.19.3] - 2026-10-31
 
