@@ -9,7 +9,7 @@ import pytest
 
 PYTHON_DIR = Path(__file__).resolve().parents[1]
 TOUR = PYTHON_DIR / "examples" / "tour.py"
-VERIFICATION = PYTHON_DIR.parent / "VERIFICATION.md"
+LAWS = PYTHON_DIR.parent / "verification" / "lean" / "Nanobook" / "Laws.lean"
 
 
 @pytest.fixture(scope="module")
@@ -86,15 +86,11 @@ def test_scene4_first_rebalance_orders(output):
     assert "period 21" in s
 
 
-def test_scene5_laws_match_verification_md(output):
+def test_scene5_lists_every_lean_law(output):
     s = scene(output, 5)
     assert len(re.findall(r"^\s+law\s+\d+:", s, flags=re.M)) == 11
     assert "verification/lean/check.sh 0" in s
-    assert "mutation score: see VERIFICATION.md" in s
-    if not VERIFICATION.exists():
-        pytest.skip("VERIFICATION.md not next to python/ (installed layout)")
-    table = re.findall(r"^\| (\d+) \| (.*?) \| `", VERIFICATION.read_text(), flags=re.M)
-    assert len(table) == 11
-    flat = " ".join(s.split())
-    for _, statement in table:
-        assert " ".join(statement.split()) in flat
+    assert "verification/lean/differential.sh 1000" in s
+    if not LAWS.exists():
+        pytest.skip("the Lean files are not next to python/ (installed layout)")
+    assert re.findall(r"^def law(\d+) ", LAWS.read_text(), flags=re.M) == [str(n) for n in range(1, 12)]

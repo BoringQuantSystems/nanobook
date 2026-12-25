@@ -36,7 +36,7 @@ INITIAL_CASH_CENTS = 1_000_000_00
 SEED = 20261114
 COSTS = dict(commission_bps=10.0, slippage_bps=5.0)
 
-# Plain-language statements, copied from VERIFICATION.md (python/tests/test_tour.py checks they still match).
+# Plain-language statements of the laws in verification/lean/Nanobook/Laws.lean, in the same order.
 LAWS = [
     "Bids descend, asks ascend, no level is empty, each queued id is one active order at that price, and each active order is queued exactly once.",
     "The best bid is strictly below the best ask.",
@@ -295,14 +295,15 @@ def scene5():
         5,
         "Proof, not promises",
         "Eleven laws of the matching engine are proved in Lean 4 on an executable model;\n"
-        "CI replays the same event logs through the Rust engine and the model and compares trades.",
+        "A comparison program replays the same event logs through the Rust engine and the model.",
     )
     for n, text in enumerate(LAWS, 1):
         print(textwrap.fill(text, width=100, initial_indent=f"  law {n:>2}: ", subsequent_indent=" " * 11))
     print()
     print("recheck the proofs yourself, from the repository root:")
     print("  verification/lean/check.sh 0")
-    print("mutation score: see VERIFICATION.md")  # placeholder until the 0.20.0 score is final
+    print("compare the Rust engine with the model on 1000 random event logs:")
+    print("  verification/lean/differential.sh 1000")
 
 
 # --------------------------------------------------------------------------- figure
