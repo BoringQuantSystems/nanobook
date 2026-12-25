@@ -25,6 +25,11 @@ use super::strategy::{BacktestResult, Strategy, run_backtest};
 ///     // Run strategy, return monthly returns
 ///     vec![0.01 * leverage, -0.005 * leverage, 0.02 * leverage]
 /// });
+///
+/// // At leverage 1: 1.01 * 0.995 * 1.02 - 1
+/// let metrics = results[1].as_ref().unwrap();
+/// assert!((metrics.total_return - 0.025049).abs() < 1e-12);
+/// assert_eq!((metrics.winning_periods, metrics.losing_periods), (2, 1));
 /// ```
 #[cfg(feature = "parallel")]
 pub fn sweep<F, P>(
@@ -73,6 +78,10 @@ where
 /// let results = sweep_strategy(&params, &prices, initial_cash, cost_model, 12.0, 0.0, |&weight| {
 ///     MyStrategy { weight }
 /// });
+///
+/// // At weight 1.0: 5405 shares gain 2.00 each on a capital of 1,000,000.00
+/// let metrics = results[1].metrics.as_ref().unwrap();
+/// assert!((metrics.total_return - 0.01081).abs() < 1e-12);
 /// ```
 #[cfg(feature = "parallel")]
 pub fn sweep_strategy<F, P, S>(

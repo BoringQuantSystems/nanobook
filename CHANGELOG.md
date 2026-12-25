@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the unsafe UTF-8 skip in `Symbol::as_str` and forbade unsafe code in the workspace.
 
 - The published crate now holds only the sources, tests, benchmarks, Rust examples and user documents. The repository keeps the rest.
-- The examples in the documentation of `persistence`, `portfolio::strategy`, `portfolio::sweep`, `CostModel` and event replay are now compiled by the tests, and all but the file-writing one also run.
+- The examples in the documentation of `persistence`, `portfolio::strategy`, `portfolio::sweep`, `CostModel` and event replay are now compiled by the tests, and all but the file-writing one also run. The event replay example needs the `event-log` feature.
 
 - Added machine-checked proofs of the matching engine in Lean 4 (`verification/lean/`). Eleven laws of the order book are proved about a Lean model of the engine: book shape, no crossed book, quantity conservation, price-time priority, trade prices, termination, all-or-nothing fill-or-kill, the four self-trade policies, local cancels, the tombstone queue matching plain FIFO lists, and order records matching their status. CI (`.github/workflows/lean.yml`) rebuilds the proofs, restricts them to Lean's three standard axioms, rechecks them with `leanchecker --fresh`, replays the golden corpus in Lean against the recorded Rust trades, and runs both engines on 1000 random event logs. The fixes below came out of this work.
 
