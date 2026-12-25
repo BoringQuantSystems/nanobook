@@ -17,14 +17,19 @@ use super::strategy::{BacktestResult, Strategy, run_backtest};
 ///
 /// # Example
 ///
-/// ```ignore
-/// use nanobook::portfolio::sweep;
+/// ```
+/// use nanobook::portfolio::sweep::sweep;
 ///
 /// let params = vec![0.5_f64, 1.0, 1.5, 2.0]; // e.g., leverage levels
 /// let results = sweep(&params, 12.0, 0.0, |&leverage| {
 ///     // Run strategy, return monthly returns
 ///     vec![0.01 * leverage, -0.005 * leverage, 0.02 * leverage]
 /// });
+///
+/// // At leverage 1: 1.01 * 0.995 * 1.02 - 1
+/// let metrics = results[1].as_ref().unwrap();
+/// assert!((metrics.total_return - 0.025049).abs() < 1e-12);
+/// assert_eq!((metrics.winning_periods, metrics.losing_periods), (2, 1));
 /// ```
 #[cfg(feature = "parallel")]
 pub fn sweep<F, P>(
@@ -55,13 +60,28 @@ where
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use nanobook::portfolio::sweep::sweep_strategy;
+/// use nanobook::portfolio::{CostModel, Portfolio, Strategy};
+/// use nanobook::Symbol;
 ///
+/// struct MyStrategy { weight: f64 }
+/// impl Strategy for MyStrategy {
+///     fn compute_weights(&self, _bar: usize, prices: &[(Symbol, i64)], _p: &Portfolio) -> Vec<(Symbol, f64)> {
+///         prices.iter().map(|&(sym, _)| (sym, self.weight)).collect()
+///     }
+/// }
+///
+/// let prices = vec![vec![(Symbol::new("AAPL"), 185_00)], vec![(Symbol::new("AAPL"), 187_00)]];
+/// let (initial_cash, cost_model) = (1_000_000_00, CostModel::zero());
 /// let params = vec![0.5_f64, 1.0, 1.5];
 /// let results = sweep_strategy(&params, &prices, initial_cash, cost_model, 12.0, 0.0, |&weight| {
 ///     MyStrategy { weight }
 /// });
+///
+/// // At weight 1.0: 5405 shares gain 2.00 each on a capital of 1,000,000.00
+/// let metrics = results[1].metrics.as_ref().unwrap();
+/// assert!((metrics.total_return - 0.01081).abs() < 1e-12);
 /// ```
 #[cfg(feature = "parallel")]
 pub fn sweep_strategy<F, P, S>(

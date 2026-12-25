@@ -66,7 +66,7 @@ Constants: `Price::ZERO`, `Price::MAX` (market buys), `Price::MIN` (market sells
 ### Quantities and Timestamps
 
 - `Quantity = u64` — shares or contracts, always positive.
-- `Timestamp = u64` — monotonic nanosecond counter (not system clock), guaranteeing deterministic ordering.
+- `Timestamp = u64` — sequence number, +1 for each new order, stop order or trade (a cancellation takes none; not a clock time), guaranteeing deterministic ordering. `BookSnapshot.timestamp` is different: it holds the next order ID.
 
 ### Determinism
 
@@ -146,7 +146,7 @@ assert_eq!(err.unwrap_err(), ValidationError::ZeroPrice);
 | `Quantity` | `type Quantity = u64` | Number of shares/contracts | — |
 | `OrderId` | `struct OrderId(pub u64)` | Unique order identifier | `O42` |
 | `TradeId` | `struct TradeId(pub u64)` | Unique trade identifier | `T7` |
-| `Timestamp` | `type Timestamp = u64` | Nanosecond counter (not wall clock) | — |
+| `Timestamp` | `type Timestamp = u64` | Sequence number, +1 for each new order, stop order or trade (not a clock time) | — |
 
 ### Result Types
 
