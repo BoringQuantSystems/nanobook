@@ -84,7 +84,7 @@ def test_scene4_first_rebalance_orders(output: str) -> None:
         ("buy", "6583.0000", "BBB", "$50.66", "$333,494.78"),
         ("buy", "1705.0000", "CCC", "$194.72", "$331,997.60"),
     ]
-    total = sum(money(l[4]) for l in lines)
+    total = sum(money(line[4]) for line in lines)
     assert total == pytest.approx(1_000_000.0, rel=0.01)  # three roughly equal thirds of the cash
     assert "period 21" in s
 
