@@ -24,12 +24,16 @@ because it reads as a guarantee while describing an API that has moved on.
 
 ## Provenance
 
-Last regenerated 2026-08-05 for the 0.18.0 bump, with `cargo-public-api` 0.52.0
-on rustc 1.97.1 — the same tool version as the previous run, so the diff is the
-real API change and not rendering churn. Only `nanobook.txt` moved: `Shares`
-arrives with its full surface, `Position::quantity` and `Position::apply_fill`
-change type from `i64`, and `BacktestBridgeOptions` gains the execution
-constraints. Nothing else was removed.
+Last regenerated 2026-12-25 for the 0.20.0 bump, with `cargo-public-api` 0.52.0
+on `nightly-2026-08-05` (rustc 1.99.0-nightly). Nothing was removed from any
+crate. Only `nanobook.txt` has real additions: the backtest execution records
+(`ExecutionRecord`, `ExecutionKind`, and the new fields of
+`BacktestBridgeOptions` and `BacktestBridgeResult`), the event kinds
+`SubmitLimitWithOwner` and `SetStpPolicy`, and
+`OrderBook::can_fully_fill_under`. All other changed lines are rendering: the
+methods of derived traits now print the concrete type instead of `Self`.
+Since 0.19.3, one existing signature has changed: `stats::deflated_sharpe` takes
+two more arguments. The list already had that change.
 
 Record the tool version when you regenerate. The output format is not stable
 across `cargo-public-api` releases: the 0.52 line above dropped argument names

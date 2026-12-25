@@ -183,7 +183,7 @@ pip install nanobook
 
 ```toml
 [dependencies]
-nanobook = "0.19"
+nanobook = "0.20"
 ```
 
 **From source:**

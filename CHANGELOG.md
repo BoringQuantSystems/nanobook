@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.20.0] - 2026-12-25
+
 - Made the order book, the backtest engine and the rolling metrics faster, with the same results. An order ID now is an index into pages of orders, with a hash map for IDs that lie far apart, the backtest indexes its prices once per bar, and rolling windows are computed eight at a time. The largest gains are in long sessions and in backtests with many symbols. On the measured machine, a long session is about 3.7 times faster. A small rebalance through the order book became 5 % slower, and to change or cancel an order in a book with 100 price levels takes 1 to 3 % longer. Cloning a book can take longer: up to about ten times when the order IDs lie 2 to 300 apart, and up to 2.8 times with consecutive IDs at 10,000 to 100,000 orders. With wide gaps between the IDs, a book with 1,000 or more orders needs at most 2.7 times the memory of before in our measurements. A book with about 100 orders can need up to 7.4 times the memory, because a page has a fixed size.
 - Fixed matching that could run for ever after a caller stored orders under its own IDs with `add_order`. A generated ID could equal a stored one, and a finished order then replaced the resting order. Generated IDs now continue after the largest stored ID, and matching removes a resting entry that can no longer trade. An order stored without quantity ends as cancelled and does not enter a price level. `next_order_id` panics when no larger ID is left; before, the counter could wrap to 0.
 - Corrected `deflated_sharpe` (Rust) and `py_deflated_sharpe` (Python) to follow Bailey and López de Prado (2014). **The signature changes:** both now also take the number of returns and the variance of the Sharpe ratios across the trials. With one trial the result is the probabilistic Sharpe ratio against zero, not the raw Sharpe ratio.
@@ -31,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed cancels that removed the wrong order. After the front of a price queue had filled, or after `compact`, cancelling an order could mark a different order at that price, leaving queued orders that could not match and could stall matching. A partially filled IOC or self-trade-cancelled order now reads as `Cancelled` with no remaining quantity from `get_order` and can no longer be cancelled; `SubmitResult.status` is unchanged.
 
 - Fixed resting quantities whose sum exceeds `u64::MAX`. A level dropped its remaining orders after its total saturated, and sums across levels overflowed, which panicked in debug builds and made fill-or-kill checks wrong in release builds. Level totals are now exact; `total_quantity`, `quantity_at_or_better`, and snapshot totals cap at `u64::MAX`, `BookSnapshot::imbalance` uses exact side sums, and `Trade::vwap` returns `None` when the quantity sum does not fit.
+
+- Added `OrderBook::can_fully_fill_under`, which checks if an order can fill completely under a given owner and self-trade policy.
 
 - Added `reference_price` (unimpacted cents per share) and `reference_notional` (cents at the final filled quantity, using the engine's truncation and i64 clamp) to Rust and Python execution records. Stop references use the current close, including on hold days without rebalance fill bars. Slippage cost is `notional - reference_notional` for buys and `reference_notional - notional` for sells, up to truncation; `cost` remains commission only. The extra calculation runs only when recording is enabled; execution arithmetic and existing outputs are unchanged.
 
@@ -1440,7 +1444,8 @@ Initial release of nanobook - a deterministic limit order book and matching engi
 - Fixed-point price representation (avoids floating-point errors)
 - Deterministic via monotonic timestamps (not system clock)
 
-[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.3...HEAD
+[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.3...v0.20.0
 [0.19.3]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.2...v0.19.3
 [0.19.2]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.1...v0.19.2
 [0.19.1]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.0...v0.19.1
