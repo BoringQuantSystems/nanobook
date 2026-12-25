@@ -232,3 +232,54 @@ fn only_order_with_no_quantity_left_ends_the_level() {
         assert_no_level(&book, Side::Buy);
     });
 }
+
+/// Store orders without quantity in front of an order for 100 shares.
+fn book_with_empty_orders(empty: u64) -> Exchange {
+    let mut exchange = Exchange::new();
+    for id in 1..=empty {
+        exchange.book_mut().add_order(stored(id, Side::Sell, 0));
+    }
+    exchange
+        .book_mut()
+        .add_order(stored(empty + 1, Side::Sell, 100));
+    exchange
+}
+
+#[test]
+fn dropped_order_cannot_cancel_a_later_order() {
+    within_limit(|| {
+        let mut exchange = book_with_empty_orders(3);
+        let sweep = exchange.submit_limit(Side::Buy, PRICE, 100, TimeInForce::GTC);
+        assert_eq!(sweep.filled_quantity, 100);
+        assert_no_level(exchange.book(), Side::Sell);
+        assert_eq!(exchange.book().active_order_count(), 0);
+
+        // The new level uses the same queue positions again.
+        let later = exchange.submit_limit(Side::Sell, PRICE, 50, TimeInForce::GTC);
+        for id in 1..=3 {
+            assert_eq!(exchange.book_mut().cancel_order(OrderId(id)), None);
+        }
+        let buy = exchange.submit_limit(Side::Buy, PRICE, 50, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, 50);
+        assert_eq!(buy.trades[0].passive_order_id, later.order_id);
+    });
+}
+
+#[test]
+fn dropped_order_is_finished_while_its_level_stays() {
+    within_limit(|| {
+        let mut exchange = book_with_empty_orders(3);
+        let buy = exchange.submit_limit(Side::Buy, PRICE, 40, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, 40);
+        assert_eq!(exchange.book().active_order_count(), 1);
+        for id in 1..=3 {
+            let dropped = exchange.get_order(OrderId(id)).unwrap();
+            assert_eq!(dropped.status, OrderStatus::Cancelled);
+            assert_eq!(exchange.book_mut().cancel_order(OrderId(id)), None);
+        }
+        assert_eq!(exchange.book().asks().total_quantity(), 60);
+        let rest = exchange.submit_limit(Side::Buy, PRICE, 60, TimeInForce::GTC);
+        assert_eq!(rest.filled_quantity, 60);
+        assert_no_level(exchange.book(), Side::Sell);
+    });
+}

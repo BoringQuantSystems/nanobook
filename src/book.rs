@@ -81,7 +81,10 @@ impl OrderBook {
     /// is `u64::MAX - 1`.
     pub fn next_order_id(&mut self) -> OrderId {
         let id = self.next_order_id;
-        self.next_order_id = id.checked_add(1).expect("no order ID is left");
+        let Some(next) = id.checked_add(1) else {
+            panic!("no order ID is left");
+        };
+        self.next_order_id = next;
         OrderId(id)
     }
 

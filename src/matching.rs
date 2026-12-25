@@ -166,7 +166,8 @@ impl OrderBook {
                 }
                 _ => {
                     // The entry has no order that can trade. This happens only
-                    // when a caller edits a resting order.
+                    // when a caller stores an order without quantity or edits
+                    // a resting order.
                     self.drop_stale_front(incoming.side.opposite(), price);
                     continue;
                 }
@@ -254,10 +255,12 @@ impl OrderBook {
         }
     }
 
-    /// Remove the front entry of a level without a trade.
+    /// Remove the entries at the front of a level that cannot trade.
     ///
-    /// The level total is then computed again from the orders that remain,
-    /// because the quantity that the entry added is not known.
+    /// An order that is still active there has no quantity left. It ends as
+    /// cancelled, so that its ID cannot cancel a later order at the same place
+    /// in the queue. The level total is then computed again from the orders
+    /// that remain, because the quantity that the entries added is not known.
     #[cold]
     fn drop_stale_front(&mut self, side: Side, price: Price) {
         let levels = match side {
@@ -267,7 +270,17 @@ impl OrderBook {
         let Some(level) = levels.get_level_mut(price) else {
             return;
         };
-        level.pop_front(0);
+        while let Some(id) = level.front() {
+            if let Some(order) = self.orders.get_mut(&id)
+                && order.is_active()
+            {
+                if order.remaining_quantity > 0 {
+                    break;
+                }
+                order.cancel();
+            }
+            level.pop_front(0);
+        }
         let total = level
             .iter()
             .filter_map(|id| self.orders.get(&id))
