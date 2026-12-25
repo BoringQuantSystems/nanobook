@@ -3,7 +3,7 @@
 //! Maintains a sorted collection of price levels with cached best price
 //! for O(1) BBO (best bid/offer) queries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use crate::level::cap_quantity;
 use crate::{Level, OrderId, Price, Quantity, Side};
@@ -94,19 +94,19 @@ impl PriceLevels {
     ///
     /// If the level is newly created, updates the best price cache if needed.
     pub fn get_or_create_level(&mut self, price: Price) -> &mut Level {
-        // Check if we need to update best price before borrowing levels
-        let is_new = !self.levels.contains_key(&price);
-
-        if is_new {
-            // Update best price cache before inserting
-            self.update_best_price_after_insert(price);
-            self.levels.insert(price, Level::new(price));
+        match self.levels.entry(price) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let is_better = self.best_price.is_none_or(|best| match self.side {
+                    Side::Buy => price > best,  // Higher is better for bids
+                    Side::Sell => price < best, // Lower is better for asks
+                });
+                if is_better {
+                    self.best_price = Some(price);
+                }
+                entry.insert(Level::new(price))
+            }
         }
-
-        // Safe: we just inserted the level if it didn't exist
-        self.levels
-            .get_mut(&price)
-            .expect("level should exist after insertion")
     }
 
     /// Add an order at the given price.
@@ -220,24 +220,6 @@ impl PriceLevels {
             Side::Buy => self.levels.keys().next_back().copied(), // Highest
             Side::Sell => self.levels.keys().next().copied(),     // Lowest
         };
-    }
-
-    /// Update best price after inserting a new level.
-    fn update_best_price_after_insert(&mut self, new_price: Price) {
-        match self.best_price {
-            None => {
-                self.best_price = Some(new_price);
-            }
-            Some(current_best) => {
-                let is_better = match self.side {
-                    Side::Buy => new_price > current_best, // Higher is better for bids
-                    Side::Sell => new_price < current_best, // Lower is better for asks
-                };
-                if is_better {
-                    self.best_price = Some(new_price);
-                }
-            }
-        }
     }
 }
 

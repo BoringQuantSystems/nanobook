@@ -1,9 +1,11 @@
 // Allow our dollar.cents digit grouping convention (e.g., 100_00 = $100.00)
 #![allow(clippy::inconsistent_digit_grouping)]
 
-//! Portfolio benchmarks: backtest, sweep, and metrics computation.
+//! Portfolio benchmarks: backtest, sweep, rolling windows, and metrics computation.
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use nanobook::backtest_bridge::{BarPrices, FillPolicy, backtest_weights, tear_sheet};
+use nanobook::portfolio::metrics::rolling_sharpe;
 use nanobook::portfolio::{CostModel, EqualWeight, compute_metrics, run_backtest};
 use nanobook::{Price, Symbol};
 use std::hint::black_box;
@@ -64,6 +66,76 @@ fn bench_single_backtest(c: &mut Criterion) {
             ))
         });
     });
+
+    group.finish();
+}
+
+/// Benchmark: weight-schedule backtest, the path behind `py_backtest_weights`
+/// (500 symbols, 50 held, weekly rebalance, 500 daily bars), and its tear sheet
+fn bench_weight_schedule(c: &mut Criterion) {
+    let mut group = c.benchmark_group("portfolio/weight_schedule");
+    group.sample_size(20);
+
+    let prices: Vec<Vec<(Symbol, BarPrices)>> = generate_price_series(500, 500)
+        .into_iter()
+        .map(|bar| {
+            let to_bar = |close| BarPrices {
+                open: close,
+                high: close,
+                low: close,
+                close,
+            };
+            bar.into_iter().map(|(s, p)| (s, to_bar(p))).collect()
+        })
+        .collect();
+    let weights: Vec<Vec<(Symbol, f64)>> = prices
+        .iter()
+        .enumerate()
+        .map(|(day, bar)| {
+            let first = day / 5 * 7;
+            (0..50)
+                .map(|k| (bar[(first + k * 10) % 500].0, 0.02))
+                .collect()
+        })
+        .collect();
+    let run = || {
+        backtest_weights(
+            &weights,
+            &prices,
+            10_000_000_00,
+            CostModel::zero(),
+            FillPolicy::NextBarOpen,
+            252.0,
+            0.0,
+        )
+    };
+
+    group.bench_function("backtest_500x500", |b| b.iter(|| black_box(run())));
+    let result = run();
+    assert_eq!(result.returns.len(), 500);
+    group.bench_function("tear_sheet_500x500", |b| {
+        b.iter(|| black_box(tear_sheet(&result, 63, 252)))
+    });
+
+    group.finish();
+}
+
+/// Benchmark: rolling Sharpe, which computes each window from zero
+fn bench_rolling_sharpe(c: &mut Criterion) {
+    let mut group = c.benchmark_group("portfolio/rolling_sharpe");
+
+    let returns: Vec<f64> = generate_price_series(10_000, 1)
+        .windows(2)
+        .map(|pair| pair[1][0].1 as f64 / pair[0][0].1 as f64 - 1.0)
+        .collect();
+
+    for window in [20, 63, 252] {
+        group.bench_with_input(
+            BenchmarkId::from_parameter(window),
+            &window,
+            |b, &window| b.iter(|| black_box(rolling_sharpe(&returns, window, 252))),
+        );
+    }
 
     group.finish();
 }
@@ -179,6 +251,8 @@ fn bench_lob_rebalance(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_single_backtest,
+    bench_weight_schedule,
+    bench_rolling_sharpe,
     bench_compute_metrics,
     bench_sweep,
     bench_lob_rebalance,
@@ -188,6 +262,8 @@ criterion_group!(
 criterion_group!(
     benches,
     bench_single_backtest,
+    bench_weight_schedule,
+    bench_rolling_sharpe,
     bench_compute_metrics,
     bench_lob_rebalance,
 );

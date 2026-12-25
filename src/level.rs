@@ -1,7 +1,7 @@
 //! Level: A FIFO queue of orders at a single price point.
 //!
 //! The Level stores only `OrderId`s, not full `Order` objects.
-//! Orders themselves live in a central `HashMap` for O(1) lookup.
+//! Orders themselves live in a central store with O(1) lookup by ID.
 
 use std::collections::VecDeque;
 
@@ -154,7 +154,7 @@ impl Level {
     /// Mark an order as a tombstone (O(1) cancellation).
     ///
     /// The caller provides the entry's position (tracked in OrderBook's
-    /// HashMap). The order's quantity is subtracted from the level total.
+    /// order store). The order's quantity is subtracted from the level total.
     pub fn mark_tombstone(&mut self, position: usize, quantity: Quantity) {
         if let Some(index) = position.checked_sub(self.popped_from_front)
             && let Some(id_ref) = self.orders.get_mut(index)

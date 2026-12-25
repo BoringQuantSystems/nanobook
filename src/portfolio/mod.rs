@@ -38,6 +38,7 @@ pub use position::{Position, Shares};
 pub use strategy::{BacktestResult, EqualWeight, Strategy, run_backtest};
 
 use crate::types::Symbol;
+use position::notional_cents;
 use rustc_hash::FxHashMap;
 
 /// Why a successful fill was executed.
@@ -214,6 +215,22 @@ pub struct Portfolio {
 #[cfg(feature = "serde")]
 fn default_quantity_step() -> i64 {
     Shares::SCALE
+}
+
+/// A source of one price per symbol.
+///
+/// The portfolio reads prices through this trait, so a caller that already
+/// holds indexed prices does not build a map for each call.
+pub(crate) trait PriceLookup {
+    /// Returns the price of `symbol` in cents, if the source has one.
+    fn price(&self, symbol: &Symbol) -> Option<i64>;
+}
+
+impl PriceLookup for FxHashMap<Symbol, i64> {
+    #[inline]
+    fn price(&self, symbol: &Symbol) -> Option<i64> {
+        self.get(symbol).copied()
+    }
 }
 
 impl Portfolio {
@@ -495,12 +512,12 @@ impl Portfolio {
     pub(crate) fn rebalance_simple_from_price_map(
         &mut self,
         targets: &[(Symbol, f64)],
-        price_map: &FxHashMap<Symbol, i64>,
+        prices: &impl PriceLookup,
     ) {
         self.last_rebalance_order_count = 0;
         self.last_rebalance_notional = 0;
 
-        let equity = self.total_equity_from_price_map(price_map);
+        let equity = self.total_equity_from_price_map(prices);
         if equity <= 0 {
             return;
         }
@@ -516,13 +533,13 @@ impl Portfolio {
         // before these constraints existed).
         let to_close: Vec<Symbol> = self
             .positions
-            .keys()
-            .filter(|sym| !target_map.contains_key(sym))
-            .copied()
+            .iter()
+            .filter(|(sym, pos)| !pos.is_flat() && !target_map.contains_key(sym))
+            .map(|(sym, _)| *sym)
             .collect();
 
         for sym in to_close {
-            if let Some(price) = price_map.get(&sym).copied() {
+            if let Some(price) = prices.price(&sym) {
                 let qty = match self.positions.get(&sym) {
                     Some(pos) if !pos.is_flat() => -pos.quantity,
                     _ => continue,
@@ -567,7 +584,7 @@ impl Portfolio {
 
         // Rebalance each target
         for &(sym, target_weight) in targets {
-            let price = match price_map.get(&sym).copied() {
+            let price = match prices.price(&sym) {
                 Some(p) if p > 0 => p,
                 _ => continue,
             };
@@ -826,8 +843,8 @@ impl Portfolio {
         self.record_return_from_price_map(&price_map);
     }
 
-    pub(crate) fn record_return_from_price_map(&mut self, price_map: &FxHashMap<Symbol, i64>) {
-        let equity = self.total_equity_from_price_map(price_map);
+    pub(crate) fn record_return_from_price_map(&mut self, prices: &impl PriceLookup) {
+        let equity = self.total_equity_from_price_map(prices);
         if self.prev_equity > 0 {
             let ret = equity.saturating_sub(self.prev_equity) as f64 / self.prev_equity as f64;
             self.returns.push(ret);
@@ -846,13 +863,13 @@ impl Portfolio {
         self.unpriced_in_map(&price_map)
     }
 
-    pub(crate) fn unpriced_in_map(&self, price_map: &FxHashMap<Symbol, i64>) -> Option<Symbol> {
+    pub(crate) fn unpriced_in_map(&self, prices: &impl PriceLookup) -> Option<Symbol> {
         self.positions.iter().find_map(|(sym, pos)| {
             if pos.is_flat() {
                 return None;
             }
-            match price_map.get(sym) {
-                Some(&px) if px > 0 => None,
+            match prices.price(sym) {
+                Some(px) if px > 0 => None,
                 _ => Some(*sym),
             }
         })
@@ -895,9 +912,13 @@ impl Portfolio {
 
     // === Internal ===
 
-    pub(crate) fn total_equity_from_price_map(&self, price_map: &FxHashMap<Symbol, i64>) -> i64 {
+    pub(crate) fn total_equity_from_price_map(&self, prices: &impl PriceLookup) -> i64 {
         let position_value: i64 = self.positions.iter().fold(0_i64, |acc, (sym, pos)| {
-            let price = price_map.get(sym).copied().unwrap_or(0);
+            // A flat position is worth zero at any price.
+            if pos.is_flat() {
+                return acc;
+            }
+            let price = prices.price(sym).unwrap_or(0);
             acc.saturating_add(pos.market_value(price))
         });
         self.cash.saturating_add(position_value)
@@ -905,7 +926,7 @@ impl Portfolio {
 
     pub(crate) fn current_weights_from_price_map(
         &self,
-        price_map: &FxHashMap<Symbol, i64>,
+        prices: &impl PriceLookup,
         equity: i64,
     ) -> Vec<(Symbol, f64)> {
         if equity == 0 {
@@ -916,7 +937,7 @@ impl Portfolio {
             .iter()
             .filter(|(_, pos)| !pos.is_flat())
             .map(|(sym, pos)| {
-                let price = price_map.get(sym).copied().unwrap_or(0);
+                let price = prices.price(sym).unwrap_or(0);
                 let mv = pos.market_value(price) as f64;
                 (*sym, mv / equity as f64)
             })
@@ -978,18 +999,9 @@ impl Portfolio {
             }
         }
 
-        // i128 intermediate: at micro-share granularity a large position
-        // (e.g. 1e6 shares at $10,000) overflows i64 before normalizing by
-        // Shares::SCALE, so raw_qty * price must not be computed in i64.
-        let notional_i128 = (qty.raw().unsigned_abs() as i128)
-            * (effective_price.unsigned_abs() as i128)
-            / (Shares::SCALE as i128);
-        let notional = notional_i128.clamp(0, i64::MAX as i128) as i64;
+        let notional = notional_of(qty, effective_price);
         let cost = self.cost_model.compute_cost(notional);
-
-        let cash_delta_i128 =
-            (qty.raw() as i128) * (effective_price as i128) / (Shares::SCALE as i128);
-        let cash_delta = cash_delta_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let cash_delta = notional_cents(qty.raw(), effective_price);
 
         // Sells are never quantity-truncated, but a tiny sell can still carry a
         // `min_commission` larger than its proceeds. If cash + proceeds cannot
@@ -1043,23 +1055,21 @@ struct PlannedOrder {
 }
 
 /// Notional value (cents) of a fill: `|qty| * price`, in [`Shares`] micro-share
-/// units. Uses an `i128` intermediate for the same overflow-safety reason as
-/// `execute_fill`.
+/// units. A large position at micro-share granularity (e.g. 1e6 shares at
+/// $10,000) overflows `i64` before the division by [`Shares::SCALE`], so
+/// `notional_cents` widens such a product to 128 bits.
 fn notional_of(qty: Shares, price: i64) -> i64 {
-    let notional_i128 = (qty.raw().unsigned_abs() as i128) * (price.unsigned_abs() as i128)
-        / (Shares::SCALE as i128);
-    notional_i128.clamp(0, i64::MAX as i128) as i64
+    notional_cents(qty.raw(), price).saturating_abs()
 }
 
 /// Cash outlay (cents) required to buy `raw_abs` micro-shares at
-/// `effective_price`: notional plus [`CostModel::compute_cost`]. Uses an
-/// `i128` intermediate for the same overflow-safety reason as `notional_of`.
+/// `effective_price`: notional plus [`CostModel::compute_cost`]. The
+/// product is wide where needed, for the same reason as `notional_of`.
 fn buy_cash_required(raw_abs: i64, effective_price: i64, cost_model: &CostModel) -> i64 {
     if raw_abs <= 0 || effective_price <= 0 {
         return 0;
     }
-    let notional_i128 = (raw_abs as i128) * (effective_price as i128) / (Shares::SCALE as i128);
-    let notional = notional_i128.clamp(0, i64::MAX as i128) as i64;
+    let notional = notional_cents(raw_abs, effective_price);
     notional.saturating_add(cost_model.compute_cost(notional))
 }
 
@@ -1140,6 +1150,11 @@ fn size_qty(diff_value: i64, price: i64, step: i64) -> Shares {
     if diff_value == 0 || price <= 0 || step <= 0 {
         return Shares::ZERO;
     }
+    // Same result without 128-bit division when the product fits in 64 bits.
+    // Integer division truncates toward zero, so the sign needs no care.
+    if let Some(product) = diff_value.checked_mul(Shares::SCALE) {
+        return Shares::from_raw(product / price / step * step);
+    }
     let sign: i128 = if diff_value < 0 { -1 } else { 1 };
     let abs_value = diff_value.unsigned_abs() as i128;
     let raw_micro = abs_value * (Shares::SCALE as i128) / (price as i128);
@@ -1167,6 +1182,51 @@ pub struct PortfolioSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::{ProptestConfig, any};
+    use proptest::strategy::{Just, Strategy as _};
+    use proptest::{prop_assert_eq, prop_oneof, proptest};
+
+    fn clamp_to_i64(value: i128) -> i64 {
+        value.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+
+    /// Mixes everyday sizes, the edge of 64 bits and all other values.
+    fn amount() -> impl proptest::strategy::Strategy<Value = i64> {
+        prop_oneof![
+            4 => -10_000_000_000_i64..10_000_000_000,
+            2 => (0_i64..4).prop_map(|k| i64::MAX / Shares::SCALE + k - 2),
+            1 => (0_i64..4).prop_map(|k| i64::MIN + k),
+            1 => (0_i64..4).prop_map(|k| i64::MAX - k),
+            2 => any::<i64>(),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+
+        /// The 64-bit path of each helper equals the exact 128-bit formula.
+        #[test]
+        fn narrow_arithmetic_matches_wide_arithmetic(
+            a in amount(),
+            b in amount(),
+            step in prop_oneof![Just(1_i64), Just(1_000), Just(Shares::SCALE), 1..i64::MAX],
+        ) {
+            let scale = Shares::SCALE as i128;
+            let product = a as i128 * b as i128 / scale;
+            prop_assert_eq!(notional_cents(a, b), clamp_to_i64(product));
+            prop_assert_eq!(notional_of(Shares::from_raw(a), b), clamp_to_i64(product.abs()));
+
+            let raw = if b > 0 { a as i128 * scale / b as i128 } else { 0 };
+            let step_wide = step as i128;
+            prop_assert_eq!(
+                size_qty(a, b, step).raw(),
+                clamp_to_i64(raw / step_wide * step_wide)
+            );
+
+            let average = if b == 0 { 0 } else { a as i128 * scale / b as i128 };
+            prop_assert_eq!(position::avg_price(a, Shares::from_raw(b)), clamp_to_i64(average));
+        }
+    }
 
     /// Reconcile ordinary fills with commission, starting cash in cents, and positions.
     fn assert_execution_cash_and_positions(portfolio: &Portfolio, initial_cash: i64) {

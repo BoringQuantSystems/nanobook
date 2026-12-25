@@ -310,12 +310,12 @@ impl Exchange {
             // submitted and what actually traded. Under DecrementAndCancel
             // this equals the decremented quantity.
             let cancelled_qty = quantity - filled;
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (status, 0, cancelled_qty)
         } else if remaining == 0 {
             // Fully filled
             order.status = OrderStatus::Filled;
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (OrderStatus::Filled, 0, 0)
         } else if tif == TimeInForce::GTC {
             // Rest on book
@@ -336,7 +336,7 @@ impl Exchange {
             };
             // The stored order is finished: its remainder never rests.
             order.cancel();
-            self.book.orders.insert(order_id, order);
+            self.book.orders.insert(order);
             (status, 0, remaining)
         };
 
@@ -373,21 +373,12 @@ impl Exchange {
             return CancelResult::success(qty);
         }
 
-        // Check if order exists in regular book
-        let order = match self.book.get_order(order_id) {
-            Some(o) => o,
-            None => return CancelResult::failure(CancelError::OrderNotFound),
-        };
-
-        // Check if order is active
-        if !order.is_active() {
-            return CancelResult::failure(CancelError::OrderNotActive);
-        }
-
-        // Cancel it
         match self.book.cancel_order(order_id) {
             Some(qty) => CancelResult::success(qty),
-            None => CancelResult::failure(CancelError::OrderNotActive),
+            None if self.book.contains_order(order_id) => {
+                CancelResult::failure(CancelError::OrderNotActive)
+            }
+            None => CancelResult::failure(CancelError::OrderNotFound),
         }
     }
 

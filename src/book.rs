@@ -5,8 +5,7 @@
 //! - Asks (sell orders) sorted low → high
 //! - Central order storage for O(1) lookup by OrderId
 
-use rustc_hash::FxHashMap;
-
+use crate::order_store::OrderStore;
 use crate::{Order, OrderId, Price, PriceLevels, Quantity, Side, TimeInForce, Timestamp, TradeId};
 
 // Re-import for tests only
@@ -46,13 +45,13 @@ pub struct OrderBook {
     /// Sell orders, sorted by price ascending (best = lowest)
     pub(crate) asks: PriceLevels,
     /// All orders indexed by ID (includes filled/cancelled for history)
-    pub(crate) orders: FxHashMap<OrderId, Order>,
+    pub(crate) orders: OrderStore,
     /// Next order ID to assign
     next_order_id: u64,
     /// Next trade ID to assign
-    next_trade_id: u64,
+    pub(crate) next_trade_id: u64,
     /// Next timestamp to assign (monotonic counter)
-    next_timestamp: u64,
+    pub(crate) next_timestamp: u64,
 }
 
 impl OrderBook {
@@ -61,7 +60,7 @@ impl OrderBook {
         Self {
             bids: PriceLevels::new(Side::Buy),
             asks: PriceLevels::new(Side::Sell),
-            orders: FxHashMap::default(),
+            orders: OrderStore::default(),
             next_order_id: 1,
             next_trade_id: 1,
             next_timestamp: 1,
@@ -111,7 +110,7 @@ impl OrderBook {
 
     /// Get an order by ID (includes historical filled/cancelled orders).
     pub fn get_order(&self, order_id: OrderId) -> Option<&Order> {
-        self.orders.get(&order_id)
+        self.orders.get(order_id)
     }
 
     /// Get a mutable reference to an order by ID.
@@ -121,12 +120,12 @@ impl OrderBook {
     /// ID, side, price, quantities or status of an order that rests on the
     /// book. Use `cancel_order()` to remove an order.
     pub fn get_order_mut(&mut self, order_id: OrderId) -> Option<&mut Order> {
-        self.orders.get_mut(&order_id)
+        self.orders.get_mut(order_id)
     }
 
     /// Check if an order exists.
     pub fn contains_order(&self, order_id: OrderId) -> bool {
-        self.orders.contains_key(&order_id)
+        self.orders.contains(order_id)
     }
 
     /// Returns the total number of orders (including historical).
@@ -240,7 +239,7 @@ impl OrderBook {
     /// Panics if an order with the same ID already exists.
     pub fn add_order(&mut self, mut order: Order) {
         assert!(
-            !self.orders.contains_key(&order.id),
+            !self.orders.contains(order.id),
             "order {} already exists",
             order.id
         );
@@ -263,7 +262,7 @@ impl OrderBook {
         }
 
         // Store in central index
-        self.orders.insert(order_id, order);
+        self.orders.insert(order);
     }
 
     /// Remove an order from the book (for cancellation).
@@ -271,7 +270,7 @@ impl OrderBook {
     /// Updates the order's status to Cancelled and marks it as a tombstone
     /// in the price level queue for O(1) performance.
     pub fn cancel_order(&mut self, order_id: OrderId) -> Option<Quantity> {
-        let order = self.orders.get_mut(&order_id)?;
+        let order = self.orders.get_mut(order_id)?;
 
         if !order.is_active() {
             return None;
@@ -320,7 +319,7 @@ impl OrderBook {
     /// unbounded memory growth.
     pub fn clear_history(&mut self) -> usize {
         let before = self.orders.len();
-        self.orders.retain(|_, order| order.is_active());
+        self.orders.retain(|order| order.is_active());
         before - self.orders.len()
     }
 
@@ -333,7 +332,7 @@ impl OrderBook {
         for levels in [&self.bids, &self.asks] {
             for (_, level) in levels.iter_best_to_worst() {
                 for (offset, id) in level.iter().enumerate() {
-                    if let Some(order) = self.orders.get_mut(&id) {
+                    if let Some(order) = self.orders.get_mut(id) {
                         order.position_in_level = level.front_position() + offset;
                     }
                 }

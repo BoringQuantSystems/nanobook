@@ -578,11 +578,9 @@ fn rolling_window(
 
     let k = window as f64;
 
-    for i in (window - 1)..n {
-        let slice = &values[i + 1 - window..=i];
-        let (mean, m2) = crate::stats::welford_mean_m2(slice);
-        out[i] = compute(mean, m2, k);
-    }
+    crate::rolling::for_each_window(values, window, |end, mean, m2| {
+        out[end] = compute(mean, m2, k);
+    });
 
     out
 }
