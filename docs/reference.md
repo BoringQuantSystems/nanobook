@@ -66,7 +66,7 @@ Constants: `Price::ZERO`, `Price::MAX` (market buys), `Price::MIN` (market sells
 ### Quantities and Timestamps
 
 - `Quantity = u64` — shares or contracts, always positive.
-- `Timestamp = u64` — sequence number, +1 for each new order, stop order or trade (a cancellation takes none; not a clock time), guaranteeing deterministic ordering.
+- `Timestamp = u64` — sequence number, +1 for each new order, stop order or trade (a cancellation takes none; not a clock time), guaranteeing deterministic ordering. `BookSnapshot.timestamp` is different: it holds the next order ID.
 
 ### Determinism
 

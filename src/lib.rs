@@ -112,7 +112,8 @@
 //! All operations are recorded as events for deterministic replay
 //! (requires the `event-log` feature, enabled by default):
 //!
-//! ```ignore
+#![cfg_attr(feature = "event-log", doc = "```")]
+#![cfg_attr(not(feature = "event-log"), doc = "```ignore")]
 //! use nanobook::{Exchange, Side, Price, TimeInForce};
 //!
 //! let mut exchange = Exchange::new();
