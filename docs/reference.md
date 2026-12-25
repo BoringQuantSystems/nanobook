@@ -32,7 +32,7 @@ Full API documentation for the nanobook workspace. The overview is in the [READM
 
 ```toml
 [dependencies]
-nanobook = "0.19"
+nanobook = "0.20"
 ```
 
 ```rust
@@ -270,7 +270,7 @@ Event types: `SubmitLimit`, `SubmitLimitWithOwner`, `SetStpPolicy`, `SubmitMarke
 Disable for max performance:
 
 ```toml
-nanobook = { version = "0.19", default-features = false }
+nanobook = { version = "0.20", default-features = false }
 ```
 
 ---
