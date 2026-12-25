@@ -32,8 +32,9 @@ impl fmt::Display for Price {
 /// Quantity of shares/contracts. Always positive.
 pub type Quantity = u64;
 
-/// Timestamp in nanoseconds since exchange start.
-/// Monotonically increasing, assigned by exchange.
+/// Event sequence number assigned by the exchange.
+/// Starts at 1 and increases by 1 for each new order, stop order or trade.
+/// It is not a clock time.
 pub type Timestamp = u64;
 
 /// Unique order identifier assigned by exchange.
