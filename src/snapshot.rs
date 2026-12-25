@@ -10,7 +10,8 @@ pub struct BookSnapshot {
     pub bids: Vec<LevelSnapshot>,
     /// Ask levels (lowest price first)
     pub asks: Vec<LevelSnapshot>,
-    /// Timestamp when snapshot was taken
+    /// ID that the next order would get when the snapshot was taken.
+    /// It is not a clock time and does not count trades.
     pub timestamp: Timestamp,
 }
 

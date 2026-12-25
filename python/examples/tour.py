@@ -16,17 +16,18 @@ Scenes:
   5. The eleven matching laws proved in Lean, and the command that rechecks them.
 """
 
-import time
-
-_T0 = time.perf_counter()  # measured from before the nanobook import
-
 import math
 import random
 import sys
 import textwrap
+import time
 from pathlib import Path
 
-import nanobook as nb
+_T0 = time.perf_counter()  # the printed run time includes the nanobook import
+
+import nanobook as nb  # noqa: E402
+
+Bars = list[list[nb.BarPrices]]  # bars[day][symbol]
 
 SYMBOLS = ("AAA", "BBB", "CCC")
 START_PRICES_USD = (100.0, 50.0, 200.0)
@@ -52,11 +53,11 @@ LAWS = [
 ]
 
 
-def usd(cents):
+def usd(cents: float) -> str:
     return f"${cents / 100:,.2f}"
 
 
-def heading(n, title, what):
+def heading(n: int, title: str, what: str) -> None:
     print()
     print(f"=== Scene {n}: {title} ===")
     print(what)
@@ -66,11 +67,11 @@ def heading(n, title, what):
 # --------------------------------------------------------------------------- scene 1
 
 
-def make_bars(seed=SEED):
+def make_bars(seed: int = SEED) -> Bars:
     """Daily bars (cents) for three symbols: geometric random walks from a fixed seed."""
     rng = random.Random(seed)
 
-    def normal():  # Box-Muller from random(), whose stream is fixed across Python versions
+    def normal() -> float:  # Box-Muller from random(), whose stream is fixed across Python versions
         return math.sqrt(-2.0 * math.log(1.0 - rng.random())) * math.cos(2.0 * math.pi * rng.random())
 
     closes = [[p * 100.0] for p in START_PRICES_USD]
@@ -89,7 +90,7 @@ def make_bars(seed=SEED):
     return bars
 
 
-def inverse_vol_weights(bars, t):
+def inverse_vol_weights(bars: Bars, t: int) -> list[float]:
     """Weights proportional to 1 / volatility of the last 20 daily closes, summing to 1."""
     inv = []
     for i in range(len(SYMBOLS)):
@@ -102,7 +103,7 @@ def inverse_vol_weights(bars, t):
     return [w / s for w in inv]
 
 
-def build_schedules(bars):
+def build_schedules(bars: Bars) -> tuple[list, list, list]:
     """Return (weights, prices, fills) per period. Rebalance every 21 days, filled at the next bar's open.
 
     On days without a rebalance the fill entry is empty, which the engine reads as "no fill".
@@ -119,7 +120,7 @@ def build_schedules(bars):
     return weights, prices, fills
 
 
-def run_backtest(schedules, cost_model):
+def run_backtest(schedules: tuple[list, list, list], cost_model: nb.CostModel) -> tuple[dict, float]:
     weights, prices, fills = schedules
     t0 = time.perf_counter()
     result = nb.backtest_weights(
@@ -137,7 +138,7 @@ def run_backtest(schedules, cost_model):
     return result, ms
 
 
-def scene1():
+def scene1() -> dict:
     heading(
         1,
         "From weights to a backtest",
@@ -168,7 +169,7 @@ def scene1():
 # --------------------------------------------------------------------------- scene 2
 
 
-def book_state(ex):
+def book_state(ex: nb.Exchange) -> tuple:
     depth = ex.depth(10)
     return (
         ex.best_bid_ask(),
@@ -177,13 +178,15 @@ def book_state(ex):
     )
 
 
-def fmt_bba(bba):
+def fmt_bba(bba: tuple[int | None, int | None]) -> str:
+    def fmt(price: int | None) -> str:
+        return "none" if price is None else usd(price)
+
     bid, ask = bba
-    f = lambda p: "none" if p is None else usd(p)
-    return f"best bid {f(bid)} / best ask {f(ask)}"
+    return f"best bid {fmt(bid)} / best ask {fmt(ask)}"
 
 
-def scene2():
+def scene2() -> dict:
     heading(
         2,
         "The order book does the right thing",
@@ -232,13 +235,13 @@ def scene2():
 # --------------------------------------------------------------------------- scene 3
 
 
-def print_report(title, report):
+def print_report(title: str, report: list[dict]) -> None:
     print(title)
     for c in report:
         print(f"  {c['status']:<4}  {c['name']:<18} {c['detail']}")
 
 
-def scene3():
+def scene3() -> dict:
     heading(
         3,
         "Risk checks stop bad orders",
@@ -268,7 +271,7 @@ def scene3():
 # --------------------------------------------------------------------------- scene 4
 
 
-def scene4(net):
+def scene4(net: dict) -> dict:
     heading(
         4,
         "What a rebalance does, without a broker",
@@ -290,7 +293,7 @@ def scene4(net):
 # --------------------------------------------------------------------------- scene 5
 
 
-def scene5():
+def scene5() -> None:
     heading(
         5,
         "Proof, not promises",
@@ -309,7 +312,7 @@ def scene5():
 # --------------------------------------------------------------------------- figure
 
 
-def save_figure(s1):
+def save_figure(s1: dict) -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -338,7 +341,7 @@ def save_figure(s1):
     print(f"\nfigure saved: {path}")
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
     s1 = scene1()
     scene2()
