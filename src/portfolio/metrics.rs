@@ -889,7 +889,7 @@ mod tests {
         }
     }
 
-    /// A2-G1: CAGR exponent 1/years, volatility annualisation, n = 1 volatility.
+    /// CAGR exponent 1/years, volatility annualisation, n = 1 volatility.
     #[test]
     fn compute_metrics_cagr_and_volatility_exact() {
         // (a) six 1% monthly returns: years = 0.5, CAGR = 1.01^12 - 1.
@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(m.volatility, 0.0);
     }
 
-    /// A2-G5: total or leveraged loss clamps CAGR to -1.
+    /// Total or leveraged loss clamps CAGR to -1.
     #[test]
     fn cagr_clamps_total_loss() {
         assert_eq!(compute_metrics(&[-1.0], 12.0, 0.0).unwrap().cagr, -1.0);
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(compute_metrics(&[-1.5], 12.0, 0.0).unwrap().cagr, -1.0);
     }
 
-    /// A2-G6: degenerate win/loss series fix profit factor, payoff ratio, Kelly, Calmar.
+    /// Degenerate win/loss series fix profit factor, payoff ratio, Kelly, Calmar.
     #[test]
     fn degenerate_win_loss_ratios() {
         // All zeros: no wins, no losses, no drawdown.
@@ -939,7 +939,7 @@ mod tests {
         assert_eq!(m.kelly, 0.0);
     }
 
-    /// A2-G2: Sortino with non-zero risk-free rate, no downside, ddof guard.
+    /// Sortino with non-zero risk-free rate, no downside, ddof guard.
     #[test]
     fn sortino_risk_free_and_guards() {
         // (a) mean return 0.006, excess mean 0.006 - 0.002; downside from r - rf < 0.
@@ -963,7 +963,7 @@ mod tests {
         assert_eq!(sortino(&[], 0.0, 252.0, 0), 0.0);
     }
 
-    /// A2-G3: rolling Sharpe values and zero-variance window.
+    /// Rolling Sharpe values and zero-variance window.
     #[test]
     fn rolling_sharpe_exact() {
         // window mean * sqrt(252) / sample std; 1e-12 relative covers Welford rounding.
@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(result[29], 0.0);
     }
 
-    /// A2-G4: probit against `statistics.NormalDist().inv_cdf` on a grid that
+    /// Probit against `statistics.NormalDist().inv_cdf` on a grid that
     /// covers the lower tail, central region and upper tail.
     #[test]
     fn norm_ppf_matches_reference_grid() {
@@ -1045,7 +1045,7 @@ mod tests {
         );
     }
 
-    /// A2-G7: parametric CVaR sigma (sample variance) and strict threshold.
+    /// Parametric CVaR sigma (sample variance) and strict threshold.
     #[test]
     fn cvar_parametric_tail_selection() {
         // (a) threshold -0.032283 selects {-0.06, -0.05}; mean -0.055. A wrong sigma
@@ -1066,7 +1066,7 @@ mod tests {
         );
     }
 
-    /// A2-G8: documented 0.0 for empty input and alpha outside (0, 1).
+    /// Documented 0.0 for empty input and alpha outside (0, 1).
     #[test]
     fn cvar_invalid_alpha_returns_zero() {
         let r = [0.01, -0.02, 0.03, -0.04];
@@ -1080,7 +1080,7 @@ mod tests {
         assert_eq!(cvar(&r, 0.25, CVaRMethod::Historical), -0.04);
     }
 
-    /// A2-G9: window and length boundaries of `rolling_window`.
+    /// Window and length boundaries of `rolling_window`.
     #[test]
     fn rolling_window_boundaries() {
         let r = [0.01, -0.01, 0.02];
@@ -1111,7 +1111,7 @@ mod tests {
         }
     }
 
-    /// A2-G10: window 0, window == len, zero running peak.
+    /// Window 0, window == len, zero running peak.
     #[test]
     fn rolling_max_drawdown_edges() {
         let nan = f64::NAN;
@@ -1136,7 +1136,7 @@ mod tests {
         );
     }
 
-    /// A2-G11: trough index follows a strictly deeper later point only.
+    /// Trough index follows a strictly deeper later point only.
     #[test]
     fn drawdown_series_trough_tracking() {
         // Equal-depth later point: trough stays at the first (index 1).
