@@ -199,6 +199,22 @@ impl Level {
         self.total_quantity = self.total_quantity.saturating_sub(u128::from(amount));
     }
 
+    /// Compute the total again from the open quantity of each order.
+    ///
+    /// An order without an open quantity becomes a tombstone in its place, so
+    /// the positions of the other orders stay valid.
+    pub(crate) fn rebuild(&mut self, mut open_quantity: impl FnMut(OrderId) -> Option<Quantity>) {
+        self.total_quantity = 0;
+        for id in self.orders.iter_mut().filter(|id| id.0 != 0) {
+            if let Some(quantity) = open_quantity(*id) {
+                self.total_quantity += u128::from(quantity);
+            } else {
+                id.0 = 0;
+                self.tombstone_count += 1;
+            }
+        }
+    }
+
     /// Returns an iterator over the active order IDs in FIFO order.
     pub fn iter(&self) -> impl Iterator<Item = OrderId> + '_ {
         self.orders.iter().copied().filter(|id| id.0 != 0)
