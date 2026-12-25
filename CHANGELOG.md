@@ -108,7 +108,11 @@ prices with two decimals.
   has the new `Error::OrderUnconfirmed`;
 - you build a `BrokerOrderStatus`: it has the new fields `symbol` and `client_order_id`;
 - you call `IbkrClient::execute_limit_order`: it takes the client order id and `stop`;
-- you call `ibkr::orders` functions or `risk::check_risk` directly: their arguments changed;
+- you call `ibkr::orders::submit_order`, `execute_limit_order`, `cancel_order` or
+  `reconcile_partial_fill`, or `IbkrClient::inner`: they are gone. Use the methods of
+  `IbkrClient`;
+- you call `risk::check_risk` or `execute_order_with_write_ahead` of the rebalancer: they
+  take more arguments;
 - you read the exit code of `rebalancer run`: an incomplete run is no longer 0.
 
 #### Added
