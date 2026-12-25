@@ -283,3 +283,66 @@ fn dropped_order_is_finished_while_its_level_stays() {
         assert_no_level(exchange.book(), Side::Sell);
     });
 }
+
+#[test]
+fn order_that_cannot_trade_does_not_enter_a_level() {
+    let mut exchange = book_with_empty_orders(0);
+    exchange.book_mut().add_order(stored(2, Side::Sell, 0));
+    let mut finished = stored(3, Side::Sell, 70);
+    finished.status = OrderStatus::Filled;
+    exchange.book_mut().add_order(finished);
+
+    assert_eq!(exchange.book().asks().total_quantity(), 100);
+    assert_eq!(exchange.book().active_order_count(), 1);
+    let empty = exchange.get_order(OrderId(2)).unwrap();
+    assert_eq!(empty.status, OrderStatus::Cancelled);
+    let finished = exchange.get_order(OrderId(3)).unwrap();
+    assert_eq!(finished.status, OrderStatus::Filled);
+}
+
+#[test]
+fn empty_order_behind_the_last_order_cannot_cancel_a_later_order() {
+    within_limit(|| {
+        let mut exchange = book_with_empty_orders(0);
+        exchange.book_mut().add_order(stored(2, Side::Sell, 0));
+        let sweep = exchange.submit_limit(Side::Buy, PRICE, 100, TimeInForce::GTC);
+        assert_eq!(sweep.filled_quantity, 100);
+        assert_no_level(exchange.book(), Side::Sell);
+
+        // The second order of the new level has the queue position of the
+        // empty order.
+        exchange.submit_limit(Side::Sell, PRICE, 50, TimeInForce::GTC);
+        exchange.submit_limit(Side::Sell, PRICE, 50, TimeInForce::GTC);
+        assert_eq!(exchange.book_mut().cancel_order(OrderId(2)), None);
+        let buy = exchange.submit_limit(Side::Buy, PRICE, 100, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, 100);
+    });
+}
+
+#[test]
+fn many_empty_orders_between_orders_do_not_stop_a_sweep() {
+    within_limit(|| {
+        let mut exchange = Exchange::new();
+        for pair in 0..10_000 {
+            let book = exchange.book_mut();
+            book.add_order(stored(2 * pair + 1, Side::Sell, 0));
+            book.add_order(stored(2 * pair + 2, Side::Sell, 1));
+        }
+        let buy = exchange.submit_limit(Side::Buy, PRICE, 10_000, TimeInForce::GTC);
+        assert_eq!(buy.filled_quantity, 10_000);
+        assert_no_level(exchange.book(), Side::Sell);
+    });
+}
+
+#[test]
+fn empty_order_of_the_same_owner_does_not_stop_fill_or_kill() {
+    let mut exchange = Exchange::new();
+    exchange.set_stp_policy(StpPolicy::CancelNewest);
+    let own = stored(1, Side::Sell, 0).with_owner(OrderOwner(7));
+    exchange.book_mut().add_order(own);
+    exchange.book_mut().add_order(stored(2, Side::Sell, 100));
+
+    let buy =
+        exchange.submit_limit_with_owner(Side::Buy, PRICE, 100, TimeInForce::FOK, OrderOwner(7));
+    assert_eq!(buy.filled_quantity, 100);
+}

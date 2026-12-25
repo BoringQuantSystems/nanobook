@@ -232,6 +232,9 @@ impl OrderBook {
     /// The caller can choose the ID. `next_order_id()` then continues after
     /// the largest ID in use, so a generated ID never equals a stored one.
     ///
+    /// An order that cannot trade does not enter a price level. It is only
+    /// stored in the index. An active order without quantity ends as cancelled.
+    ///
     /// # Panics
     ///
     /// Panics if an order with the same ID already exists.
@@ -247,12 +250,17 @@ impl OrderBook {
         let quantity = order.remaining_quantity;
         let order_id = order.id;
 
-        // Add to appropriate price level and get its index
-        let index = self.side_mut(side).insert_order(price, order_id, quantity);
-        order.position_in_level = index;
-
         // Keep generated IDs above every stored ID.
         self.next_order_id = self.next_order_id.max(order_id.0.saturating_add(1));
+
+        if order.is_active() && quantity == 0 {
+            order.cancel();
+        }
+        if order.is_active() {
+            // Add to appropriate price level and get its index
+            let index = self.side_mut(side).insert_order(price, order_id, quantity);
+            order.position_in_level = index;
+        }
 
         // Store in central index
         self.orders.insert(order_id, order);

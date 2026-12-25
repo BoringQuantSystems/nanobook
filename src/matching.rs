@@ -166,8 +166,7 @@ impl OrderBook {
                 }
                 _ => {
                     // The entry has no order that can trade. This happens only
-                    // when a caller stores an order without quantity or edits
-                    // a resting order.
+                    // when a caller edits a resting order.
                     self.drop_stale_front(incoming.side.opposite(), price);
                     continue;
                 }

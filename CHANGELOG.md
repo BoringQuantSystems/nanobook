@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
-- Fixed matching that could run for ever after a caller stored orders under its own IDs with `add_order`. A generated ID could equal a stored one, and a finished order then replaced the resting order. Generated IDs now continue after the largest stored ID, and matching removes a resting entry that can no longer trade. An order stored without quantity then ends as cancelled. `next_order_id` panics when no larger ID is left; before, the counter could wrap to 0.
+- Fixed matching that could run for ever after a caller stored orders under its own IDs with `add_order`. A generated ID could equal a stored one, and a finished order then replaced the resting order. Generated IDs now continue after the largest stored ID, and matching removes a resting entry that can no longer trade. An order stored without quantity ends as cancelled and does not enter a price level. `next_order_id` panics when no larger ID is left; before, the counter could wrap to 0.
 
 - Corrected `deflated_sharpe` (Rust) and `py_deflated_sharpe` (Python) to follow Bailey and López de Prado (2014). **The signature changes:** both now also take the number of returns and the variance of the Sharpe ratios across the trials. With one trial the result is the probabilistic Sharpe ratio against zero, not the raw Sharpe ratio.
 - Improved the normal distribution used by `deflated_sharpe`: its error falls from about 1e-7 to below 1e-12.
