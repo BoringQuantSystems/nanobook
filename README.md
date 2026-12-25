@@ -28,7 +28,7 @@ logs?"
 The matching engine at the heart of nanobook comes with machine-checked proofs.
 Eleven laws of the order book are stated and proved in [Lean 4](https://lean-lang.org),
 a proof assistant whose kernel checks every step. The proofs live in
-[`verification/lean/`](verification/lean/README.md): about 12 000 lines of Lean,
+[`verification/lean/`](https://github.com/BoringQuantSystems/nanobook/blob/main/verification/lean/README.md): about 12 000 lines of Lean,
 core library only, with no `sorry` and no unchecked shortcuts.
 
 | Law | What is proved |
@@ -71,7 +71,7 @@ The model uses unbounded integers, so overflow is covered by Rust tests and chec
 arithmetic, not by the proofs. The portfolio, risk, broker and rebalancer layers are
 tested, not proved.
 
-Check it yourself:
+Check it yourself, in a clone of the repository:
 
 ```bash
 verification/lean/check.sh 1000   # proofs, axioms, kernel recheck, corpus, 1000 random logs
@@ -346,7 +346,7 @@ rebalancer reconcile target.json
 | ITCH parse | 83 ns | 166 ns | 417 ns |
 | LOB book-update | 250 ns | 1,042 ns | 3,541 ns |
 
-¹ Reproducible by following `examples/itch-replay/README.md` and `REPRODUCIBILITY.md`.
+¹ Reproducible by following `examples/itch-replay/README.md` and `REPRODUCIBILITY.md` in the repository.
 Numbers exclude warmup events and reflect single-threaded replay of a 1-minute
 NASDAQ trading window (09:30-09:31 ET). See `examples/itch-replay/data/report-v2/report.html`
 for full latency distribution histograms.
@@ -427,12 +427,12 @@ latency-sensitive decisions.
 
 ## Documentation
 
-- **[Documentation index](docs/README.md)** — versioning, domain language, operations, audit, and learning notes.
+- **[Documentation index](https://github.com/BoringQuantSystems/nanobook/blob/main/docs/README.md)** — versioning, domain language, operations, audit, and learning notes.
 - **[docs.rs](https://docs.rs/nanobook)** — Rust API docs.
-- **[Versioning policy](SEMVER.md)** — how nanobook handles SemVer while it remains pre-1.0.
-- **[Ubiquitous language](UBIQUITOUS_LANGUAGE.md)** — glossary for order, portfolio, broker, risk, and rebalancer terms.
-- **[Developer reference](docs/reference.md)** — full API reference for every layer.
-- **[Lean verification](verification/lean/README.md)** — the model, the laws, and how to recheck them.
+- **[Versioning policy](https://github.com/BoringQuantSystems/nanobook/blob/main/SEMVER.md)** — how nanobook handles SemVer while it remains pre-1.0.
+- **[Ubiquitous language](https://github.com/BoringQuantSystems/nanobook/blob/main/UBIQUITOUS_LANGUAGE.md)** — glossary for order, portfolio, broker, risk, and rebalancer terms.
+- **[Developer reference](https://github.com/BoringQuantSystems/nanobook/blob/main/docs/reference.md)** — full API reference for every layer.
+- **[Lean verification](https://github.com/BoringQuantSystems/nanobook/blob/main/verification/lean/README.md)** — the model, the laws, and how to recheck them.
 
 ## License
 
