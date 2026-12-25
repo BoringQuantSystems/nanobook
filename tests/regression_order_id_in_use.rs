@@ -3,6 +3,7 @@
 
 #![allow(clippy::inconsistent_digit_grouping)]
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -141,6 +142,34 @@ fn no_id_is_left_after_the_largest_id() {
     let mut book = OrderBook::new();
     book.add_order(stored(u64::MAX, Side::Sell, 1));
     book.next_order_id();
+}
+
+/// The counter stops at its end. It never continues with small IDs.
+#[test]
+fn ids_never_start_again_from_small_values() {
+    // The stored ID, and the number of IDs that are left after it.
+    for (largest, left) in [(u64::MAX - 2, 1), (u64::MAX - 1, 0), (u64::MAX, 0)] {
+        let mut exchange = Exchange::new();
+        exchange
+            .book_mut()
+            .add_order(stored(largest, Side::Sell, 5));
+
+        for _ in 0..left {
+            let result = exchange.submit_limit(Side::Buy, Price(99_00), 1, TimeInForce::GTC);
+            assert!(result.order_id.0 > largest);
+        }
+        for _ in 0..3 {
+            let refused = catch_unwind(AssertUnwindSafe(|| {
+                exchange.submit_limit(Side::Buy, PRICE, 5, TimeInForce::GTC)
+            }));
+            assert!(refused.is_err(), "an ID was given after {largest}");
+        }
+
+        let order = exchange.get_order(OrderId(largest)).unwrap();
+        assert_eq!(order.remaining_quantity, 5);
+        assert_eq!(order.status, OrderStatus::New);
+        assert!(exchange.trades().is_empty());
+    }
 }
 
 /// Two sells of 100 rest. `edit` changes the first one.
