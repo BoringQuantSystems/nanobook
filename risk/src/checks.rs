@@ -205,7 +205,7 @@ pub fn check_batch(
         detail: format!("{} orders", orders.len()),
     });
 
-    // 8. Target weights sanity
+    // 8. Target weights sanity. An empty f64 sum is -0.0: `+ 0.0` prints 0.0.
     let long_sum: f64 = target_map.values().filter(|w| **w > 0.0).sum();
     let short_sum: f64 = target_map
         .values()
@@ -217,8 +217,8 @@ pub fn check_batch(
         status: RiskStatus::Pass,
         detail: format!(
             "{:.1}% long, {:.1}% short, {:.1}% cash",
-            long_sum * 100.0,
-            short_sum * 100.0,
+            long_sum * 100.0 + 0.0,
+            short_sum * 100.0 + 0.0,
             (1.0 - long_sum) * 100.0,
         ),
     });
@@ -584,5 +584,12 @@ mod tests {
         let check = named(&report, "Weight allocation");
         assert_eq!(check.status, RiskStatus::Pass);
         assert_eq!(check.detail, "50.0% long, 20.0% short, 50.0% cash");
+
+        // An empty side has no sign.
+        let report = check_batch(&default_config(), &[], &account(10_000_000), &[], &[]);
+        assert_eq!(
+            named(&report, "Weight allocation").detail,
+            "0.0% long, 0.0% short, 100.0% cash"
+        );
     }
 }

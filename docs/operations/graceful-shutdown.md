@@ -6,20 +6,21 @@ Graceful shutdown lets an operator or supervisor stop a running rebalance withou
 
 At run start, the rebalancer installs a SIGTERM handler. The handler only sets an atomic shutdown flag, so it is safe to trigger while broker calls or audit writes are in progress.
 
-During execution, the runner checks the flag before each order and after each order returns:
+During execution, the runner checks the flag before each order, while it waits for an order, before a retry, and after each order returns:
 
 1. If SIGTERM arrives before an order starts, no new broker order is submitted.
-2. If SIGTERM arrives during an order submission, the runner waits for that broker call to return.
-3. If the current order returns as a partial fill, the runner attempts to cancel the remaining broker-side quantity before exiting.
+2. If SIGTERM arrives while an order is live, the runner cancels what is left of it and waits until the broker confirms the end.
+3. If the broker does not confirm the end, the audit log receives `order_unconfirmed` and the run stops with an error.
 4. Remaining queued orders are skipped.
-5. The audit log receives `kill_completed` with `method=graceful`, `orders_cancelled_count`, and `duration_seconds`.
+5. The audit log receives `kill_completed` with `method=graceful`, `orders_cancelled_count` (the orders that were not sent), and `duration_seconds`.
+6. The run ends with exit code 3. It is not logged as completed.
 
 ## Expected operator workflow
 
 1. Send SIGTERM through the service manager or kill workflow.
-2. Wait for the current broker call plus one cancellation attempt to finish.
+2. Wait for the cancel of the current order to finish.
 3. Confirm `kill_completed` appears in the audit log.
-4. Check broker open orders if any cancellation failed or if `kill_completed` is missing.
+4. Check broker open orders if `order_unconfirmed` appears or if `kill_completed` is missing.
 5. Use warm restart/manual review for any ambiguous order state.
 
 ## Monitoring signals

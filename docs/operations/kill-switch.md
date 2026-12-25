@@ -1,6 +1,8 @@
 # Kill Switch
 
-The rebalancer kill switch is the emergency stop path for an active rebalance. It first tries to stop the runner gracefully, then, when built with the forceful kill feature, can connect directly to the broker and cancel remaining open orders.
+The rebalancer kill switch is the emergency stop path for an active rebalance. It stops the runner first. When built with the `guaranteed_kill_switch` feature, it then always connects to the broker, cancels the open orders of the configured client id and checks that they are gone.
+
+The broker phase is tested with a simulated broker only. This version was never run against a real gateway. After every kill, look at the open orders in the broker's own interface.
 
 ## Platform support
 
@@ -19,7 +21,7 @@ normally. Treat live execution on Windows as unsupported until this gap closes.
 
 ### Graceful-only mode
 
-The default behavior is to signal the running process and let the graceful shutdown path finish the current broker call, skip queued orders, and write a completion event.
+The default behavior is to signal the running process and let the graceful shutdown path end the current order, skip queued orders, and write a completion event. The command then reads the audit log. **It does not ask the broker.** It fails when an order in the log has no known end or when a line of the log cannot be read.
 
 Expected audit sequence:
 
@@ -37,14 +39,17 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Append `kill_requested` and phase-start events.
    - Send SIGTERM to the runner.
    - Wait for the configured timeout.
-   - If the process exits and no dangling orders remain, append `kill_completed(method=graceful)`.
+   - If the process does not exit in time, stop it with SIGKILL. A hung runner could send more orders, and the gateway accepts a client id only once.
+   - The lock on `rebalancer.pid.lock` decides if a runner is alive. A stale PID file never causes a signal to another process.
 
 2. **Forceful broker-cancel phase**
-   - Runs when graceful shutdown times out or dangling orders remain.
+   - Always runs, also after a clean exit and when no runner was alive.
+   - Holds the run lock, so that no new run can start in the meantime.
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders.
    - Cancel each order and verify cancellation with retry/backoff.
-   - Append phase-completion and final `kill_completed(method=forced)` events.
+   - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
+   - Fail when an order remains, when a cancel is not confirmed, or when the order list cannot be read.
 
 ## Timeout configuration
 
@@ -71,6 +76,8 @@ Graceful success:
 kill_requested(method=two_phase)
 kill_phase1_started
 kill_phase1_completed
+kill_phase2_started
+kill_phase2_completed
 kill_completed(method=graceful)
 ```
 

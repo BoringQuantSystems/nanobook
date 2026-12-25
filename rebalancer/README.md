@@ -12,18 +12,64 @@ sends limit orders. Each run is recorded in a JSONL audit log.
 cargo install nanobook-rebalancer
 ```
 
-This installs the `rebalancer` command.
+This installs the `rebalancer` command. For any run that sends orders, install it with
+both safety features:
+
+```bash
+cargo install nanobook-rebalancer --features write_ahead_logging,guaranteed_kill_switch
+```
+
+- `write_ahead_logging`: `rebalancer recover` can ask the broker what became of each
+  order of an interrupted run.
+- `guaranteed_kill_switch`: `rebalancer kill` connects to the broker, cancels the open
+  orders of the configured client id and checks that they are gone. Without this
+  feature, `kill` stops the program and reads the audit log only. Unix only.
+
+## What is not fully tested
+
+**This version was never run against a real broker account, live or paper. Every
+test uses a simulated broker.** Do not use it for live orders before you have tested it
+yourself with a paper account.
+
+These parts depend on the real one and are not proved:
+
+- sending, filling and cancelling with TWS or IB Gateway, including its daily restart;
+- `recover`, which needs the order list and the executions of the current day;
+- the second phase of `kill`, which logs in again with the client id of the program
+  that it stopped;
+- a cash account: the check counts the money of the planned sales, but a broker can
+  hold that money back until the sales are settled;
+- prices: all order sizes come from the prices at the start of a run. In a long run the
+  last orders use older prices, and the limit price then decides if they fill.
+
+On Windows, `kill` does not work. Do not send orders from Windows.
 
 ## Steps of a run
 
 1. Read the target weights from `target.json`.
 2. Connect to IB Gateway or TWS for positions, prices and account data.
 3. Compute the share quantities and limit prices that move the account to the targets.
-4. Run the pre-trade risk checks: position limits, leverage and short exposure.
+4. Run the pre-trade risk checks: position limits, leverage, short exposure, and
+   enough cash (cash account) or buying power (margin account).
 5. Show the plan and ask for confirmation (`--force` skips the prompt).
-6. Send limit orders with a minimum interval between them, and cancel orders that
-   do not fill before the timeout.
+6. Send limit orders one after the other, trades that close a position first. Cancel
+   what is left of an order after the timeout and wait for the confirmation.
 7. Compare the result with the targets and write it to the audit log.
+
+A run does not start, or stops before the first order, when:
+
+- the account has an open order in a symbol of the run, from any program or by hand;
+- the open orders, the positions or a price cannot be read;
+- a quote is older than `quote_staleness_threshold_sec`, also after the prompt.
+
+Between two orders:
+
+- An order with an unknown end stops the run. It is never sent again. The audit log
+  gets `order_unconfirmed`. Check the account, then use `rebalancer recover`.
+- When a trade that closes a position does not fill completely, no new position is
+  opened in this run (`order_skipped`).
+- When an order is refused, cancelled or partly filled, the run goes on, but it ends
+  with an error, and `--cron-mode` does not count the window as done.
 
 ## Commands
 
@@ -48,10 +94,14 @@ the IB Gateway paper-trading account.
 - `0` — success
 - `1` — general error (config, connection, order, and the rest)
 - `2` — a pre-trade risk check failed
-- `3` — aborted: kill-switch failure, or the confirmation prompt could not run
+- `3` — aborted: kill-switch failure, a run stopped by SIGTERM, or the confirmation
+  prompt could not run
 
-`rebalancer kill` exits 3 when the PID file is missing, the process does not
-exit in time, or dangling orders remain.
+A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
+when the end of an order is unknown.
+
+`rebalancer kill` exits 3 when no rebalancer runs, the process does not exit in time,
+or an order is open or has no known end.
 
 ## PID file
 
@@ -91,6 +141,10 @@ kill convert them back to cents with rounding (`160.25` → `16025`).
 A positive weight is a long position and a negative weight is a short position.
 The rebalancer closes positions in the account whose symbol is not in the
 targets.
+
+A value in `constraints` replaces the value of `config.toml` for this run, also when it
+is **less strict**. `min_trade_usd` can be set there too. Whoever writes this file can
+raise these limits, so treat it like the config.
 
 ## Disclaimer
 

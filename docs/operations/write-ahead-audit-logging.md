@@ -9,12 +9,16 @@ Write-ahead audit logging records an intent before every broker operation that c
 | Account summary fetch | `account_summary_intent` | `account_summary_result` | Captures sizing and risk inputs |
 | Positions fetch | `positions_intent` | `positions_result` | Establishes current broker state |
 | Quotes fetch | `quotes_intent` | `quotes_result` | Captures price inputs for sizing/orders |
-| Order submission | `order_intent` | `order_submitted` or `order_failed` | Prevents duplicate or unknown submissions |
+| Order submission | `order_intent` | `order_submitted`, `order_failed` or `order_unconfirmed` | Prevents duplicate or unknown submissions |
 | Fill observation | — | `order_filled` | Captures execution outcome |
 | Order cancellation | `cancel_intent` | `cancel_result` | Recovers kill-switch and cancel/fill race state |
 | Run completion | — | `run_completed` | Marks that final reconciliation was recorded |
 
 Read-only diagnostic commands may call the broker directly. The write-ahead model applies to the live execution path and shared cancellation paths where incomplete state can affect future trading decisions.
+
+The intent of an order is on disk (`fsync`) before the order goes to the broker. A build without the `write_ahead_logging` feature writes `order_sending` in the same place, with the same fields.
+
+`order_unconfirmed` means that the order may be live or filled. The run stops there and sends nothing more.
 
 ## Recovery semantics
 

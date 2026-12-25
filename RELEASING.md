@@ -42,6 +42,19 @@ GitHub Actions will automatically:
 Step 5 is local hygiene only. CI runners already discard their workspace after the job.
 `cargo clean` does not affect the release artifacts that Actions built.
 
+## Releasing only the broker, risk and rebalancer crates
+
+These crates have their own versions. To publish them without a new `nanobook` version:
+
+1. Raise the version in `broker/Cargo.toml`, `risk/Cargo.toml` and `rebalancer/Cargo.toml`,
+   and the versions with which they need each other.
+2. Refresh the public API baselines, as in step 2 above.
+3. After the merge, push a tag that starts with `crates-`, for example `crates-2026-12-26`.
+
+`.github/workflows/release-crates.yml` then runs the tests and publishes the three crates in
+dependency order. It skips a version that is already on crates.io. It never publishes
+`nanobook` or the Python package, and builds no binaries.
+
 ## Benchmark Baselines
 
 To maintain performance across releases, capture a baseline for major versions:

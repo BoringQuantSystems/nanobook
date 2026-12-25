@@ -194,8 +194,9 @@ impl TargetSpec {
     ///
     /// # Format
     ///
-    /// The window_id is a 16-character hexadecimal string representing the
-    /// hash of the target specification.
+    /// The window_id is the first 16 hexadecimal characters of a SHA-256 hash
+    /// of the target specification. It is the same in every build: the audit
+    /// log of an older build must still show which windows are done.
     ///
     /// # Derivation
     ///
@@ -206,18 +207,22 @@ impl TargetSpec {
     /// This ensures that changes to the target portfolio result in a new
     /// window_id, allowing independent execution of different rebalance windows.
     pub fn window_id(&self) -> String {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
+        use sha2::{Digest, Sha256};
 
-        let mut hasher = DefaultHasher::new();
-        // Hash the idempotency scope (metadata.id or timestamp)
-        self.idempotency_scope().hash(&mut hasher);
-        // Hash the targets
+        let mut hasher = Sha256::new();
+        hasher.update(self.idempotency_scope());
         for target in &self.targets {
-            target.symbol.hash(&mut hasher);
-            (target.weight.to_bits()).hash(&mut hasher);
+            hasher.update(b"\0");
+            hasher.update(&target.symbol);
+            hasher.update(b"\0");
+            hasher.update(target.weight.to_bits().to_le_bytes());
         }
-        format!("{:x}", hasher.finish())
+        hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 }
 
@@ -414,6 +419,13 @@ mod tests {
         let window_id2 = spec.window_id();
         assert_eq!(window_id1, window_id2);
         assert_eq!(window_id1.len(), 16); // hex hash
+    }
+
+    /// A new value here lets every cron window of an existing log run again.
+    #[test]
+    fn window_id_does_not_change_between_builds() {
+        let spec = TargetSpec::from_json(valid_json()).unwrap();
+        assert_eq!(spec.window_id(), "7a65fd7faa673cad");
     }
 
     #[test]

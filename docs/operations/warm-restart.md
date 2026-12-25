@@ -33,9 +33,20 @@ Recovery requires sequence numbers to be monotonic. Gaps, duplicated sequence nu
 | Action | Meaning | Operator response |
 | --- | --- | --- |
 | `Restart` | No broker-side state appears ambiguous | Start a new run after a normal sanity check |
-| `Resume` | The last checkpoint can be continued safely | Confirm broker state first, then continue |
+| `Resume` | An order was announced and its end is not in the log | Recovery asks the broker (`write_ahead_logging` feature). Without a broker or the feature this becomes `ManualReview` |
 | `ManualReview` | Submitted/cancelled/filled state is ambiguous | Inspect broker state and decide manually |
 | `Rollback` | Broker state contains orphan or unexpected orders | Cancel/resolve broker orders before restarting |
+
+Recovery reads the last run in the log only: the next run checks the open orders and reads the real positions itself.
+
+For each order without a known end, recovery asks the broker with the client order id of that order, never by quantity:
+
+- The order is live: `order_submitted` is added to the log, and the result is `ManualReview`.
+- The order ended: `order_submitted` and `order_filled` with the filled quantity are added.
+- The broker does not know the order and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
+- The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only.
+
+Recovery never sends an order. It was tested with a simulated broker only.
 
 Broker state is authoritative. If the audit log says one thing and the broker says another, trust the broker and preserve both records for investigation.
 
@@ -47,7 +58,7 @@ Broker state is authoritative. If the audit log says one thing and the broker sa
 4. Run recovery in dry-run mode when available:
 
    ```bash
-   rebalancer recover --target target.json --dry-run
+   rebalancer recover target.json --dry-run
    ```
 
 5. Compare the recovered state with broker state.

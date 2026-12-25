@@ -1,55 +1,37 @@
-//! Kill switch: send SIGTERM to running runner and verify no dangling orders.
+//! Kill switch: stop the running rebalancer and look for orders that stay open.
 //!
-//! # Overview
+//! # What it does
 //!
-//! The kill switch provides a safe way to terminate a running rebalancer instance
-//! and verify that no orders are left dangling on the exchange. This is important
-//! for operational safety, allowing operators to stop automated rebalancing in
-//! response to issues or changing market conditions.
+//! 1. It finds the runner through `rebalancer.pid` in the working directory. The
+//!    lock on `rebalancer.pid.lock` decides if a runner is alive, not the PID:
+//!    a stale file can name a process that has nothing to do with this program.
+//! 2. It sends SIGTERM. The runner cancels the order that it waits for, reads
+//!    the confirmation of the broker, sends nothing more and exits.
+//! 3. It looks for orders without a known end:
+//!    - Default build: in the audit log only. **It does not ask the broker.**
+//!    - `guaranteed_kill_switch` feature: at the broker, always, also when no
+//!      runner was alive. It cancels the open orders of the configured client id
+//!      and checks that they are gone. A runner that does not exit in time is
+//!      stopped with SIGKILL first, because the gateway accepts a client id once.
 //!
-//! # PID File
+//! # Orders without a known end
 //!
-//! The kill switch locates the running rebalancer instance via a PID file at
-//! `rebalancer.pid` in the working directory. The PID file contains the process
-//! ID of the running rebalancer as a plain text integer.
+//! In the audit log, an order has no known end when it was announced
+//! (`order_intent`, `order_sending`), submitted or unconfirmed, and no later
+//! event settles it. A line that cannot be read is an error, not an empty list.
 //!
-//! # Order Verification
+//! # Errors
 //!
-//! After sending SIGTERM, the kill switch queries the audit log (configured via
-//! `logging.dir` and `logging.audit_file` in config.toml) to verify that no orders
-//! are left dangling. An order is considered dangling if:
-//!
-//! - It was submitted (an `order_submitted` event exists in the audit log)
-//! - It was not filled (no corresponding `order_filled` event exists)
-//!
-//! # Manual Intervention
-//!
-//! If dangling orders are detected, the kill switch will report an error and exit
-//! with a non-zero status. This requires manual intervention:
-//!
-//! 1. Check the exchange directly for any open orders
-//! 2. Cancel any orders that should not remain active
-//! 3. Investigate why orders were not filled (e.g., market conditions, connectivity issues)
-//! 4. Once resolved, remove the PID file manually if needed
+//! Every error means: look at the account yourself. The command fails when
+//! there is no runner to stop, when the runner does not exit in time (default
+//! build), when an order stays open or without a known end, and when the broker
+//! cannot be read.
 //!
 //! # Usage
 //!
 //! ```bash
 //! rebalancer --config config.toml kill
 //! ```
-//!
-//! # Error Cases
-//!
-//! - **PID file not found**: No rebalancer appears to be running. Check if a rebalancer
-//!   process exists and whether the PID file was removed manually.
-//! - **Process does not exist**: The PID file exists but the process is not running.
-//!   This may indicate a crash or manual termination. Remove the PID file and investigate.
-//! - **Permission denied**: The current user does not have permission to send signals to
-//!   the target process. Ensure the kill command is run with appropriate permissions.
-//! - **Dangling orders detected**: Orders were submitted but not filled. Manual intervention
-//!   is required to cancel or monitor these orders.
-//! - **Timeout**: The process did not exit within the 30-second timeout. This may indicate
-//!   the process is hung or not responding to SIGTERM. Consider using SIGKILL as a last resort.
 
 use crate::audit::{
     AuditLog, OPEN_ORDERS_CHECKED_EVENT, ORDER_SENDING_EVENT, log_kill_completed_with_summary,

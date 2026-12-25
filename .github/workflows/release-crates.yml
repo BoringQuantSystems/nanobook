@@ -1,0 +1,67 @@
+name: Release crates
+
+# Publishes nanobook-broker, nanobook-risk and nanobook-rebalancer only.
+# release.yml (tag v*) stays the way to release nanobook and the wheels.
+on:
+  push:
+    tags:
+      - 'crates-*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-crate:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable @ 2026-12-10
+
+      # crates.io uploads are permanent — a version can never be
+      # reused. Nothing else in this workflow runs the suite, so
+      # without this step the tag alone is enough to publish, on the
+      # strength of whatever CI happened to run earlier.
+      - name: Test before publish
+        run: cargo test --workspace --features "nanobook/serde,nanobook/persistence,nanobook/portfolio,nanobook/parallel,nanobook/itch,nanobook/scenarios,nanobook-broker/binance,nanobook-broker/strict-market-reject"
+
+      # The line above builds the rebalancer without its two optional
+      # safety features. Their code ships in the crate, so test it too.
+      - name: Test the safety features of the rebalancer
+        run: cargo test -p nanobook-rebalancer --features write_ahead_logging,guaranteed_kill_switch
+
+      # Version-gated publish (I1). Replaces `|| true`, which used
+      # to mask real publish failures (network, auth, malformed
+      # manifest) alongside the intended "already uploaded" case.
+      # Now: we only skip when crates.io reports the exact version
+      # we're about to publish; every other kind of failure
+      # surfaces and fails the job.
+      #
+      # Order matters: rebalancer depends on risk and broker, and risk
+      # on broker. nanobook must already be on crates.io.
+      - name: Publish broker, risk and rebalancer
+        run: |
+          set -euo pipefail
+          publish_if_new() {
+            local pkg="$1"
+            local current
+            current="$(cargo pkgid -p "$pkg" | sed -E 's/.*[@#]([0-9]+\.[0-9]+\.[0-9]+.*)/\1/')"
+            local published
+            published="$(cargo search "$pkg" --limit 1 | head -1 | sed -nE 's/.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)".*/\1/p')"
+            if [ "$current" = "$published" ]; then
+              echo "$pkg $current already published — skipping"
+              return 0
+            fi
+            echo "publishing $pkg $current (crates.io has $published)"
+            cargo publish -p "$pkg"
+          }
+          publish_if_new nanobook-broker
+          publish_if_new nanobook-risk
+          publish_if_new nanobook-rebalancer
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
