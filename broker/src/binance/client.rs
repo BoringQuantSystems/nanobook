@@ -318,7 +318,8 @@ impl BinanceClient {
             Ok(order) if is_final(&order.status) => Ok(()),
             Ok(order) => Err(BrokerError::OrderUnconfirmed {
                 order_id: Some(order_id),
-                filled_quantity: 0,
+                // Whole units, rounded down.
+                filled_quantity: order.executed_qty.parse::<f64>().unwrap_or(0.0) as u64,
                 reason: format!("{reason}; the order is still {}", order.status),
             }),
             Err(e) => Err(BrokerError::OrderUnconfirmed {

@@ -532,12 +532,21 @@ impl IbkrClient {
 
     /// State of an order that this connection sent with
     /// [`submit_order`](Self::submit_order), or of an open order of this client id.
+    ///
+    /// # Errors
+    ///
+    /// Also when the connection was interrupted and the order had not ended:
+    /// its last known state can be out of date.
     pub fn order_status(&self, order_id: i32) -> Result<BrokerOrderStatus, BrokerError> {
         {
             let updates = self.lock_updates()?;
             let updates = updates.as_ref().ok_or_else(not_connected)?;
             self.pump(updates)?;
             if let Some(order) = self.lock_sent()?.get(&order_id) {
+                // After a lost connection only an end that is known still holds.
+                if order.tracker.end().is_none() {
+                    self.require_reliable()?;
+                }
                 return sent_order_status(order_id, order);
             }
         }
@@ -694,11 +703,20 @@ impl IbkrClient {
         {
             self.update_cached_order_status(status.order_id, status.status.clone())?;
         }
-        for (id, order) in self.lock_sent()?.iter_mut() {
-            let concerns = match order_id {
+        let mut sent = self.lock_sent()?;
+        // A commission names no order, only its execution.
+        let owner = match &event {
+            OrderEvent::Commission { execution_id, .. } => sent
+                .iter()
+                .find(|(_, order)| order.tracker.has_execution(execution_id))
+                .map(|(id, _)| *id),
+            _ => None,
+        };
+        for (id, order) in sent.iter_mut() {
+            let concerns = match order_id.or(owner) {
                 Some(event_id) => event_id == *id,
-                // A commission names no order. A finished order that has all of
-                // its commissions does not collect those of the others.
+                // The execution is not known yet. A finished order that has all
+                // of its commissions does not collect those of the others.
                 None => order.tracker.end().is_none() || !order.tracker.is_settled(),
             };
             if concerns {

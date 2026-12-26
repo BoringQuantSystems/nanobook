@@ -271,13 +271,20 @@ impl OrderTracker {
 
     pub(super) fn avg_price(&self) -> f64 {
         let executed = self.executed();
-        if self.status_avg_price > 0.0 && self.status_filled + QTY_EPS >= executed {
+        // The execution reports are exact, and a correction reaches them first.
+        // The average of a status counts only when it covers more shares.
+        if self.status_avg_price > 0.0 && self.status_filled > executed + QTY_EPS {
             return self.status_avg_price;
         }
         if executed > 0.0 {
             return self.fills.values().map(|f| f.shares * f.price).sum::<f64>() / executed;
         }
         self.status_avg_price
+    }
+
+    /// True when the execution of this commission belongs to this order.
+    pub(super) fn has_execution(&self, execution_id: &str) -> bool {
+        self.fills.contains_key(split_execution_id(execution_id).0)
     }
 
     /// Sum of the commissions of the current fills.
@@ -326,6 +333,25 @@ impl OrderTracker {
                 .fills
                 .values()
                 .all(|f| self.commissions.contains_key(&f.id))
+    }
+
+    /// True when no fill can be missing: the order filled in full, a final
+    /// status named its fills, or the broker refused it at the start.
+    fn shares_are_final(&self) -> bool {
+        match self.end() {
+            None => false,
+            Some(OrderEnd::Filled) => self.filled() + QTY_EPS >= self.total,
+            Some(_) => {
+                self.status.as_deref().is_some_and(is_terminal_status)
+                    || !self.was_accepted() && self.rejected.as_ref().is_some_and(|r| r.definitive)
+            }
+        }
+    }
+
+    /// True when a status names more shares than the corrected executions. It
+    /// is an old message, or it counts a new fill whose report is missing.
+    fn contradicts_a_correction(&self) -> bool {
+        self.corrected_down > 0.0 && self.status_filled > self.executed() + QTY_EPS
     }
 
     /// State in the broker-neutral form.
@@ -481,11 +507,8 @@ fn settle(
         }
         match step(wire, tracker, order_id) {
             Ok(()) => {}
-            // The end is already known; only late commissions are missing.
-            Err(BrokerError::ConnectionLost { .. })
-                if tracker.end() != Some(OrderEnd::Filled)
-                    || tracker.filled() + QTY_EPS >= tracker.total =>
-            {
+            // The end and the shares are known; only late commissions are missing.
+            Err(BrokerError::ConnectionLost { .. }) if tracker.shares_are_final() => {
                 return Ok(());
             }
             Err(e) => return Err(e),
@@ -500,6 +523,16 @@ fn finish(
     order_id: i32,
 ) -> Result<OrderReport, BrokerError> {
     let filled = tracker.filled();
+    if tracker.contradicts_a_correction() {
+        return Err(BrokerError::OrderUnconfirmed {
+            order_id: u64::try_from(order_id).ok(),
+            filled_quantity: filled.round() as u64,
+            reason: format!(
+                "the status names {filled} shares, the corrected executions {}",
+                tracker.executed()
+            ),
+        });
+    }
     let outcome = match end {
         OrderEnd::Filled if filled + QTY_EPS >= tracker.total => OrderOutcome::Filled,
         OrderEnd::Filled => {
@@ -959,11 +992,55 @@ mod tests {
         assert_eq!((t.filled(), t.avg_price()), (35.0, 11.0));
 
         t.apply(&status("Cancelled", 35.0));
-        assert_eq!(t.filled(), 35.0);
+        // The price of the execution counts, not the old one of the status.
+        assert_eq!((t.filled(), t.avg_price()), (35.0, 11.0));
         assert_eq!(t.end(), Some(OrderEnd::Cancelled));
         // A repeat of the first version changes nothing.
         t.apply(&execution("a.1.01", 40.0, 10.0));
         assert_eq!(t.filled(), 35.0);
+    }
+
+    #[test]
+    fn an_old_status_does_not_bring_back_the_price_before_a_correction() {
+        let tell = |t: &mut OrderTracker, poll: Poll| match poll {
+            Poll::Event(event) => t.apply(&event),
+            _ => unreachable!(),
+        };
+        let mut t = OrderTracker::new(100.0);
+        tell(&mut t, exec("a.1.01", 40.0, 10.0));
+        tell(&mut t, status("Submitted", 40.0, 10.0));
+        tell(&mut t, exec("a.1.02", 40.0, 11.0));
+        tell(&mut t, status("Submitted", 40.0, 10.0));
+        assert_eq!((t.filled(), t.avg_price()), (40.0, 11.0));
+    }
+
+    /// Code 202 names no shares. The final status, which does, is lost here.
+    #[test]
+    fn a_lost_connection_after_a_bare_cancel_notice_is_an_error() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(202, "Order Canceled")),
+            (300, Poll::Lost("socket closed".into())),
+        ]);
+        assert!(matches!(
+            s.run(100.0, 30_000),
+            Err(BrokerError::ConnectionLost { .. })
+        ));
+    }
+
+    /// A status with more shares than the corrected executions is old, or it
+    /// counts a new fill whose report is missing. The two look the same, so the
+    /// order must not end as a certain result.
+    #[test]
+    fn a_status_above_the_corrected_executions_is_unconfirmed() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (100, fee("a.1.01", 1.0)),
+            (200, exec("a.1.02", 35.0, 11.0)),
+            (200, fee("a.1.02", 1.0)),
+            (300, status("Cancelled", 40.0, 10.0)),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 40);
     }
 
     #[test]

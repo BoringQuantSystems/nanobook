@@ -411,6 +411,22 @@ fn a_submitted_order_shows_a_later_refusal() {
 }
 
 #[test]
+fn a_submitted_order_has_no_known_state_after_a_lost_link() {
+    let (client, _) = connect(|gw, req| {
+        if req[0] == PLACE {
+            gw.status(req[1].parse().unwrap(), "Submitted", 0, 100);
+            gw.error(-1, 1100, "Connectivity has been lost");
+        }
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.order_status(FIRST_ID).is_ok() {
+        assert!(Instant::now() < deadline, "the old state still counts");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn cancel_of_an_order_from_an_earlier_connection_needs_a_confirmation() {
     let (client, _) = connect(|gw, req| {
         if req[0] == CANCEL {
