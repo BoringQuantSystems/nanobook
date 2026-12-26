@@ -103,6 +103,18 @@ impl TargetSpec {
             return Err(Error::Target("targets list is empty".into()));
         }
 
+        // "aapl" and "AAPL" would be two targets, and the broker knows only one.
+        // The run would sell the position in AAPL.
+        for t in &self.targets {
+            let is_clean = |c: char| !c.is_lowercase() && !c.is_control();
+            if t.symbol.trim() != t.symbol || !t.symbol.chars().all(is_clean) {
+                return Err(Error::Target(format!(
+                    "symbol {:?} must be in capital letters, without spaces around it",
+                    t.symbol
+                )));
+            }
+        }
+
         // Check for duplicate symbols
         let mut seen = std::collections::HashSet::new();
         for t in &self.targets {
@@ -312,6 +324,19 @@ mod tests {
             ]
         }"#;
         assert!(TargetSpec::from_json(json).is_err());
+    }
+
+    #[test]
+    fn reject_a_symbol_that_the_broker_spells_differently() {
+        for symbols in [["AAPL", "aapl"], ["AAPL ", "MSFT"], ["Aapl", "MSFT"]] {
+            let targets = symbols.map(|s| serde_json::json!({"symbol": s, "weight": 0.1}));
+            let json = serde_json::json!({"timestamp": "2026-02-08T15:30:00Z", "targets": targets});
+            let error = TargetSpec::from_json(&json.to_string()).unwrap_err();
+            assert!(error.to_string().contains("capital letters"), "{error}");
+        }
+        let json =
+            r#"{"timestamp":"2026-02-08T15:30:00Z","targets":[{"symbol":"BRK B","weight":0.1}]}"#;
+        assert!(TargetSpec::from_json(json).is_ok());
     }
 
     #[test]

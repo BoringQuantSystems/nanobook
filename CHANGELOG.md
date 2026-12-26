@@ -21,7 +21,12 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 - `rebalancer recover` and the second phase of `rebalancer kill` with a real gateway;
 - a cash account that holds back the money of a sale until it is settled: the new cash
   check counts planned sales as money;
-- a long run: all order sizes come from the prices at its start.
+- a long run: all order sizes come from the prices at its start;
+- the prices that a real gateway sends for a halted share or a closed market.
+
+Known limits: two runs for one account from two different directories do not see each
+other, so always start the rebalancer in the same directory. A fraction of a share is not
+in the plan. The websocket client for Binance is a building block, not a complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
 feature, and does not work on Windows. Binance orders have whole-number quantities, and
@@ -60,7 +65,20 @@ prices with two decimals.
   the broker. The corrected reports now count, and an order whose reports disagree ends
   as `OrderUnconfirmed`.
 - After a disconnect, the fill of an order was guessed from the position, without the
-  side of the order and without the shares held before it.
+  side of the order and without the shares held before it. An order without any fill, and
+  one that filled completely, were called partly filled.
+- An old end marker in the list of open orders could make the list look empty while orders
+  were live. An old position update could be part of a new answer.
+- Positions, account values and quotes that came while the gateway had lost its link to
+  the servers were accepted. They are now an error.
+- A quote had the time of its arrival, also when its only price was that of an old trade.
+  It now has the time of that trade, and a halted share has no quote.
+- `positions` left out some positions without a way to see them. The new `all_positions`
+  names them.
+- `find_order` mixed the fills of two finished orders with the same client order id. That
+  is now an error.
+- Orders without a quantity, or with a price of zero or less, went to the broker. Both
+  adapters now refuse them.
 
 #### Fixed: Binance orders
 
@@ -78,9 +96,17 @@ prices with two decimals.
   listed. It now asks Binance how that order ended.
 - An order that Binance refused as a duplicate gave its sequence number free, so the next
   attempt could go out with a new id. The number now stays taken.
+- After a restart, `cancel_order` could cancel the order of another pair with the same id,
+  because the loaded cache did not say in which pairs an id was used. The same could happen
+  after a failed `cancel_order_in`.
+- Two threads could send one client order id at the same time. An id that Binance refused
+  as a duplicate could be sent again.
+- An asset with a name of more than 8 characters was missing from the positions without a
+  notice. It is now an error.
 - The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
-  reconnect never gave up, and more than 64 attempts overflowed the delay.
+  reconnect never gave up, and more than 64 attempts overflowed the delay. A closed stream
+  looked like success, and a silent one blocked for ever. Both are now errors.
 
 #### Fixed: rebalancer
 
@@ -100,6 +126,13 @@ prices with two decimals.
   prompt.
 - A run with failed or partly filled orders ended as a success, and `--cron-mode` counted
   the window as done. It now ends with an error, and the window stays open.
+- When every order had filled but the check after it failed, `--cron-mode` ran the window
+  again. The window is now done as soon as the last order filled.
+- An account with positions that the rebalancer cannot handle, such as options or stocks in
+  another currency, was traded as if they did not exist, so a run could exceed its limits.
+  It now stops and names them.
+- Old prices of a halted share or a closed market counted as fresh. The run now stops.
+- "AAPL" and "aapl" counted as two targets. A target symbol must now be in capital letters.
 - A run stopped by SIGTERM ended as a success. It now cancels the current order, waits
   for the confirmation and exits with code 3. When the broker does not confirm the end,
   the code is 1. A failed kill also exits with 3, not 0.

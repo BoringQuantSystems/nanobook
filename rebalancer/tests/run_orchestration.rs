@@ -25,6 +25,8 @@ struct ScriptedBroker {
     shutdown_on_first: bool,
     outcomes: Vec<ExecOutcome>,
     positions: RefCell<Vec<Position>>,
+    /// Every query fails once an order went out.
+    fails_after_orders: bool,
 }
 
 enum ExecOutcome {
@@ -46,6 +48,7 @@ impl ScriptedBroker {
             shutdown_on_first: false,
             outcomes,
             positions: RefCell::new(Vec::new()),
+            fails_after_orders: false,
         }
     }
 }
@@ -68,6 +71,9 @@ impl BrokerGateway for ScriptedBroker {
     }
 
     fn positions(&self) -> nanobook_rebalancer::broker::BrokerResult<Vec<Position>> {
+        if self.fails_after_orders && !self.executes.borrow().is_empty() {
+            return Err(BrokerError::Connection("the gateway restarted".into()));
+        }
         Ok(self.positions.borrow().clone())
     }
 
@@ -614,4 +620,33 @@ fn cron_mode_completes_the_window_when_every_order_filled() {
     let audit = config.audit_path();
     assert_eq!(completed_counts(&audit, "run_completed"), (3, 3, 0));
     assert_eq!(completed_counts(&audit, "cron_completed"), (3, 3, 0));
+}
+
+#[test]
+fn a_window_with_every_order_filled_is_done_although_the_final_check_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    let run = |broker: &ScriptedBroker| {
+        run_with_client(
+            &cfg,
+            &spec_three(),
+            &opts(true, false, true),
+            broker,
+            &ShutdownFlag::new(),
+            dir.path(),
+            &mut || panic!("no prompt"),
+        )
+    };
+    let mut broker = ScriptedBroker::new(dir.path(), ShutdownFlag::new(), Vec::new());
+    broker.fails_after_orders = true;
+    assert!(matches!(run(&broker), Err(Error::Connection(_))));
+    assert_eq!(broker.executes.borrow().len(), 3);
+
+    // The next scheduled call.
+    let broker = ScriptedBroker::new(dir.path(), ShutdownFlag::new(), Vec::new());
+    assert!(matches!(
+        run(&broker),
+        Err(Error::IdempotencyRejection { .. })
+    ));
+    assert!(broker.executes.borrow().is_empty());
 }

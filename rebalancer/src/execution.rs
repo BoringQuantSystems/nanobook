@@ -684,6 +684,22 @@ pub fn run_with_client(
 
     drop(_execute_guard);
 
+    // A window is complete only when every order filled in full. Otherwise the
+    // next cron call may run it again: it starts from the real positions.
+    // Log it before the queries below: one of them can fail, and the orders are
+    // done all the same.
+    let complete = partial == 0 && failed == 0 && skipped == 0;
+    if complete && let Some(cron) = cron_mode {
+        audit::log_cron_completed(
+            &mut audit,
+            cron.sequence_number,
+            &target.window_id(),
+            submitted,
+            filled,
+            failed,
+        )?;
+    }
+
     // 12. Reconcile
     let _reconcile_span = tracing::info_span!("reconcile", submitted, filled, failed).entered();
     info!("Running post-execution reconciliation...");
@@ -724,21 +740,6 @@ pub fn run_with_client(
 
     // 13. Log completion after post-execution reconciliation so the final
     // checkpoint means all broker-observed state was captured.
-    //
-    // A window is complete only when every order filled in full. Otherwise the
-    // next cron call may run it again: it starts from the real positions.
-    let complete = partial == 0 && failed == 0 && skipped == 0;
-    if complete && let Some(cron) = cron_mode {
-        let window_id = target.window_id();
-        audit::log_cron_completed(
-            &mut audit,
-            cron.sequence_number,
-            &window_id,
-            submitted,
-            filled,
-            failed,
-        )?;
-    }
     log_run_end(
         &mut audit,
         &mut checkpoint_sequence,

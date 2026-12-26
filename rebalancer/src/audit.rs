@@ -1663,7 +1663,10 @@ pub fn log_cron_completed(
             "filled": filled,
             "failed": failed,
         }),
-    )
+    )?;
+    // Without this event the window would run again.
+    audit.writer.get_ref().sync_all()?;
+    Ok(())
 }
 
 /// Convenience: log idempotency rejection.

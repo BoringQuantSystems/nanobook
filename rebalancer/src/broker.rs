@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use nanobook::Symbol;
-use nanobook_broker::ibkr::client::IbkrClient;
+use nanobook_broker::ibkr::client::{IbkrClient, IbkrPositions};
 use nanobook_broker::ibkr::orders;
 use nanobook_broker::{
     BrokerSide, ClientOrderId,
@@ -29,9 +29,27 @@ pub(crate) fn may_still_fill(order: &BrokerOrderStatus) -> bool {
     !matches!(order.status, OrderState::Filled | OrderState::Cancelled)
 }
 
+/// Refuse positions that this program would not see. The equity counts them, so
+/// a run could exceed its limits.
+fn complete_positions(answer: IbkrPositions) -> BrokerResult<Vec<Position>> {
+    if answer.left_out.is_empty() {
+        Ok(answer.positions)
+    } else {
+        Err(BrokerError::Other(format!(
+            "the account holds positions that the rebalancer cannot handle: {}. \
+             It needs an account with US-dollar stocks only",
+            answer.left_out.join(", ")
+        )))
+    }
+}
+
 /// Minimal broker API needed by the rebalancer runtime.
 pub trait BrokerGateway {
     fn account_summary(&self) -> BrokerResult<Account>;
+    /// Every position of the account.
+    ///
+    /// Return an error when one of them cannot be listed: the equity counts it,
+    /// so the limits of a run would not hold.
     fn positions(&self) -> BrokerResult<Vec<Position>>;
     fn prices(&self, symbols: &[Symbol]) -> BrokerResult<Vec<(Symbol, i64)>>;
     fn quotes(&self, symbols: &[Symbol]) -> BrokerResult<Vec<Quote>>;
@@ -85,7 +103,7 @@ impl BrokerGateway for IbkrClient {
     }
 
     fn positions(&self) -> BrokerResult<Vec<Position>> {
-        self.positions()
+        complete_positions(self.all_positions()?)
     }
 
     fn prices(&self, symbols: &[Symbol]) -> BrokerResult<Vec<(Symbol, i64)>> {
@@ -154,4 +172,20 @@ pub fn connect_ibkr(config: &Config) -> Result<Box<dyn BrokerGateway>> {
     )
     .map(|client| Box::new(client.with_account(&config.account.id)) as Box<dyn BrokerGateway>)
     .map_err(|e| Error::Connection(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_that_cannot_be_listed_are_named_in_an_error() {
+        let answer = |left_out: &[&str]| IbkrPositions {
+            positions: Vec::new(),
+            left_out: left_out.iter().map(ToString::to_string).collect(),
+        };
+        assert!(complete_positions(answer(&[])).is_ok());
+        let error = complete_positions(answer(&["SAP (STK in EUR)"])).unwrap_err();
+        assert!(error.to_string().contains("SAP (STK in EUR)"), "{error}");
+    }
 }

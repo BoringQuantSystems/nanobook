@@ -40,7 +40,20 @@ These parts depend on the real one and are not proved:
 - a cash account: the check counts the money of the planned sales, but a broker can
   hold that money back until the sales are settled;
 - prices: all order sizes come from the prices at the start of a run. In a long run the
-  last orders use older prices, and the limit price then decides if they fill.
+  last orders use older prices, and the limit price then decides if they fill;
+- prices when the market is closed or a share is halted: which prices the real gateway
+  then sends is an assumption.
+
+Known limits:
+
+- **One directory for each account.** The lock against a second run is a file in the
+  working directory. Two runs for one account from two directories do not see each
+  other, and both can buy. Always start the rebalancer in the same directory.
+- The account can hold US-dollar stocks only. With an option, a bond, a stock in another
+  currency or a symbol of more than 8 characters, every command that reads the positions
+  stops and names that position.
+- Whole shares only. A fraction of a share stays in the account, is not in the plan and
+  gives a warning in the log.
 
 On Windows, `kill` does not work. Do not send orders from Windows.
 
@@ -61,7 +74,10 @@ A run does not start, or stops before the first order, when:
 - the account has an open order in a symbol of the run, from any program or by hand,
   also one that IBKR holds as inactive;
 - the open orders, the positions or a price cannot be read;
-- a quote is older than `quote_staleness_threshold_sec`, also after the prompt.
+- a quote is older than `quote_staleness_threshold_sec`, also after the prompt. Without
+  a live bid or ask, the time of the last trade counts;
+- trading in a symbol of the run is halted;
+- the account holds a position that the rebalancer cannot handle.
 
 A change from long to short, or from short to long, is two orders: one closes the
 position, and one opens the new position after all closing trades. Both count for

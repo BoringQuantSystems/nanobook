@@ -84,8 +84,8 @@ fn overwrite_in_place(path: &Path, pid: u32) -> std::io::Result<()> {
 ///
 /// At the moment another process replaces a file, Windows denies access to it
 /// or says that it does not exist. `may_be_missing` is for readers: they also
-/// repeat a missing file, but for less time, because it can really be missing. Other systems replace a file in one step, so there the first
-/// answer counts.
+/// repeat a missing file, but for less time, because it can really be missing.
+/// Other systems replace a file in one step, so there the first answer counts.
 fn retry_while_replaced<T>(
     may_be_missing: bool,
     mut action: impl FnMut() -> std::io::Result<T>,
