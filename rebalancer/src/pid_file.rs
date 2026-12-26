@@ -52,29 +52,49 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     fs::write(&tmp, pid.to_string()).map_err(Error::Audit)?;
-    if let Err(error) = retry_while_replaced(|| fs::rename(&tmp, path)) {
+    if let Err(error) = retry_while_replaced(false, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Audit(error));
     }
     Ok(())
 }
 
-/// Run `action`, and repeat it for a short time while Windows denies access.
+/// Run `action`, and repeat it for a short time while Windows replaces the file.
 ///
-/// Windows denies access to a file at the moment another process replaces it.
-/// Other systems replace a file in one step, so there the first answer counts.
-fn retry_while_replaced<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    const TRIES: u32 = 100;
+/// At the moment another process replaces a file, Windows denies access to it
+/// or says that it does not exist. `may_be_missing` is for readers: they also
+/// repeat a missing file, but only a few times, because it can really be
+/// missing. Other systems replace a file in one step, so there the first
+/// answer counts.
+fn retry_while_replaced<T>(
+    may_be_missing: bool,
+    mut action: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const DENIED_TRIES: u32 = 100;
+    const MISSING_TRIES: u32 = 10;
     const PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
-    for _ in 1..TRIES {
+    let (mut denied, mut missing) = (1, 1);
+    loop {
         match action() {
-            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(PAUSE);
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && denied < DENIED_TRIES =>
+            {
+                denied += 1;
+            }
+            Err(error)
+                if cfg!(windows)
+                    && may_be_missing
+                    && error.kind() == std::io::ErrorKind::NotFound
+                    && missing < MISSING_TRIES =>
+            {
+                missing += 1;
             }
             result => return result,
         }
+        std::thread::sleep(PAUSE);
     }
-    action()
 }
 
 /// Read the PID from a PID file.
@@ -83,7 +103,7 @@ fn retry_while_replaced<T>(mut action: impl FnMut() -> std::io::Result<T>) -> st
 ///
 /// Returns an error if the file does not exist, cannot be read, or does not contain a valid PID.
 pub fn read_pid_file(path: &Path) -> Result<u32> {
-    let contents = retry_while_replaced(|| fs::read_to_string(path)).map_err(Error::Audit)?;
+    let contents = retry_while_replaced(true, || fs::read_to_string(path)).map_err(Error::Audit)?;
     let pid: u32 = contents
         .trim()
         .parse()
@@ -306,6 +326,27 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(reader.join().unwrap() > 0);
         assert!(!path.with_extension("pid.tmp").exists());
+    }
+
+    #[test]
+    fn a_file_that_is_missing_for_a_moment_is_read_again_on_windows() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let run = |may_be_missing, failures: &[std::io::ErrorKind]| {
+            let mut answers = failures.iter();
+            retry_while_replaced(may_be_missing, || {
+                answers.next().map_or(Ok(7), |kind| Err((*kind).into()))
+            })
+        };
+        assert_eq!(run(true, &[]).unwrap(), 7);
+        let replaced = run(true, &[PermissionDenied, NotFound, PermissionDenied]);
+        if cfg!(windows) {
+            assert_eq!(replaced.unwrap(), 7);
+        } else {
+            assert_eq!(replaced.unwrap_err().kind(), PermissionDenied);
+        }
+        // A writer never waits for a missing file, and a reader not for long.
+        assert_eq!(run(false, &[NotFound]).unwrap_err().kind(), NotFound);
+        assert_eq!(run(true, &[NotFound; 50]).unwrap_err().kind(), NotFound);
     }
 
     /// Kills and reaps the holder process even when an assertion fails.
