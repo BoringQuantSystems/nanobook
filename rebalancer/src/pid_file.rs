@@ -52,11 +52,29 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     fs::write(&tmp, pid.to_string()).map_err(Error::Audit)?;
-    if let Err(error) = fs::rename(&tmp, path) {
+    if let Err(error) = retry_while_replaced(|| fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Audit(error));
     }
     Ok(())
+}
+
+/// Run `action`, and repeat it for a short time while Windows denies access.
+///
+/// Windows denies access to a file at the moment another process replaces it.
+/// Other systems replace a file in one step, so there the first answer counts.
+fn retry_while_replaced<T>(mut action: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const TRIES: u32 = 100;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+    for _ in 1..TRIES {
+        match action() {
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(PAUSE);
+            }
+            result => return result,
+        }
+    }
+    action()
 }
 
 /// Read the PID from a PID file.
@@ -65,7 +83,7 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
 ///
 /// Returns an error if the file does not exist, cannot be read, or does not contain a valid PID.
 pub fn read_pid_file(path: &Path) -> Result<u32> {
-    let contents = fs::read_to_string(path).map_err(Error::Audit)?;
+    let contents = retry_while_replaced(|| fs::read_to_string(path)).map_err(Error::Audit)?;
     let pid: u32 = contents
         .trim()
         .parse()
