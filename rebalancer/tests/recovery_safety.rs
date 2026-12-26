@@ -244,6 +244,32 @@ fn recovery_can_run_again_until_the_order_is_over() {
     }
 }
 
+/// The broker lists only the orders of the current day.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn an_accepted_order_that_the_broker_lists_no_more_is_named_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut accepted = announced();
+    accepted["ibkr_id"] = 9.into();
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            ("order_intent", announced()),
+            ("order_submitted", accepted),
+        ],
+    );
+    let result = run_recover(&config, &spec(), false, Some(&connected()));
+    assert!(
+        matches!(&result, Err(Error::Recovery(m)) if m.contains("nb-1") && m.contains("no more")),
+        "{result:?}"
+    );
+    let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+    assert_eq!(events.len(), 3, "nothing is added to the log");
+}
+
 #[test]
 fn a_live_order_that_the_log_does_not_know_blocks_a_restart() {
     let dir = tempfile::tempdir().unwrap();

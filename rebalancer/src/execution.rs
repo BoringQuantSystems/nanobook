@@ -532,7 +532,7 @@ pub fn run_with_client(
         if shutdown.is_requested() {
             return Err(stop_for_shutdown(
                 &mut audit,
-                i,
+                submitted,
                 orders.len(),
                 shutdown_started_at,
             )?);
@@ -646,7 +646,7 @@ pub fn run_with_client(
                 println!("NOT SENT");
                 return Err(stop_for_shutdown(
                     &mut audit,
-                    i,
+                    submitted - 1,
                     orders.len(),
                     shutdown_started_at,
                 )?);
@@ -669,7 +669,7 @@ pub fn run_with_client(
         if shutdown.is_requested() {
             return Err(stop_for_shutdown(
                 &mut audit,
-                i + 1,
+                submitted,
                 orders.len(),
                 shutdown_started_at,
             )?);

@@ -906,7 +906,7 @@ fn log_run_started_and_intents(audit_path: &std::path::Path, workdir: &std::path
 
 #[cfg(feature = "write_ahead_logging")]
 #[test]
-fn reconcile_skips_already_submitted_intents() {
+fn reconcile_reports_a_submitted_order_that_the_broker_lists_no_more() {
     use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
 
     let dir = tempfile::tempdir().unwrap();
@@ -955,7 +955,8 @@ fn reconcile_skips_already_submitted_intents() {
     let mut broker = MockBroker::builder().build();
     broker.connect().unwrap();
     let (state, _) = reconstruct_state(&audit_path).unwrap();
-    reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("lists it no more"), "{error}");
     assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 4);
 }
 

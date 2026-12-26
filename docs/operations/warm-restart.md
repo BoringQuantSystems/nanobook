@@ -41,10 +41,13 @@ Recovery reads the last run of the configured account: the next run reads the re
 
 For each order that was sent, or about to be sent, without a known end in the log, recovery asks the broker with the client order id of that order, never by quantity:
 
-- The order is live, or IBKR holds it as inactive: `order_submitted` is added to the log, and the result is `ManualReview`. Run recovery again when the order is over.
-- The order ended: `order_submitted` and `order_filled` with the filled quantity are added.
-- The broker does not know the order and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
+- The order is live, or IBKR holds it as inactive: `order_submitted` is added to the log if it is missing, and the result is `ManualReview`. Run recovery again when the order is over.
+- The order ended: `order_filled` with the filled quantity is added, and `order_submitted` if it is missing.
+- The log says that the broker accepted the order, but the broker does not list it any more: recovery ends with an error that names the order.
+- The log does not say that, the broker does not know the order, and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
 - The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only.
+
+With `--dry-run`, recovery does not ask the broker about single orders and adds nothing to the log.
 
 A recovery that was interrupted can run again. It adds only what is missing.
 
@@ -100,7 +103,7 @@ Expected action: `Restart`, after confirming the broker has no unexpected open o
 
 Audit log includes `order_submitted`, but no fill or completion event.
 
-Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, recovery looks the order up first and adds its end to the log, and the action is `Restart` when it is over. Otherwise check broker order status. If filled, update expectations from broker positions. If still open and not wanted, cancel it before restarting.
+Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, `recover` without `--dry-run` looks the order up first and adds its end to the log, and the action is `Restart` when it is over. Otherwise check broker order status. If filled, update expectations from broker positions. If still open and not wanted, cancel it before restarting.
 
 ### Broker has an orphan order
 

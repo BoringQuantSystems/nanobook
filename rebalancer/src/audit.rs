@@ -1067,7 +1067,8 @@ pub fn log_open_orders_checked(
         .iter()
         .map(|order| order.symbol.as_ref().map(|symbol| symbol.as_str()))
         .collect();
-    audit.log(
+    // Recovery trusts this record, so it must survive a crash.
+    audit.log_durable(
         OPEN_ORDERS_CHECKED_EVENT,
         serde_json::json!({
             "account": account,

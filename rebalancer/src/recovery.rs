@@ -433,7 +433,9 @@ fn retry_query<T>(
 ///   the filled quantity.
 /// - The log has `OrderSubmitted` already: only the end is appended. A recovery
 ///   that stopped halfway, or that found a live order, can thus run again.
-/// - The broker does not know the order **and** the position is still the one
+/// - The log has `OrderSubmitted`, but the broker does not list the order any
+///   more: nothing is appended, and the order stays unclear.
+/// - The broker never knew the order **and** the position is still the one
 ///   from before the run: `OrderFailed` is appended.
 ///
 /// # Errors
@@ -496,7 +498,9 @@ fn reconcile_orders(
             Ok(Some(status)) => status,
             Ok(None) if order.submitted => {
                 // It stays without a known end, which needs a manual review.
-                tracing::warn!("{symbol}: the broker accepted order {id} and lists it no more");
+                unclear.push(format!(
+                    "{symbol}: the broker accepted order {id} and lists it no more"
+                ));
                 continue;
             }
             Ok(None) => {

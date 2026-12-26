@@ -45,9 +45,12 @@ prices with two decimals.
 - `cancel_order` returned success when the request was sent. It now waits for the
   confirmation.
 - Account values and positions could come from another account of the same login, in
-  another currency, or from an incomplete answer. `with_account` selects the account.
+  another currency, or from an incomplete answer. `with_account` selects the account, and
+  closes a connection that is open for a different one.
 - An order id could be used twice after orders of other programs were seen. A new id is
   now above every id in the reports.
+- Broker messages went to the log with the account number in them. The number is now
+  replaced by `<account>`.
 - After a disconnect, the fill of an order was guessed from the position, without the
   side of the order and without the shares held before it.
 
@@ -95,6 +98,8 @@ prices with two decimals.
   An order of an earlier run without a known end stays in view until a later run of the
   same account finds that the broker does not show it as open any more. `kill` uses the
   same rule. An interrupted `recover` can run again.
+- `kill` waited for the rebalancer to end, but another one could start before the kill was
+  done. `kill` now keeps the lock, and fails when another rebalancer has it.
 - The record of an order now reaches the disk before the order goes out, also in a build
   without `write_ahead_logging`.
 - `run` did not write `rebalancer.pid`, so `kill` found nothing. Two runs could also start

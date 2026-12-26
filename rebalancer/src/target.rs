@@ -262,6 +262,14 @@ mod tests {
         }"#
     }
 
+    /// The logs of earlier versions hold ids like this one. If a new Rust
+    /// version changes the hash, a completed window would run a second time.
+    #[test]
+    fn the_window_id_of_older_versions_stays_the_same() {
+        let spec = TargetSpec::from_json(valid_json()).unwrap();
+        assert_eq!(spec.legacy_window_id(), "cdf9202bde9dfca7");
+    }
+
     #[test]
     fn parse_valid_target() {
         let spec = TargetSpec::from_json(valid_json()).unwrap();

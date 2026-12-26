@@ -473,7 +473,6 @@ fn wait_for_runner_exit(pid_path: &Path, pid: u32, timeout: Duration) -> Result<
 
 /// Wait for the end of the runner and keep its lock until the kill is done.
 /// `None` means that the runner is still alive after `timeout`.
-#[cfg(feature = "guaranteed_kill_switch")]
 fn take_over_from_runner(
     pid_path: &Path,
     pid: u32,
@@ -830,7 +829,7 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
 
     // Step 4: Wait for process to exit (with timeout)
     info!("Waiting for process {} to exit...", pid);
-    let RunnerExit::Gone(_lock) = wait_for_runner_exit(pid_path, pid, timeout)? else {
+    let Some(_lock) = take_over_from_runner(pid_path, pid, timeout)? else {
         return Err(Error::Aborted(format!(
             "Process {} did not exit within {} seconds timeout",
             pid,
@@ -1843,6 +1842,28 @@ timeout_secs = {timeout_secs}
         guard
     }
 
+    /// Start a process that holds the lock itself, as a rebalancer does. The
+    /// lock is free when the process ends.
+    #[cfg(unix)]
+    fn spawn_runner() -> std::process::Child {
+        let guard = pid_file::PidFileGuard::create(pid_file::DEFAULT_PID_FILE.into()).unwrap();
+        drop(guard);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{}.lock", pid_file::DEFAULT_PID_FILE))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(lock)
+            .spawn()
+            .unwrap();
+        std::fs::write(pid_file::DEFAULT_PID_FILE, child.id().to_string()).unwrap();
+        child
+    }
+
     struct CwdGuard(std::path::PathBuf);
     impl Drop for CwdGuard {
         fn drop(&mut self) {
@@ -1880,11 +1901,7 @@ timeout_secs = {timeout_secs}
         std::env::set_current_dir(dir.path()).unwrap();
         let mut config = test_config_with_kill_timeout(30);
         config.logging.dir = dir.path().join("logs").display().to_string();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let _runner = runner_lock(child.id());
+        let mut child = spawn_runner();
         let handle = std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -1925,11 +1942,7 @@ timeout_secs = {timeout_secs}
 "#,
         )
         .unwrap();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let _runner = runner_lock(child.id());
+        let mut child = spawn_runner();
         let handle = std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -1939,6 +1952,36 @@ timeout_secs = {timeout_secs}
             Error::Aborted(m) => assert!(m.contains("dangling orders")),
             other => panic!("expected Aborted, got {other:?}"),
         }
+    }
+
+    /// Another rebalancer took the lock while the kill waited. It may send
+    /// orders, so the kill is not a success.
+    #[test]
+    #[cfg(unix)]
+    fn graceful_kill_fails_when_another_rebalancer_starts() {
+        let _lock = match process_state_lock().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+        let mut config = test_config_with_kill_timeout(30);
+        config.logging.dir = dir.path().join("logs").display().to_string();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        // The test keeps the lock after the end of the process.
+        let _successor = runner_lock(child.id());
+        let handle = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        let err = run_graceful_kill(&config, Duration::from_secs(10)).unwrap_err();
+        handle.join().unwrap();
+        assert!(err.to_string().contains("another rebalancer"), "{err}");
+        let events = crate::audit::parse_audit_events(&config.audit_path()).unwrap();
+        assert!(events.iter().all(|e| e.event != "kill_completed"));
     }
 
     #[test]
@@ -2044,7 +2087,7 @@ timeout_secs = {timeout_secs}
 
     /// The lock goes from the runner to the kill without a gap.
     #[test]
-    #[cfg(all(unix, feature = "guaranteed_kill_switch"))]
+    #[cfg(unix)]
     fn the_kill_keeps_the_lock_of_the_runner() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join("rebalancer.pid");

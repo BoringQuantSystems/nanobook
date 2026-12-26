@@ -99,8 +99,8 @@ the IB Gateway paper-trading account.
 - `0` — success
 - `1` — general error (config, connection, order, and the rest)
 - `2` — a pre-trade risk check failed
-- `3` — aborted: kill-switch failure, a run stopped by SIGTERM after the broker
-  confirmed the end of the last order, or the confirmation prompt could not run
+- `3` — aborted: kill-switch failure, a run stopped by SIGTERM before its
+  first order or after the broker confirmed the end of the last one, or the confirmation prompt could not run
 
 A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
 when the end of an order is unknown.
