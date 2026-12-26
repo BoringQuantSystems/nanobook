@@ -716,40 +716,9 @@ impl RecoveredState {
             return RecoveryAction::ManualReview;
         }
 
-        // Check for incomplete positions intent (PositionsIntent without PositionsResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self.last_positions_intent_sequence.is_some_and(|intent| {
-            self.last_positions_result_sequence
-                .is_none_or(|result| result < intent)
-        }) {
-            // Incomplete positions fetch - safe to restart since positions are read-only
-            return RecoveryAction::Restart;
-        }
-
-        // Check for incomplete quotes intent (QuotesIntent without QuotesResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self.last_quotes_intent_sequence.is_some_and(|intent| {
-            self.last_quotes_result_sequence
-                .is_none_or(|result| result < intent)
-        }) {
-            // Incomplete quotes fetch - safe to restart since quotes are read-only
-            return RecoveryAction::Restart;
-        }
-
-        // Check for incomplete account summary intent (AccountSummaryIntent without AccountSummaryResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self
-            .last_account_summary_intent_sequence
-            .is_some_and(|intent| {
-                self.last_account_summary_result_sequence
-                    .is_none_or(|result| result < intent)
-            })
-        {
-            // Incomplete account summary fetch - safe to restart since account summary is read-only
-            return RecoveryAction::Restart;
-        }
-
-        // If crashed after order submission but before fills, need manual review
+        // If crashed after order submission but before fills, need manual review.
+        // This holds also when the run stopped in a read-only request (positions,
+        // quotes, account summary): the request is harmless, the order is not.
         let has_unfilled_orders = self.orders.iter().any(|o| o.submitted && !o.filled);
         if has_unfilled_orders {
             return RecoveryAction::ManualReview;
@@ -1109,14 +1078,24 @@ fn reconstruct_state_for(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64())
-                    && let Some(order) = earlier
+                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64()) {
+                    // IBKR gives id 0 to an order that it finds only in the
+                    // executions, and ids can start again. The client order id
+                    // names the order; without it, the newest one is meant.
+                    let id = text("client_order_id");
+                    let filled = |order: &RecoveredOrder| match id {
+                        Some(_) => order.client_order_id.as_deref() == id,
+                        None => order.submitted && i64::from(order.ibkr_id) == ibkr_id,
+                    };
+                    if let Some(order) = earlier
                         .orders
                         .iter_mut()
                         .chain(&mut state.orders)
-                        .find(|o| o.ibkr_id as i64 == ibkr_id)
-                {
-                    order.filled = true;
+                        .rev()
+                        .find(|order| filled(order))
+                    {
+                        order.filled = true;
+                    }
                 }
             }
             #[cfg(feature = "write_ahead_logging")]
@@ -2884,6 +2863,12 @@ mod tests {
         positions.last_positions_result_sequence = Some(6);
         assert_eq!(
             positions.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        positions.orders[0].filled = true;
+        assert_eq!(
+            positions.determine_recovery_action(),
             RecoveryAction::Restart
         );
 
@@ -2897,6 +2882,12 @@ mod tests {
         );
         quotes.last_quotes_intent_sequence = Some(7);
         quotes.last_quotes_result_sequence = Some(6);
+        assert_eq!(
+            quotes.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        quotes.orders[0].filled = true;
         assert_eq!(quotes.determine_recovery_action(), RecoveryAction::Restart);
 
         let mut account = RecoveredState::new();
@@ -2909,6 +2900,12 @@ mod tests {
         );
         account.last_account_summary_intent_sequence = Some(7);
         account.last_account_summary_result_sequence = Some(6);
+        assert_eq!(
+            account.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        account.orders[0].filled = true;
         assert_eq!(account.determine_recovery_action(), RecoveryAction::Restart);
     }
 

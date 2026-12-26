@@ -49,9 +49,10 @@ pub trait BrokerGateway {
     /// cancels what is left and waits for the confirmation.
     ///
     /// - `Ok`: the broker confirmed the end of the order. Nothing of it is live.
-    /// - [`BrokerError::OrderUnconfirmed`], [`BrokerError::ConnectionLost`] and
-    ///   [`BrokerError::Connection`]: the order may be live or filled. The
-    ///   rebalancer stops the run and sends nothing more.
+    /// - [`BrokerError::OrderUnconfirmed`], [`BrokerError::ConnectionLost`],
+    ///   [`BrokerError::Connection`] and [`BrokerError::DuplicateOrder`] (the
+    ///   broker has an order with this id already): the order may be live or
+    ///   filled. The rebalancer stops the run and sends nothing more.
     /// - [`BrokerError::RateLimit`] and [`BrokerError::NotConnected`]: the order
     ///   was **not** sent. Only these two are tried again.
     /// - Any other error: the broker refused the order, or it was not sent.

@@ -121,6 +121,126 @@ fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
     }
 }
 
+/// A later run that stops while it reads the account settles nothing.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn an_unanswered_read_does_not_hide_an_open_order_of_an_earlier_run() {
+    let accepted = serde_json::json!({
+        "symbol": "AAPL", "action": "Buy", "shares": 50, "limit": 160.0, "ibkr_id": 9
+    });
+    for read in [
+        "account_summary_intent",
+        "positions_intent",
+        "quotes_intent",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let start = ("run_started", serde_json::json!({"account": "DU1"}));
+        write_log(
+            &config,
+            dir.path(),
+            &[
+                start.clone(),
+                ("order_intent", announced()),
+                ("order_submitted", accepted.clone()),
+                start,
+                (read, serde_json::json!({})),
+            ],
+        );
+        let (_, action) = reconstruct_state(&config.audit_path()).unwrap();
+        assert_eq!(action, RecoveryAction::ManualReview, "{read}");
+        assert!(is_manual_review(run_recover(&config, &spec(), false, None)));
+    }
+}
+
+/// Recovery writes id 0 for an order that IBKR lists only in its executions.
+#[test]
+fn a_fill_settles_only_the_order_that_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    let msft = |extra: serde_json::Value| {
+        let mut data = serde_json::json!({
+            "symbol": "MSFT", "action": "Buy", "shares": 5, "limit": 400.0,
+            "client_order_id": "nb-2"
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        data
+    };
+    let id_0 = serde_json::json!({"ibkr_id": 0});
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            start.clone(),
+            ("order_sending", announced()),
+            start,
+            ("order_sending", msft(serde_json::json!({}))),
+            ("order_submitted", msft(id_0.clone())),
+            ("order_filled", msft(id_0)),
+        ],
+    );
+    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+    let ended: Vec<_> = state
+        .orders
+        .iter()
+        .map(|order| (order.symbol.as_str(), order.filled))
+        .collect();
+    assert_eq!(ended, [("AAPL", false), ("MSFT", true)]);
+    assert_ne!(action, RecoveryAction::Restart);
+
+    let dangling = nanobook_rebalancer::kill::verify_no_dangling_orders(&config.audit_path());
+    let dangling: Vec<String> = dangling.unwrap().into_iter().map(|o| o.symbol).collect();
+    assert_eq!(dangling, ["AAPL"]);
+}
+
+/// Order ids can start again. A fill then belongs to the newest order.
+#[test]
+fn a_fill_with_a_reused_id_does_not_settle_the_earlier_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    let sent = |symbol: &str| {
+        let order = serde_json::json!({
+            "symbol": symbol, "action": "Buy", "shares": 5, "limit": 10.0, "ibkr_id": 7
+        });
+        ("order_submitted", order)
+    };
+    let sending = |symbol: &str| {
+        let order = serde_json::json!({
+            "symbol": symbol, "action": "Buy", "shares": 5, "limit": 10.0,
+            "client_order_id": symbol
+        });
+        ("order_sending", order)
+    };
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            start.clone(),
+            sending("AAPL"),
+            sent("AAPL"),
+            start,
+            sending("MSFT"),
+            sent("MSFT"),
+            ("order_filled", serde_json::json!({"ibkr_id": 7})),
+        ],
+    );
+    let (state, _) = reconstruct_state(&config.audit_path()).unwrap();
+    let open: Vec<_> = state
+        .orders
+        .iter()
+        .filter(|order| order.has_unknown_end())
+        .map(|order| order.symbol.as_str())
+        .collect();
+    assert_eq!(open, ["AAPL"]);
+    let dangling = nanobook_rebalancer::kill::verify_no_dangling_orders(&config.audit_path());
+    let dangling: Vec<String> = dangling.unwrap().into_iter().map(|o| o.symbol).collect();
+    assert_eq!(dangling, ["AAPL"]);
+}
+
 /// The last run can end well while an order of an earlier run is still open.
 #[test]
 fn a_complete_run_does_not_hide_an_open_order_of_an_earlier_run() {

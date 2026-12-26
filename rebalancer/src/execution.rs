@@ -514,6 +514,7 @@ pub fn run_with_client(
         // must still hold.
         require_fresh_quotes(&quotes, config.execution.quote_staleness_threshold_sec)?;
         refuse_open_orders(&as_connection_error(client.open_orders())?, &all_symbols)?;
+        refuse_changed_positions(&broker_positions, &as_connection_error(client.positions())?)?;
     }
 
     // 11. Execute orders
@@ -864,6 +865,28 @@ fn refuse_open_orders(open_orders: &[BrokerOrderStatus], symbols: &[Symbol]) -> 
     }
 }
 
+/// The plan holds only for the positions that it was made for.
+fn refuse_changed_positions(planned: &[Position], now: &[Position]) -> Result<()> {
+    let held = |positions: &[Position], symbol: Symbol| {
+        let position = positions.iter().find(|p| p.symbol == symbol);
+        position.map_or(0, |p| p.quantity)
+    };
+    let changed = planned
+        .iter()
+        .chain(now)
+        .find(|p| held(planned, p.symbol) != held(now, p.symbol));
+    match changed {
+        None => Ok(()),
+        Some(position) => Err(Error::Order(format!(
+            "the position in {} went from {} to {} while the plan waited for the \
+             confirmation. Run again",
+            position.symbol,
+            held(planned, position.symbol),
+            held(now, position.symbol)
+        ))),
+    }
+}
+
 /// Show current IBKR positions.
 pub fn show_positions(config: &Config) -> Result<()> {
     let client = connect_ibkr(config)?;
@@ -1206,7 +1229,10 @@ fn may_be_live(error: &BrokerError) -> bool {
     error.order_may_be_live()
         || matches!(
             error,
-            BrokerError::Connection(_) | BrokerError::ReconnectFailed { .. }
+            BrokerError::Connection(_)
+                | BrokerError::ReconnectFailed { .. }
+                // An open order has this client order id already.
+                | BrokerError::DuplicateOrder { .. }
         )
 }
 
@@ -1413,6 +1439,9 @@ mod tests {
                 filled_quantity: 0,
                 reason: "no answer".into(),
             },
+            BrokerError::DuplicateOrder {
+                client_order_id: "test-123".into(),
+            },
         ];
         for error in &unclear {
             assert!(!was_not_sent(error), "{error}");
@@ -1426,9 +1455,6 @@ mod tests {
             BrokerError::OrderRejected {
                 order_id: Some(1),
                 reason: "margin".into(),
-            },
-            BrokerError::DuplicateOrder {
-                client_order_id: "test-123".into(),
             },
             BrokerError::Other("unknown error".into()),
         ];

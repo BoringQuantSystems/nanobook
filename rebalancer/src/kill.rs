@@ -110,7 +110,6 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
     let mut run = 0_usize;
     let mut account: Option<String> = None;
     let mut logged: Vec<Logged> = Vec::new();
-    let mut filled_order_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
 
     for (index, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -170,7 +169,17 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
             }
             "order_filled" => {
                 let ibkr_id = event.get("ibkr_id").and_then(|i| i.as_i64()).unwrap_or(0) as i32;
-                filled_order_ids.insert(ibkr_id);
+                // The number alone can be 0, or belong to an order of an earlier
+                // run too: the client order id decides, then the newest order.
+                let filled = match text("client_order_id") {
+                    Some(_) => answered(&logged),
+                    None => logged
+                        .iter()
+                        .rposition(|entry| entry.submitted && entry.order.ibkr_id == ibkr_id),
+                };
+                if let Some(index) = filled {
+                    logged.remove(index);
+                }
             }
             OPEN_ORDERS_CHECKED_EVENT => logged.retain(|entry| {
                 !open_orders_check_settles(&event, entry.account.as_deref(), &entry.order.symbol)
@@ -179,12 +188,7 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
         }
     }
 
-    // Filter out orders that were filled
-    let dangling: Vec<DanglingOrder> = logged
-        .into_iter()
-        .filter(|entry| !entry.submitted || !filled_order_ids.contains(&entry.order.ibkr_id))
-        .map(|entry| entry.order)
-        .collect();
+    let dangling: Vec<DanglingOrder> = logged.into_iter().map(|entry| entry.order).collect();
 
     if dangling.is_empty() {
         info!("No dangling orders found");

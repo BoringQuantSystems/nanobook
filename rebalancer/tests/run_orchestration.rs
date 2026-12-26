@@ -24,6 +24,7 @@ struct ScriptedBroker {
     shutdown: ShutdownFlag,
     shutdown_on_first: bool,
     outcomes: Vec<ExecOutcome>,
+    positions: RefCell<Vec<Position>>,
 }
 
 enum ExecOutcome {
@@ -44,6 +45,7 @@ impl ScriptedBroker {
             shutdown,
             shutdown_on_first: false,
             outcomes,
+            positions: RefCell::new(Vec::new()),
         }
     }
 }
@@ -66,7 +68,7 @@ impl BrokerGateway for ScriptedBroker {
     }
 
     fn positions(&self) -> nanobook_rebalancer::broker::BrokerResult<Vec<Position>> {
-        Ok(Vec::new())
+        Ok(self.positions.borrow().clone())
     }
 
     fn prices(
@@ -353,6 +355,39 @@ fn confirm_yes_places_orders() {
         confirmed.data.get("approved").and_then(|v| v.as_bool()),
         Some(true)
     );
+}
+
+/// A trade by hand while the prompt waits makes the plan wrong.
+#[test]
+fn a_position_that_changed_during_the_prompt_stops_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let shutdown = ShutdownFlag::new();
+    let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), Vec::new());
+    let mut confirm = || {
+        broker.positions.borrow_mut().push(Position {
+            symbol: Symbol::new("T2"),
+            quantity: 1_000,
+            avg_cost_cents: 10_000,
+            market_value_cents: 10_000_000,
+            unrealized_pnl_cents: 0,
+        });
+        Ok(true)
+    };
+    let result = run_with_client(
+        &config,
+        &spec_three(),
+        &opts(false, false, false),
+        &broker,
+        &shutdown,
+        dir.path(),
+        &mut confirm,
+    );
+    assert!(
+        matches!(&result, Err(Error::Order(m)) if m.contains("T2 went from 0 to 1000")),
+        "{result:?}"
+    );
+    assert!(broker.executes.borrow().is_empty());
 }
 
 #[test]

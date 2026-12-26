@@ -51,6 +51,11 @@ prices with two decimals.
   now above every id in the reports.
 - Broker messages went to the log with the account number in them. The number is now
   replaced by `<account>`.
+- `order_status` showed the last known state after the connection was lost. It is now an
+  error, unless the end of the order is known.
+- An old status could bring back the price or the quantity from before a correction of
+  the broker. The corrected reports now count, and an order whose reports disagree ends
+  as `OrderUnconfirmed`.
 - After a disconnect, the fill of an order was guessed from the position, without the
   side of the order and without the shares held before it.
 
@@ -66,6 +71,10 @@ prices with two decimals.
 - Order ids of Binance are unique in one trading pair only. An id that this program saw in
   two pairs is now refused. The new `cancel_order_in` takes the pair too.
   `reconcile_state` checks both orders.
+- `reconcile_state` did not check an order that a poll of the open orders no longer
+  listed. It now asks Binance how that order ended.
+- An order that Binance refused as a duplicate gave its sequence number free, so the next
+  attempt could go out with a new id. The number now stays taken.
 - The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
   reconnect never gave up, and more than 64 attempts overflowed the delay.
@@ -84,7 +93,8 @@ prices with two decimals.
   after all closing trades are done. `max_orders_per_run` counts both.
 - Nothing checked cash or buying power. The new "Funding" check does.
 - A symbol without a price was left out of the plan, and the run looked complete. It is
-  now an error. Prices and open orders are checked again after the confirmation prompt.
+  now an error. Prices, open orders and positions are checked again after the confirmation
+  prompt.
 - A run with failed or partly filled orders ended as a success, and `--cron-mode` counted
   the window as done. It now ends with an error, and the window stays open.
 - A run stopped by SIGTERM ended as a success. It now cancels the current order, waits
@@ -99,6 +109,10 @@ prices with two decimals.
   An order of an earlier run without a known end stays in view until a later run of the
   same account finds that the broker does not show it as open any more. `kill` uses the
   same rule. An interrupted `recover` can run again.
+- `recover` could call it safe to start again when a later run had stopped while it read
+  the account, although an earlier order had no known end. That is now a manual review.
+- A fill without a usable order id could settle another order in `recover` and `kill`. It
+  now settles only the order that it names, or the newest one with that id.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
   done. `kill` now keeps the lock, and fails when another rebalancer has it.
 - The record of an order now reaches the disk before the order goes out, also in a build
