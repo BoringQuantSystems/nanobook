@@ -852,12 +852,14 @@ pub nanobook_rebalancer::recovery::RecoveredState::last_quotes_result_sequence: 
 pub nanobook_rebalancer::recovery::RecoveredState::orders: alloc::vec::Vec<nanobook_rebalancer::recovery::RecoveredOrder>
 pub nanobook_rebalancer::recovery::RecoveredState::positions: alloc::vec::Vec<nanobook_rebalancer::diff::CurrentPosition>
 pub nanobook_rebalancer::recovery::RecoveredState::positions_intent_logged: bool
+pub nanobook_rebalancer::recovery::RecoveredState::positions_known: bool
 pub nanobook_rebalancer::recovery::RecoveredState::positions_result_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::quotes_intent_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::quotes_result_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::run_completed: bool
 pub nanobook_rebalancer::recovery::RecoveredState::sequence_number: u64
 pub nanobook_rebalancer::recovery::RecoveredState::timestamp: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub nanobook_rebalancer::recovery::RecoveredState::unclear_orders: bool
 impl nanobook_rebalancer::recovery::RecoveredState
 pub fn nanobook_rebalancer::recovery::RecoveredState::determine_recovery_action(&self) -> nanobook_rebalancer::recovery::RecoveryAction
 pub fn nanobook_rebalancer::recovery::RecoveredState::new() -> Self

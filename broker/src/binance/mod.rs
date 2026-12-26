@@ -9,7 +9,7 @@ pub mod websocket;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -103,6 +103,34 @@ fn require_whole_fill(state: OrderState, executed: &str) -> Result<(), BrokerErr
     Ok(())
 }
 
+/// Balances above zero, in units of 1e-8.
+///
+/// # Errors
+///
+/// Returns an error for an asset whose name [`Symbol`] cannot hold: without it
+/// the list would look complete.
+fn positions_from_balances(info: &types::AccountInfo) -> Result<Vec<Position>, BrokerError> {
+    let mut positions = Vec::with_capacity(info.balances.len());
+    for balance in &info.balances {
+        let free = parse_f64(&balance.free, "binance balance.free")?;
+        let locked = parse_f64(&balance.locked, "binance balance.locked")?;
+        let total = free + locked;
+        if total <= 0.0 {
+            continue;
+        }
+        let symbol = Symbol::try_new(&balance.asset)
+            .ok_or_else(|| BrokerError::InvalidSymbol(balance.asset.clone()))?;
+        positions.push(Position {
+            symbol,
+            quantity: f64_to_fixed_checked(total, 1e8, "binance balance")?,
+            avg_cost_cents: 0,     // Binance does not track it
+            market_value_cents: 0, // would need live prices
+            unrealized_pnl_cents: 0,
+        });
+    }
+    Ok(positions)
+}
+
 fn client_id_of(raw: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
@@ -146,6 +174,9 @@ pub struct BinanceBroker {
     /// Client order ids of every order that was sent, confirmed or not.
     #[zeroize(skip)]
     sent_client_order_ids: Mutex<HashSet<String>>,
+    /// One thread at a time checks a sequence number and takes it.
+    #[zeroize(skip)]
+    sequence_check: Mutex<()>,
     /// Trading pairs in which each order id was sent or seen. Binance numbers
     /// the orders of each pair separately, so two pairs can share an id. A poll
     /// replaces the order cache, but never removes a pair from this map.
@@ -186,6 +217,7 @@ impl BinanceBroker {
             quote_asset: "USDT".to_string(),
             order_cache: Mutex::new(BinanceOrderCache::new()),
             sent_client_order_ids: Mutex::new(HashSet::new()),
+            sequence_check: Mutex::new(()),
             pairs_by_id: Mutex::new(HashMap::new()),
             last_account_poll: Mutex::new(None),
             last_orders_poll: Mutex::new(None),
@@ -375,9 +407,11 @@ impl BinanceBroker {
     /// than one pair, and for an id that this handle did not send or list.
     pub fn cancel_order_in(&self, symbol: &Symbol, id: OrderId) -> Result<(), BrokerError> {
         let pair = self.to_binance_symbol(symbol);
-        self.require_client()?.cancel_order(&pair, id.0)?;
+        let client = self.require_client()?;
+        // Also when the cancel fails: a later `cancel_order` with this id must
+        // not take the order of another pair.
         self.note_pair(id, &pair);
-        Ok(())
+        client.cancel_order(&pair, id.0)
     }
 
     fn status_from_response(
@@ -388,13 +422,16 @@ impl BinanceBroker {
             whole_quantities(&response.orig_qty, &response.executed_qty)?;
         let executed = parse_f64(&response.executed_qty, "binance order.executedQty")?;
         let avg_price = if executed > 0.0 {
+            let field = "binance order.cummulativeQuoteQty";
+            let amount = parse_f64(&response.cummulative_quote_qty, field)?;
+            if !amount.is_finite() {
+                return Err(BrokerError::NonFiniteValue {
+                    field,
+                    value: amount,
+                });
+            }
             // Binance sends a negative value when the amount is not available.
-            parse_f64(
-                &response.cummulative_quote_qty,
-                "binance order.cummulativeQuoteQty",
-            )?
-            .max(0.0)
-                / executed
+            amount.max(0.0) / executed
         } else {
             0.0
         };
@@ -545,26 +582,7 @@ impl BinanceBroker {
         &self,
         info: &types::AccountInfo,
     ) -> Result<(), BrokerError> {
-        let mut positions = Vec::with_capacity(info.balances.len());
-        for balance in &info.balances {
-            let free = parse_f64(&balance.free, "binance balance.free")?;
-            let locked = parse_f64(&balance.locked, "binance balance.locked")?;
-            let total = free + locked;
-            if total <= 0.0 {
-                continue;
-            }
-            let Some(symbol) = Symbol::try_new(&balance.asset) else {
-                continue;
-            };
-            positions.push(Position {
-                symbol,
-                quantity: f64_to_fixed_checked(total, 1e8, "binance balance")?,
-                avg_cost_cents: 0,
-                market_value_cents: 0,
-                unrealized_pnl_cents: 0,
-            });
-        }
-
+        let positions = positions_from_balances(info)?;
         *self
             .position_cache
             .lock()
@@ -627,6 +645,13 @@ impl BinanceBroker {
 
     pub fn load_cache_from_disk(&self, path: &Path) -> Result<(), BrokerError> {
         let loaded = BinanceOrderCache::load_from_disk(path)?;
+        // A poll replaces the cache. What was sent and where must stay known.
+        for (order_id, order) in loaded.all() {
+            self.note_pair(order_id, &self.to_binance_symbol(&order.symbol));
+            if let Some(client_order_id) = &order.client_order_id {
+                self.sent_ids().insert(client_order_id.clone());
+            }
+        }
         let mut cache = self
             .order_cache
             .lock()
@@ -660,17 +685,19 @@ impl BinanceBroker {
         format!("nanobook-{}-{}", short_uuid, sequence_number)
     }
 
+    /// The set stays usable after a panic in another thread.
+    fn sent_ids(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.sent_client_order_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Check if a client order ID already exists in the order cache.
     ///
     /// Returns true if a duplicate is found, false otherwise.
     pub fn check_duplicate_client_order_id(&self, client_order_id: &str) -> bool {
         // The order cache can be replaced by a poll; this set only grows.
-        if self
-            .sent_client_order_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(client_order_id)
-        {
+        if self.sent_ids().contains(client_order_id) {
             return true;
         }
         let cache = self
@@ -816,6 +843,13 @@ impl BinanceBroker {
             None
         };
 
+        // Two threads with one sequence number: the second must see the intent
+        // that the first one writes below.
+        let sequence_check = self
+            .sequence_check
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
         // Check for duplicate in audit log if enabled
         if let (Some(audit_path), Some(seq)) = (&self.audit_log_path, sequence_number)
             && check_audit_log_for_sequence(audit_path, seq)
@@ -870,6 +904,7 @@ impl BinanceBroker {
             log_order_intent(path, order.symbol, seq, cid_str)
                 .map_err(|e| BrokerError::Other(format!("cannot write the audit log: {e}")))?;
         }
+        drop(sequence_check);
 
         // Call the trait implementation
         let order_id = self.submit_order(&order_with_cid).inspect_err(|e| {
@@ -910,33 +945,7 @@ impl Broker for BinanceBroker {
     }
 
     fn positions(&self) -> Result<Vec<Position>, BrokerError> {
-        let client = self.require_client()?;
-        let info = client.account_info()?;
-
-        let mut positions = Vec::with_capacity(info.balances.len());
-        for b in &info.balances {
-            let free = parse_f64(&b.free, "binance balance.free")?;
-            let locked = parse_f64(&b.locked, "binance balance.locked")?;
-            let total = free + locked;
-            if total <= 0.0 {
-                continue;
-            }
-            let Some(sym) = Symbol::try_new(&b.asset) else {
-                continue;
-            };
-            // Crypto positions are always positive (long); quantity in
-            // smallest unit (satoshis for BTC, etc.).
-            let qty = f64_to_fixed_checked(total, 1e8, "binance balance")?;
-            positions.push(Position {
-                symbol: sym,
-                quantity: qty,
-                avg_cost_cents: 0,     // Binance doesn't track avg cost
-                market_value_cents: 0, // would need live prices
-                unrealized_pnl_cents: 0,
-            });
-        }
-
-        Ok(positions)
+        positions_from_balances(&self.require_client()?.account_info()?)
     }
 
     fn account(&self) -> Result<Account, BrokerError> {
@@ -967,6 +976,7 @@ impl Broker for BinanceBroker {
                 "Reconciliation blocked - manual review required".to_string(),
             ));
         }
+        order.require_positive()?;
         let client = self.require_client()?;
         let binance_sym = self.to_binance_symbol(&order.symbol);
         let side = match order.side {
@@ -1001,7 +1011,10 @@ impl Broker for BinanceBroker {
             Some(cid) => cid.as_str().to_string(),
             None => self.generate_client_order_id(0),
         };
-        if self.check_duplicate_client_order_id(&client_order_id) {
+        // Take the id before the send, so that two threads cannot both send it.
+        if self.check_duplicate_client_order_id(&client_order_id)
+            || !self.sent_ids().insert(client_order_id.clone())
+        {
             return Err(BrokerError::DuplicateOrder { client_order_id });
         }
 
@@ -1014,15 +1027,12 @@ impl Broker for BinanceBroker {
             tif,
             Some(&client_order_id),
         );
-        if sent
-            .as_ref()
-            .map_or_else(BrokerError::order_may_be_live, |_| true)
+        // "Duplicate" means that an open order has this id already.
+        if let Err(e) = &sent
+            && !e.order_may_be_live()
+            && !matches!(e, BrokerError::DuplicateOrder { .. })
         {
-            // The order may be live, so a poisoned lock must not stop here.
-            self.sent_client_order_ids
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(client_order_id.clone());
+            self.sent_ids().remove(&client_order_id);
         }
         let resp = match sent {
             // Ask for the order. "Not found" is no proof: it can still arrive.
@@ -1647,9 +1657,11 @@ mod tests {
             (429, api_error(-1003, "Too many requests")),
         ]);
         let broker = connected_to(&url);
-        let send = || broker.submit_order(&buy_one("cid")).unwrap_err();
-        assert!(matches!(send(), BrokerError::DuplicateOrder { .. }));
-        assert!(matches!(send(), BrokerError::RateLimit));
+        let send = |id| broker.submit_order(&buy_one(id)).unwrap_err();
+        assert!(matches!(send("cid"), BrokerError::DuplicateOrder { .. }));
+        // The id stays taken: no second request goes out for it.
+        assert!(matches!(send("cid"), BrokerError::DuplicateOrder { .. }));
+        assert!(matches!(send("cid-2"), BrokerError::RateLimit));
     }
 
     #[test]
@@ -2116,6 +2128,129 @@ mod tests {
     }
 
     // ---- disconnect ----------------------------------------------------
+
+    #[test]
+    fn a_loaded_cache_keeps_pairs_and_client_order_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("orders.json");
+        let before = connected_to("http://127.0.0.1:1");
+        let cid = Some("cid".to_string());
+        before.cache_order(OrderId(42), Symbol::new("BTC"), 1, BrokerSide::Buy, cid);
+        before.update_cached_order_status(OrderId(42), OrderState::Filled);
+        before.save_cache_to_disk(&path).unwrap();
+
+        // After a restart, another pair has an open order with the same id.
+        let row = r#"{"symbol":"ETHUSDT","orderId":42,"status":"NEW","side":"BUY","origQty":"1","executedQty":"0"}"#;
+        let (url, seen) = serve(vec![open_orders_json(&[row.to_string()])]);
+        let broker = connected_to(&url);
+        broker.load_cache_from_disk(&path).unwrap();
+        broker.poll_open_orders().unwrap();
+
+        let error = broker.cancel_order(OrderId(42)).unwrap_err().to_string();
+        assert!(
+            error.contains("BTCUSDT") && error.contains("ETHUSDT"),
+            "{error}"
+        );
+        let again = broker.submit_order(&buy_one("cid"));
+        assert!(matches!(again, Err(BrokerError::DuplicateOrder { .. })));
+        assert_eq!(seen.lock().unwrap().len(), 1, "only the poll went out");
+    }
+
+    #[test]
+    fn a_failed_cancel_of_one_pair_never_leads_to_the_other() {
+        let (url, seen) = serve_with(vec![(503, String::new()); 4]);
+        let broker = connected_to(&url);
+        broker.cache_order(OrderId(7), Symbol::new("BTC"), 1, BrokerSide::Buy, None);
+        assert!(
+            broker
+                .cancel_order_in(&Symbol::new("ETH"), OrderId(7))
+                .is_err()
+        );
+        let sent = seen.lock().unwrap().len();
+
+        assert!(broker.cancel_order(OrderId(7)).is_err());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            sent,
+            "the BTC order is not touched"
+        );
+    }
+
+    #[test]
+    fn two_threads_cannot_send_one_client_order_id() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let broker = connected_to(&format!("http://{}", listener.local_addr().unwrap()));
+        let (first_is_out, wait_for_first) = std::sync::mpsc::channel();
+        let (second_is_done, wait_for_second) = std::sync::mpsc::channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request(&mut stream);
+                first_is_out.send(()).unwrap();
+                wait_for_second.recv().unwrap();
+                let body = order_json(6, "NEW", "0");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+            let first = scope.spawn(|| broker.submit_order(&buy_one("cid")));
+            wait_for_first.recv().unwrap();
+            let second = broker.check_duplicate_client_order_id("cid")
+                && matches!(
+                    broker.submit_order(&buy_one("cid")),
+                    Err(BrokerError::DuplicateOrder { .. })
+                );
+            second_is_done.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap(), OrderId(6));
+            assert!(
+                second,
+                "the id is taken while the first order is on its way"
+            );
+        });
+    }
+
+    #[test]
+    fn an_order_without_a_quantity_or_a_price_is_not_sent() {
+        let (url, seen) = serve(vec![order_json(6, "NEW", "0"), order_json(7, "NEW", "0")]);
+        let broker = connected_to(&url);
+        let empty = BrokerOrder {
+            quantity: 0,
+            ..buy_one("empty")
+        };
+        let free = BrokerOrder {
+            order_type: BrokerOrderType::Limit(nanobook::Price(0)),
+            ..buy_one("free")
+        };
+        for order in [empty, free] {
+            let result = broker.submit_order(&order);
+            assert!(matches!(result, Err(BrokerError::Order(_))), "{result:?}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_amount_that_is_not_a_number_is_an_error() {
+        let answer = r#"{"symbol":"BTCUSDT","orderId":5,"status":"FILLED","origQty":"1","executedQty":"1","cummulativeQuoteQty":"NaN"}"#;
+        let (url, _) = serve(vec![answer.to_string()]);
+        let result = connected_to(&url).find_order(&Symbol::new("BTC"), "cid");
+        assert!(
+            matches!(result, Err(BrokerError::NonFiniteValue { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn an_asset_with_a_long_name_does_not_disappear() {
+        let long = r#"{"asset":"LD1000SATS","free":"3","locked":"0"}"#;
+        let (url, _) = serve(vec![account_json(long), account_json(long)]);
+        let broker = connected_to(&url);
+        for result in [broker.positions().map(|_| ()), broker.poll_account_info()] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("LD1000SATS"), "{error}");
+        }
+    }
 
     #[test]
     fn disconnect_drops_the_client() {

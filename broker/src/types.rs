@@ -85,6 +85,25 @@ pub struct BrokerOrder {
     pub client_order_id: Option<ClientOrderId>,
 }
 
+impl BrokerOrder {
+    /// Refuse an order without a quantity or with a price of zero or less.
+    #[cfg(any(feature = "ibkr", feature = "binance"))]
+    pub(crate) fn require_positive(&self) -> Result<(), BrokerError> {
+        let prices = match self.order_type {
+            BrokerOrderType::Market => [None, None],
+            BrokerOrderType::Limit(price) | BrokerOrderType::Stop(price) => [Some(price), None],
+            BrokerOrderType::StopLimit { stop, limit } => [Some(stop), Some(limit)],
+        };
+        if self.quantity == 0 || prices.into_iter().flatten().any(|price| price.0 <= 0) {
+            return Err(BrokerError::Order(format!(
+                "the quantity ({}) and every price ({:?}) must be positive",
+                self.quantity, self.order_type
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Buy or sell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerSide {

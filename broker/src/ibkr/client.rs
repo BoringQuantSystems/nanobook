@@ -16,8 +16,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
 use ibapi::accounts::types::AccountGroup;
 use ibapi::accounts::{AccountSummaryResult, PositionUpdate};
@@ -63,6 +63,9 @@ type UpdatesGuard<'a> = MutexGuard<'a, Option<Subscription<OrderUpdate>>>;
 /// Time to wait for a closing connection. Afterwards it closes in the background.
 const CLOSE_WAIT: Duration = Duration::from_secs(3);
 
+/// Time to look for a left-over end marker in the open-order channel.
+const MARKER_WAIT: Duration = Duration::from_millis(20);
+
 /// Close a connection without blocking the caller for long.
 ///
 /// Dropping a `Client` waits for its reader thread. While the socket is down
@@ -82,6 +85,16 @@ fn close(updates: Option<Subscription<OrderUpdate>>, client: Option<Client>) {
     } else if wait.recv_timeout(CLOSE_WAIT).is_err() {
         warn!("The old IBKR connection is still closing in the background");
     }
+}
+
+/// The positions of the account.
+#[derive(Debug, Clone)]
+pub struct IbkrPositions {
+    /// US-dollar stocks. A fraction of a share is cut off.
+    pub positions: Vec<Position>,
+    /// Positions that [`Position`] cannot hold or that are not US-dollar
+    /// stocks, such as `SAP (STK in EUR)`. The equity counts them.
+    pub left_out: Vec<String>,
 }
 
 /// One open order as IBKR reports it, from any client or from TWS itself.
@@ -219,7 +232,10 @@ impl IbkrClient {
     pub fn connect(host: &str, port: u16, client_id: i32) -> Result<Self, BrokerError> {
         info!("Connecting to IB Gateway at {host}:{port}...");
         let (client, updates) = open_connection(host, port, client_id).map_err(|e| {
-            BrokerError::Connection(format!("failed to connect to {host}:{port}: {e}"))
+            BrokerError::Connection(format!(
+                "failed to connect to {host}:{port}: {}",
+                redacted(&e)
+            ))
         })?;
 
         info!("Connected (client_id={client_id})");
@@ -321,7 +337,10 @@ impl IbkrClient {
 
         // Establish new connection
         let (client, updates) = open_connection(host, port, client_id).map_err(|e| {
-            BrokerError::Connection(format!("failed to reconnect to {host}:{port}: {e}"))
+            BrokerError::Connection(format!(
+                "failed to reconnect to {host}:{port}: {}",
+                redacted(&e)
+            ))
         })?;
 
         info!("Reconnected (client_id={client_id})");
@@ -588,14 +607,15 @@ impl IbkrClient {
         match self.inner()?.place_order(order_id, &contract, ib_order) {
             Ok(placed) => Ok((order_id, placed)),
             Err(e) if fails_before_send(&e) => Err(BrokerError::Order(format!(
-                "failed to place order {order_id}: {e}"
+                "failed to place order {order_id}: {}",
+                redacted(&e)
             ))),
             Err(e) => {
                 self.mark_unreliable();
                 Err(BrokerError::OrderUnconfirmed {
                     order_id: u64::try_from(order_id).ok(),
                     filled_quantity: 0,
-                    reason: format!("the connection failed during the send: {e}"),
+                    reason: format!("the connection failed during the send: {}", redacted(&e)),
                 })
             }
         }
@@ -673,7 +693,8 @@ impl IbkrClient {
         {
             self.mark_unreliable();
             return Err(BrokerError::Connection(format!(
-                "an order report could not be read: {e}"
+                "an order report could not be read: {}",
+                redacted(&e)
             )));
         }
         Ok(update)
@@ -874,26 +895,72 @@ impl IbkrClient {
 
     /// Fetch the current US-dollar stock positions.
     ///
-    /// Options, other currencies and other accounts are left out.
+    /// Options, other currencies, symbols over 8 bytes and other accounts are
+    /// left out. [`all_positions`](Self::all_positions) names what is left out.
     ///
     /// # Errors
     ///
     /// Returns an error when the list is not complete, or when the login has
     /// several accounts and none is set.
     pub fn positions(&self) -> Result<Vec<Position>, BrokerError> {
-        self.require_reliable()?;
-        let subscription = self
-            .inner()?
-            .positions()
-            .map_err(|e| BrokerError::Connection(format!("failed to request positions: {e}")))?;
+        Ok(self.all_positions()?.positions)
+    }
 
-        let updates = read_until(&subscription, QUERY_TIMEOUT, "positions", |update| {
+    /// Fetch the current positions, and name those that this crate cannot hold.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`positions`](Self::positions).
+    pub fn all_positions(&self) -> Result<IbkrPositions, BrokerError> {
+        self.check_link()?;
+        // The answers of all position requests share one channel, and changes
+        // from before this call can still wait in it.
+        {
+            let earlier = self.request_positions()?;
+            self.read_positions(&earlier)?;
+            while earlier.try_next().is_some() {}
+            if let Some(e) = earlier.error() {
+                self.mark_unreliable();
+                return Err(incomplete("positions", Some(e)));
+            }
+        }
+        let updates = self.read_positions(&self.request_positions()?)?;
+        self.check_link()?;
+        positions_from_updates(updates, self.account.as_deref())
+    }
+
+    fn request_positions(&self) -> Result<Subscription<PositionUpdate>, BrokerError> {
+        self.inner()?.positions().map_err(|e| {
+            BrokerError::Connection(format!("failed to request positions: {}", redacted(&e)))
+        })
+    }
+
+    fn read_positions(
+        &self,
+        answers: &Subscription<PositionUpdate>,
+    ) -> Result<Vec<PositionUpdate>, BrokerError> {
+        read_until(answers, QUERY_TIMEOUT, "positions", |update| {
             matches!(update, PositionUpdate::PositionEnd)
         })
-        // The answers of all position requests share one channel. After an
-        // incomplete answer the rest could end up in the next one.
-        .inspect_err(|_| self.mark_unreliable())?;
-        positions_from_updates(updates, self.account.as_deref())
+        // The rest of an incomplete answer could end up in the next one.
+        .inspect_err(|_| self.mark_unreliable())
+    }
+
+    /// Fail when the connection was interrupted, also between TWS and IBKR.
+    ///
+    /// The answers to other requests do not show such a break: they can hold
+    /// old values. The order reports do. While an order runs, it reads them.
+    fn check_link(&self) -> Result<(), BrokerError> {
+        match self.updates.try_lock() {
+            Ok(updates) => self.pump(updates.as_ref().ok_or_else(not_connected)?)?,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(BrokerError::Other(
+                    "order-update stream lock poisoned".into(),
+                ));
+            }
+        }
+        self.require_reliable()
     }
 
     /// Fetch the open orders of this client id.
@@ -926,14 +993,15 @@ impl IbkrClient {
         self.pump(updates)?;
         self.require_reliable()?;
 
-        let subscription = self
-            .inner()?
-            .all_open_orders()
-            .map_err(|e| BrokerError::Connection(format!("failed to request open orders: {e}")))?;
         // This channel only tells when the answer is complete: an order with a
         // stream of its own is missing here and old reports can be left over.
         // The order-update stream carries every order, before the end marker.
-        wait_for_stream_end(&subscription, QUERY_TIMEOUT, "open orders", |_| ())
+        //
+        // The channel can also hold an end marker from before this call. So ask
+        // twice and drop what waits in between: the marker that ends the second
+        // wait then belongs to one of these two answers, and both are new.
+        self.request_open_orders()
+            .and_then(|()| self.request_open_orders())
             .inspect_err(|_| self.mark_unreliable())?;
 
         let mut book = OpenOrderBook::default();
@@ -945,6 +1013,26 @@ impl IbkrClient {
         book.into_open_orders(self.account.as_deref())
     }
 
+    /// Request the open orders, wait for an end marker, and drop every other
+    /// marker that waits already.
+    fn request_open_orders(&self) -> Result<(), BrokerError> {
+        let answers = self.inner()?.all_open_orders().map_err(|e| {
+            BrokerError::Connection(format!("failed to request open orders: {}", redacted(&e)))
+        })?;
+        wait_for_stream_end(&answers, QUERY_TIMEOUT, "open orders", |_| ())?;
+        loop {
+            let started = Instant::now();
+            // `None` before the time is over is one more marker.
+            let more = answers.next_timeout(MARKER_WAIT).is_some();
+            if let Some(e) = answers.error() {
+                return Err(incomplete("open orders", Some(e)));
+            }
+            if !more && started.elapsed() >= MARKER_WAIT {
+                return Ok(());
+            }
+        }
+    }
+
     /// Look up an order by the client order id that was sent with it.
     ///
     /// Reads the open orders, then the executions and the completed orders of
@@ -954,6 +1042,10 @@ impl IbkrClient {
     /// Compare `filled_quantity` with the size of the order: when IBKR lists
     /// executions but no completed record, the state is `Cancelled` even if the
     /// order filled in full.
+    ///
+    /// # Errors
+    ///
+    /// Also when several finished orders carry the client order id.
     pub fn find_order(
         &self,
         symbol: &Symbol,
@@ -1007,10 +1099,9 @@ impl IbkrClient {
             account_code: self.account.clone().unwrap_or_default(),
             ..ExecutionFilter::default()
         };
-        let subscription = self
-            .inner()?
-            .executions(filter)
-            .map_err(|e| BrokerError::Connection(format!("failed to request executions: {e}")))?;
+        let subscription = self.inner()?.executions(filter).map_err(|e| {
+            BrokerError::Connection(format!("failed to request executions: {}", redacted(&e)))
+        })?;
         wait_for_stream_end(&subscription, QUERY_TIMEOUT, "executions", |_| ())
             .inspect_err(|_| self.mark_unreliable())?;
 
@@ -1038,20 +1129,32 @@ impl IbkrClient {
         client_order_id: &str,
     ) -> Result<Option<OrderData>, BrokerError> {
         let subscription = self.inner()?.completed_orders(false).map_err(|e| {
-            BrokerError::Connection(format!("failed to request completed orders: {e}"))
+            BrokerError::Connection(format!(
+                "failed to request completed orders: {}",
+                redacted(&e)
+            ))
         })?;
-        let mut found = None;
+        let mut found: Vec<OrderData> = Vec::new();
         wait_for_stream_end(&subscription, QUERY_TIMEOUT, "completed orders", |update| {
             if let ibapi::orders::Orders::OrderData(data) = update
                 && data.order.order_ref == client_order_id
                 && data.contract.symbol.to_string() == symbol.as_str()
                 && self.is_our_account(&data.order.account)
             {
-                found = Some(data);
+                found.retain(|known| known.order.perm_id != data.order.perm_id);
+                found.push(data);
             }
         })
         .inspect_err(|_| self.mark_unreliable())?;
-        Ok(found)
+        if found.len() > 1 {
+            // One answer cannot describe them: their fills would be mixed.
+            return Err(BrokerError::Order(format!(
+                "{} finished orders in {symbol} carry the client order id {client_order_id}: \
+                 look them up in TWS",
+                found.len()
+            )));
+        }
+        Ok(found.pop())
     }
 
     fn is_our_account(&self, account: &str) -> bool {
@@ -1065,31 +1168,45 @@ impl IbkrClient {
     /// Returns an error when a value is missing, is not a number or is not in
     /// US dollars, or when the login has several accounts and none is set.
     pub fn account_summary(&self) -> Result<Account, BrokerError> {
-        self.require_reliable()?;
+        self.check_link()?;
         let group = AccountGroup("All".to_string());
         let subscription = self
             .inner()?
             .account_summary(&group, &ACCOUNT_TAGS)
             .map_err(|e| {
-                BrokerError::Connection(format!("failed to request account summary: {e}"))
+                BrokerError::Connection(format!(
+                    "failed to request account summary: {}",
+                    redacted(&e)
+                ))
             })?;
 
         let summaries = read_until(&subscription, QUERY_TIMEOUT, "account summary", |update| {
             matches!(update, AccountSummaryResult::End)
         })?;
+        self.check_link()?;
         account_from_summaries(summaries, self.account.as_deref())
     }
 
     /// Fetch a live quote for a symbol.
+    ///
+    /// Without a bid and an ask, the price is that of the last trade, and
+    /// `timestamp` is the time of that trade. It is 1970 when IBKR does not
+    /// tell the time, so the quote counts as stale.
+    ///
+    /// # Errors
+    ///
+    /// Also when trading in the symbol is halted.
     pub fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError> {
-        self.require_reliable()?;
+        self.check_link()?;
         let contract = Contract::stock(symbol.as_str()).build();
         let subscription = self
             .inner()?
             .market_data(&contract)
             .snapshot()
             .subscribe()
-            .map_err(|e| BrokerError::Connection(format!("market data request failed: {e}")))?;
+            .map_err(|e| {
+                BrokerError::Connection(format!("market data request failed: {}", redacted(&e)))
+            })?;
 
         // A snapshot without an end marker is still usable when it has a price.
         let deadline = Instant::now() + QUOTE_TIMEOUT;
@@ -1099,6 +1216,7 @@ impl IbkrClient {
                 subscription.next_timeout(deadline.saturating_duration_since(Instant::now()))
             }),
         )?;
+        self.check_link()?;
 
         if let Some(best_quote) = best_quote_from_quote(&quote) {
             self.cache_best_quote(*symbol, best_quote)?;
@@ -1187,7 +1305,7 @@ impl OrderWire for LiveWire<'_> {
             .client
             .inner()?
             .cancel_order(self.order_id, "")
-            .map_err(|e| BrokerError::Connection(redact_ids(&e.to_string())))?;
+            .map_err(|e| BrokerError::Connection(redacted(&e)))?;
         self.notices.cancels.push(stream);
         Ok(())
     }
@@ -1220,6 +1338,11 @@ fn redact_ids(text: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The text of an `ibapi` error without account numbers.
+fn redacted(error: &ibapi::Error) -> String {
+    redact_ids(&error.to_string())
 }
 
 /// True when `ibapi` refused the order itself, so nothing went to the socket.
@@ -1413,6 +1536,8 @@ fn finished_order(
     );
     let status = match text {
         "Filled" => OrderState::Filled,
+        // The last fill can pass a cancel request on its way.
+        _ if total > 0.0 && filled >= total => OrderState::Filled,
         "Inactive" => OrderState::Rejected,
         // Also for executions without a completed record. The order is not open
         // any more, so what it filled is final, but its size is not known here.
@@ -1481,7 +1606,10 @@ fn wait_for_stream_end<S: TimedStream>(
 
 fn incomplete(what: &str, failure: Option<ibapi::Error>) -> BrokerError {
     match failure {
-        Some(e) => BrokerError::Connection(format!("the {what} answer is not complete: {e}")),
+        Some(e) => BrokerError::Connection(format!(
+            "the {what} answer is not complete: {}",
+            redacted(&e)
+        )),
         None => BrokerError::Connection(format!("the {what} answer is not complete: timeout")),
     }
 }
@@ -1531,11 +1659,11 @@ fn require_one_account<'a>(accounts: impl IntoIterator<Item = &'a str>) -> Resul
 
 /// Fold a complete position answer into broker positions.
 ///
-/// Symbols over 8 bytes, options and other currencies are skipped with a warning.
+/// Symbols over 8 bytes, options and other currencies are only named.
 fn positions_from_updates(
     updates: impl IntoIterator<Item = PositionUpdate>,
     account: Option<&str>,
-) -> Result<Vec<Position>, BrokerError> {
+) -> Result<IbkrPositions, BrokerError> {
     let mut complete = false;
     let mut held = Vec::new();
     for update in updates {
@@ -1556,24 +1684,33 @@ fn positions_from_updates(
     }
 
     let mut positions: Vec<Position> = Vec::with_capacity(held.len());
+    let mut left_out: Vec<(i32, String)> = Vec::new();
     for pos in &held {
-        let symbol_str = pos.contract.symbol.to_string();
-        if !is_usd_stock(&pos.contract) {
-            warn!(
-                "Skipping position '{symbol_str}': {} in {} is not a US-dollar stock",
-                pos.contract.security_type, pos.contract.currency
-            );
-            continue;
-        }
-        let Some(symbol) = Symbol::try_new(&symbol_str) else {
-            warn!("Skipping symbol '{symbol_str}' (> 8 bytes)");
-            continue;
-        };
         if !pos.position.is_finite() {
             return Err(BrokerError::NonFiniteValue {
                 field: "ibkr position.position",
                 value: pos.position,
             });
+        }
+        let contract = &pos.contract;
+        let symbol = Symbol::try_new(contract.symbol.as_str()).filter(|_| is_usd_stock(contract));
+        let Some(symbol) = symbol else {
+            let key = (
+                contract.contract_id,
+                format!(
+                    "{} ({} in {})",
+                    contract.symbol, contract.security_type, contract.currency
+                ),
+            );
+            // The last report of a position holds, here too.
+            left_out.retain(|known| *known != key);
+            if pos.position != 0.0 {
+                left_out.push(key);
+            }
+            continue;
+        };
+        if pos.position.fract() != 0.0 {
+            warn!("The position in {symbol} has a fraction of a share, which is left out");
         }
         let quantity = pos.position as i64;
         let avg_cost_cents = f64_cents_checked(pos.average_cost, "ibkr position.average_cost")?;
@@ -1590,12 +1727,19 @@ fn positions_from_updates(
             None => positions.push(position),
         }
     }
+    let left_out: Vec<String> = left_out.into_iter().map(|(_, name)| name).collect();
+    if !left_out.is_empty() {
+        warn!("Positions left out: {}", left_out.join(", "));
+    }
 
     // Demoted to debug in S7: the position count is a coarse
     // signal of account activity and shouldn't appear in
     // aggregated info-level logs.
     debug!("Fetched {} positions", positions.len());
-    Ok(positions)
+    Ok(IbkrPositions {
+        positions,
+        left_out,
+    })
 }
 
 /// Account values that every summary must hold.
@@ -1672,9 +1816,23 @@ fn quote_from_ticks(
     let mut bid = None;
     let mut ask = None;
     let mut last = None;
+    let mut last_trade = SystemTime::UNIX_EPOCH;
 
     for tick in ticks {
         match tick {
+            // 1 is a general halt, 2 a volatility pause.
+            TickTypes::Generic(tick) if tick.tick_type == TickType::Halted && tick.value > 0.0 => {
+                return Err(BrokerError::Other(format!("trading in {symbol} is halted")));
+            }
+            TickTypes::String(tick) if tick.tick_type == TickType::LastTimestamp => {
+                last_trade = tick
+                    .value
+                    .trim()
+                    .parse()
+                    .ok()
+                    .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+            }
             TickTypes::Price(price_tick) => match price_tick.tick_type {
                 TickType::Bid => bid = Some(price_tick.price),
                 TickType::Ask => ask = Some(price_tick.price),
@@ -1716,7 +1874,13 @@ fn quote_from_ticks(
         ask_cents,
         last_cents,
         volume: 0, // snapshot doesn't provide volume
-        timestamp: std::time::SystemTime::now(),
+        // A snapshot sends the bid and the ask only while they are live. The last
+        // price can be from the day before.
+        timestamp: if bid_cents > 0 || ask_cents > 0 {
+            SystemTime::now()
+        } else {
+            last_trade
+        },
     })
 }
 
@@ -1910,7 +2074,7 @@ mod tests {
     }
 
     #[test]
-    fn positions_convert_cost_and_value_and_skip_long_symbols() {
+    fn positions_convert_cost_and_value_and_name_long_symbols() {
         let held = |symbol: &str, position: f64, average_cost: f64| {
             PositionUpdate::Position(IbPosition {
                 contract: Contract::stock(symbol).build(),
@@ -1931,6 +2095,8 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(positions.left_out, ["TOOLONGSYM (STK in USD)"]);
+        let positions = positions.positions;
         assert_eq!(positions.len(), 1);
         let p = &positions[0];
         assert_eq!(p.symbol, aapl());

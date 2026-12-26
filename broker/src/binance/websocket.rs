@@ -133,6 +133,11 @@ impl BinanceWebSocket {
     /// and a `/ws/<listenKey>` URL. Phase 1 keeps authentication deliberately
     /// minimal and sends a simple subscription frame so tests and future mock
     /// servers can exercise the connection path without live credentials.
+    ///
+    /// # Errors
+    ///
+    /// Also when the stream closes, and when nothing arrives within the
+    /// heartbeat interval. The connection is then gone.
     pub async fn subscribe_user_data(&mut self) -> Result<(), Box<dyn Error>> {
         // Check heartbeat before processing
         if !self.check_heartbeat() {
@@ -155,15 +160,22 @@ impl BinanceWebSocket {
             .send(Message::Text(subscription.to_string().into()))
             .await?;
 
-        if let Some(message) = client.next().await
-            && let Some(event) = Self::parse_frame(message?)?
-        {
-            self.events.push(event);
-            // Update heartbeat on successful message processing
-            self.update_heartbeat();
-        }
-
-        Ok(())
+        // Without a limit, a dead connection would block here for ever.
+        let received = tokio::time::timeout(self.heartbeat_interval, client.next()).await;
+        let failure: Box<dyn Error> = match received {
+            Ok(Some(Ok(message))) if !message.is_close() => {
+                self.update_heartbeat();
+                self.events.extend(Self::parse_frame(message)?);
+                return Ok(());
+            }
+            Ok(Some(Err(e))) => e.into(),
+            Ok(_) => "The Binance WebSocket stream was closed".into(),
+            Err(_) => "Heartbeat timeout detected".into(),
+        };
+        self.client = None;
+        self.connected.store(false, Ordering::SeqCst);
+        self.state = ConnectionState::Disconnected;
+        Err(failure)
     }
 
     /// Close the WebSocket connection and reset connection state.
@@ -525,5 +537,56 @@ mod tests {
         );
         assert_eq!(ws.reconnect_attempts(), 0);
         assert_eq!(ws.state(), ConnectionState::Disconnected);
+    }
+
+    /// A local server that takes one connection and leaves it silent, or sends
+    /// `answer` and closes it.
+    async fn connected_to(answer: Option<Message>) -> BinanceWebSocket {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut server = tokio_tungstenite::accept_async(stream).await.unwrap();
+            server.next().await;
+            match answer {
+                Some(message) => drop(server.send(message).await),
+                None => std::future::pending().await,
+            }
+        });
+        let mut ws = BinanceWebSocket::new("key", "secret", true);
+        ws.endpoint_override = Some(format!("ws://127.0.0.1:{port}/ws"));
+        ws.connect().await.unwrap();
+        ws
+    }
+
+    #[tokio::test]
+    async fn an_event_is_buffered_and_keeps_the_connection() {
+        let mut ws = connected_to(Some(Message::Text(EXECUTION_REPORT.into()))).await;
+        ws.subscribe_user_data().await.unwrap();
+        assert_eq!(ws.events(), &[execution_report_event()]);
+        assert!(ws.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_is_an_error() {
+        let mut ws = connected_to(Some(Message::Close(None))).await;
+        let error = ws.subscribe_user_data().await.unwrap_err();
+        assert_eq!(error.to_string(), "The Binance WebSocket stream was closed");
+        assert_eq!(ws.state(), ConnectionState::Disconnected);
+        assert!(!ws.is_connected());
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_is_an_error_after_the_heartbeat_interval() {
+        let mut ws = connected_to(None).await;
+        ws.set_heartbeat_interval(Duration::from_millis(200));
+        let result = tokio::time::timeout(Duration::from_secs(10), ws.subscribe_user_data())
+            .await
+            .expect("a silent stream must not block");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Heartbeat timeout detected"
+        );
+        assert!(!ws.is_connected());
     }
 }

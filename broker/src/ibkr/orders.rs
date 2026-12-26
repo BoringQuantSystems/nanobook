@@ -207,6 +207,7 @@ pub(super) fn encode_ibkr_order(
     order: &BrokerOrder,
     best_quote: Option<&BestQuote>,
 ) -> Result<Order, BrokerError> {
+    order.require_positive()?;
     let ib_action = match order.side {
         BrokerSide::Buy => IbAction::Buy,
         BrokerSide::Sell => IbAction::Sell,
@@ -290,6 +291,16 @@ pub fn reconcile_filled_order(order_id: i32, rejection_reason: &str) -> Result<b
     Ok(is_filled)
 }
 
+fn fill_outcome(filled: i64, size: i64) -> OrderOutcome {
+    if filled <= 0 {
+        OrderOutcome::Failed
+    } else if filled < size {
+        OrderOutcome::PartialFill
+    } else {
+        OrderOutcome::Filled
+    }
+}
+
 /// Reconcile partial fill after disconnect using ground truth from positions.
 ///
 /// This function is called after a reconnect to detect partial fills that occurred
@@ -306,7 +317,8 @@ pub fn reconcile_filled_order(order_id: i32, rejection_reason: &str) -> Result<b
 ///    take the change on the order's side: shares filled since the order began
 /// 4. If that exceeds the pre-disconnect filled quantity, a partial fill occurred
 ///    during disconnect
-/// 5. Update order state to PartialFill with the reconciled quantity
+/// 5. Report the reconciled quantity: `Filled` when it reaches the order size,
+///    `PartialFill` for less, `Failed` for nothing
 ///
 /// # Important: No Double-Submit
 ///
@@ -336,7 +348,7 @@ pub fn reconcile_filled_order(order_id: i32, rejection_reason: &str) -> Result<b
 ///
 /// Logs reconciliation events at info level:
 /// - "AUDIT: Reconciling order {id} after disconnect - symbol={symbol}, pre_disconnect_filled={pre}, expected_total={total}"
-/// - "AUDIT: Order {id} reconciled as PARTIAL_FILL (filled={filled}, remainder={remainder}) - remainder NOT resubmitted"
+/// - "AUDIT: Order {id} reconciled with new fills (filled={filled}, remainder={remainder}) - remainder NOT resubmitted"
 /// - "AUDIT: Order {id} no additional fills detected during disconnect (filled={filled})"
 /// - "AUDIT: Order {id} position not found after disconnect - manual review required"
 ///
@@ -399,7 +411,7 @@ pub fn reconcile_partial_fill(
                 let remainder = expected_total - reconciled_filled;
 
                 info!(
-                    "AUDIT: Order {} reconciled as PARTIAL_FILL (filled={}, remainder={}) - remainder NOT resubmitted",
+                    "AUDIT: Order {} reconciled with new fills (filled={}, remainder={}) - remainder NOT resubmitted",
                     order_id, reconciled_filled, remainder
                 );
 
@@ -409,7 +421,7 @@ pub fn reconcile_partial_fill(
                     filled_shares: reconciled_filled,
                     avg_fill_price: 0.0, // Would need to query execution history for accurate price
                     commission: 0.0,     // Would need to query execution history
-                    status: OrderOutcome::PartialFill,
+                    status: fill_outcome(reconciled_filled, expected_total),
                 })
             } else if signed_current_qty == pre_disconnect_filled {
                 // No additional fills during disconnect
@@ -424,11 +436,7 @@ pub fn reconcile_partial_fill(
                     filled_shares: pre_disconnect_filled,
                     avg_fill_price: 0.0,
                     commission: 0.0,
-                    status: if pre_disconnect_filled > 0 {
-                        OrderOutcome::PartialFill
-                    } else {
-                        OrderOutcome::Failed
-                    },
+                    status: fill_outcome(pre_disconnect_filled, expected_total),
                 })
             } else {
                 // Position decreased - unexpected, manual review required
@@ -443,7 +451,7 @@ pub fn reconcile_partial_fill(
                     filled_shares: pre_disconnect_filled,
                     avg_fill_price: 0.0,
                     commission: 0.0,
-                    status: OrderOutcome::PartialFill,
+                    status: fill_outcome(pre_disconnect_filled, expected_total),
                 })
             }
         }
@@ -460,11 +468,7 @@ pub fn reconcile_partial_fill(
                 filled_shares: pre_disconnect_filled,
                 avg_fill_price: 0.0,
                 commission: 0.0,
-                status: if pre_disconnect_filled > 0 {
-                    OrderOutcome::PartialFill
-                } else {
-                    OrderOutcome::Failed
-                },
+                status: fill_outcome(pre_disconnect_filled, expected_total),
             })
         }
     }
@@ -847,7 +851,7 @@ mod tests {
         let result =
             reconcile_partial_fill(1, symbol, 0, 100, 0, &position(-75), BrokerSide::Buy).unwrap();
         assert_eq!(result.filled_shares, 0);
-        assert_eq!(result.status, OrderOutcome::PartialFill);
+        assert_eq!(result.status, OrderOutcome::Failed);
     }
 
     #[test]
@@ -882,7 +886,7 @@ mod tests {
         // A short of 30 covered by a buy of 30 (flat): 30 filled.
         let result = reconcile_partial_fill(1, symbol, 0, 30, -30, &[], BrokerSide::Buy).unwrap();
         assert_eq!(result.filled_shares, 30);
-        assert_eq!(result.status, OrderOutcome::PartialFill);
+        assert_eq!(result.status, OrderOutcome::Filled);
     }
 
     #[test]

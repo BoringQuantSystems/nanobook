@@ -533,6 +533,7 @@ impl nanobook_broker::ibkr::client::IbkrClient
 pub fn nanobook_broker::ibkr::client::IbkrClient::account_id(&self) -> core::option::Option<&str>
 pub fn nanobook_broker::ibkr::client::IbkrClient::account_summary(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::ibkr::client::IbkrOpenOrder>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::all_positions(&self) -> core::result::Result<nanobook_broker::ibkr::client::IbkrPositions, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cache_order(&self, i32, nanobook::types::Symbol, i64, alloc::string::String) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cached_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::ibkr::client::CachedOrder>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cancel_order(&self, i32) -> core::result::Result<(), nanobook_broker::error::BrokerError>
@@ -582,6 +583,20 @@ impl core::marker::Unpin for nanobook_broker::ibkr::client::IbkrOpenOrder
 impl core::marker::UnsafeUnpin for nanobook_broker::ibkr::client::IbkrOpenOrder
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::IbkrOpenOrder
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::IbkrOpenOrder
+pub struct nanobook_broker::ibkr::client::IbkrPositions
+pub nanobook_broker::ibkr::client::IbkrPositions::left_out: alloc::vec::Vec<alloc::string::String>
+pub nanobook_broker::ibkr::client::IbkrPositions::positions: alloc::vec::Vec<nanobook_broker::Position>
+impl core::clone::Clone for nanobook_broker::ibkr::client::IbkrPositions
+pub fn nanobook_broker::ibkr::client::IbkrPositions::clone(&self) -> nanobook_broker::ibkr::client::IbkrPositions
+impl core::fmt::Debug for nanobook_broker::ibkr::client::IbkrPositions
+pub fn nanobook_broker::ibkr::client::IbkrPositions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Send for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Sync for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Unpin for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::UnsafeUnpin for nanobook_broker::ibkr::client::IbkrPositions
+impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::IbkrPositions
+impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::IbkrPositions
 pub struct nanobook_broker::ibkr::client::OrderCallbackKey
 pub nanobook_broker::ibkr::client::OrderCallbackKey::filled_quantity: i64
 pub nanobook_broker::ibkr::client::OrderCallbackKey::order_id: i32

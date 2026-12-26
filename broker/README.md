@@ -34,9 +34,18 @@ Limits of the adapters:
 
 - IBKR: US stocks in US dollars, whole shares. `open_orders` shows the orders of your
   own client id; `IbkrClient::all_open_orders` shows those of the whole account.
+  `positions` leaves out options, other currencies and symbols of more than 8
+  characters; `IbkrClient::all_positions` names them. A fraction of a share is cut off,
+  with a warning in the log.
+- The price of an IBKR quote without a live bid or ask is that of the last trade, and
+  its `timestamp` is the time of that trade. Check `Quote::is_stale` before you use it.
+  `mid_price` and `prices` return no time, so do not use them for an order.
 - Binance: spot market and limit orders. An order quantity is a whole number of coins,
   while a position is in units of 0.00000001 coin. Prices have two decimals. Equity
-  counts the quote asset only, not the coins that you hold. No stop orders.
+  counts the quote asset only, not the coins that you hold. No stop orders. An asset
+  with a name of more than 8 characters makes `positions` an error.
+- The Binance websocket client is a small building block, not a complete order feed:
+  it reads one message for each call and does not log in to the account.
 
 ## What is not fully tested
 
@@ -50,7 +59,7 @@ yourself with a paper account.
   documentation of the exchange. It was not run against Binance, and not against its
   test network.
 - Not covered at all: real network failures, the daily restart of the gateway, limits
-  on market data, trading halts, order types that a venue refuses, and the behaviour of
+  on market data, the prices during a trading halt, order types that a venue refuses, and the behaviour of
   one account that several programs use at the same time.
 
 ## Credential handling
