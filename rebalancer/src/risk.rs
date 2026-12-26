@@ -272,10 +272,10 @@ mod tests {
 
         let cash = funding_check(&orders, &account(10_000_000), AccountType::Cash, &held);
         assert_eq!(cash.status, RiskStatus::Fail);
-        assert!(cash.detail.contains("short"), "{}", cash.detail);
+        assert!(cash.detail.contains("short"));
         // 40 shares close and free the money for the 40 that open, minus one cent.
         let margin = funding_check(&orders, &poor, AccountType::Margin, &held);
-        assert_eq!(margin.status, RiskStatus::Fail, "{}", margin.detail);
+        assert_eq!(margin.status, RiskStatus::Fail);
     }
 
     #[test]

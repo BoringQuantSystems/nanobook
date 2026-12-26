@@ -129,14 +129,10 @@ impl BinanceClient {
     /// key is a throwaway value.
     #[cfg(test)]
     pub(super) fn with_base_url(base_url: &str) -> Self {
-        let throwaway = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
         Self {
             client: http_client(Client::builder().no_proxy()),
             api_key: "key".to_string(),
-            secret_key: throwaway.to_string(),
+            secret_key: throwaway_key(),
             base_url: base_url.to_string(),
         }
     }
@@ -436,6 +432,16 @@ fn current_timestamp_ms() -> Result<u64, BrokerError> {
         .map_err(|e| BrokerError::Connection(format!("system clock error: {e}")))
 }
 
+/// A secret key for tests that is different each time.
+#[cfg(test)]
+fn throwaway_key() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,7 +510,7 @@ mod tests {
     fn an_address_without_encryption_gets_no_request() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
-        let mut client = BinanceClient::new("key", "unused", true);
+        let mut client = BinanceClient::new("key", &throwaway_key(), true);
         client.base_url = format!("http://{}", server.local_addr().unwrap());
 
         assert!(matches!(
