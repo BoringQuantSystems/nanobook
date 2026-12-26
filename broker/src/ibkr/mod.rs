@@ -74,9 +74,12 @@ impl IbkrBroker {
     }
 
     /// Trade and read only `account`. See [`IbkrClient::with_account`].
+    ///
+    /// Also applies to a connection that is already open.
     #[must_use]
     pub fn with_account(mut self, account: &str) -> Self {
         self.account = Some(account.to_string());
+        self.client = self.client.map(|client| client.with_account(account));
         self
     }
 
@@ -212,7 +215,7 @@ fn diff_orders(
 ) -> Result<DiscrepancyReport, BrokerError> {
     let mut discrepancies = Vec::new();
     for broker_order in open_orders {
-        match lookup(broker_order.id.0 as i32)? {
+        match lookup(ibkr_order_id(broker_order.id)?)? {
             Some(cached) => {
                 let local_status = orders::map_ibkr_order_status(&cached.status);
                 if local_status != broker_order.status {
@@ -257,9 +260,18 @@ fn diff_orders(
 }
 
 /// IBKR order ids are 32-bit. A cut-off id would address another order.
+///
+/// Client 0 sees orders from TWS with negative ids, stored as `id as u64`.
 fn ibkr_order_id(id: OrderId) -> Result<i32, BrokerError> {
-    i32::try_from(id.0)
-        .map_err(|_| BrokerError::Order(format!("order id {} is not an IBKR order id", id.0)))
+    let narrow = id.0 as i32;
+    if narrow as u64 == id.0 {
+        Ok(narrow)
+    } else {
+        Err(BrokerError::Order(format!(
+            "order id {} is not an IBKR order id",
+            id.0
+        )))
+    }
 }
 
 impl Broker for IbkrBroker {
@@ -453,6 +465,7 @@ mod tests {
     #[test]
     fn an_order_id_over_32_bits_is_refused() {
         assert_eq!(ibkr_order_id(OrderId(7)).unwrap(), 7);
+        assert_eq!(ibkr_order_id(OrderId(-1_i32 as u64)).unwrap(), -1);
         assert!(ibkr_order_id(OrderId((1 << 32) + 7)).is_err());
     }
 

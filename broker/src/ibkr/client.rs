@@ -15,7 +15,7 @@
 //! refuses new orders until [`IbkrClient::reconnect`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -192,6 +192,9 @@ pub struct IbkrClient {
     /// Set when reports may be missing. Only a reconnect clears it.
     unreliable: AtomicBool,
     sent: Mutex<HashMap<i32, SentOrder>>,
+    /// Highest order id in any report, from any client. IBKR wants the id of a
+    /// new order above all of them.
+    highest_order_id: AtomicI32,
     best_quotes: Mutex<HashMap<Symbol, BestQuote>>,
     order_cache: Mutex<HashMap<i32, CachedOrder>>,
     /// Deduplication cache for order-status callbacks to handle TWS duplicates.
@@ -227,6 +230,7 @@ impl IbkrClient {
             account: None,
             unreliable: AtomicBool::new(false),
             sent: Mutex::new(HashMap::new()),
+            highest_order_id: AtomicI32::new(0),
             best_quotes: Mutex::new(HashMap::new()),
             order_cache: Mutex::new(HashMap::new()),
             callback_cache: Mutex::new(HashMap::new()),
@@ -559,7 +563,11 @@ impl IbkrClient {
         }
         let contract = Contract::stock(symbol.as_str()).build();
         // The local counter starts at the id that TWS gave at the handshake.
-        let order_id = self.inner()?.next_order_id();
+        let order_id = new_order_id(
+            self.inner()?.next_order_id(),
+            self.highest_order_id.load(Ordering::SeqCst),
+        )?;
+        self.highest_order_id.store(order_id, Ordering::SeqCst);
         info!(
             "Submitting: {:?} {} {} {} @ {:?} (id={order_id})",
             ib_order.action,
@@ -664,6 +672,12 @@ impl IbkrClient {
 
     /// Apply one report to the orders sent with `submit_order`.
     fn note(&self, update: &OrderUpdate) -> Result<(), BrokerError> {
+        let seen = match update {
+            OrderUpdate::OpenOrder(data) => data.order_id,
+            OrderUpdate::OrderStatus(status) => status.order_id,
+            _ => 0,
+        };
+        self.highest_order_id.fetch_max(seen, Ordering::SeqCst);
         if let OrderUpdate::Message(notice) = update {
             if is_connection_lost(notice.code) {
                 warn!("AUDIT: IBKR notice {}: {}", notice.code, notice.message);
@@ -680,7 +694,13 @@ impl IbkrClient {
             self.update_cached_order_status(status.order_id, status.status.clone())?;
         }
         for (id, order) in self.lock_sent()?.iter_mut() {
-            if order_id.is_none_or(|event_id| event_id == *id) {
+            let concerns = match order_id {
+                Some(event_id) => event_id == *id,
+                // A commission names no order. A finished order that has all of
+                // its commissions does not collect those of the others.
+                None => order.tracker.end().is_none() || !order.tracker.is_settled(),
+            };
+            if concerns {
                 order.tracker.apply(&event);
             }
         }
@@ -903,7 +923,7 @@ impl IbkrClient {
             book.apply(&update)?;
         }
         self.require_reliable()?;
-        Ok(book.into_open_orders(self.account.as_deref()))
+        book.into_open_orders(self.account.as_deref())
     }
 
     /// Look up an order by the client order id that was sent with it.
@@ -920,25 +940,39 @@ impl IbkrClient {
         symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
-        let matches =
-            |status: &BrokerOrderStatus| status.client_order_id.as_deref() == Some(client_order_id);
+        let find_open = || -> Result<Option<BrokerOrderStatus>, BrokerError> {
+            Ok(self
+                .all_open_orders()?
+                .into_iter()
+                .map(|order| order.status)
+                .find(|status| {
+                    status.client_order_id.as_deref() == Some(client_order_id)
+                        && status.symbol == Some(*symbol)
+                }))
+        };
         // Open orders go first. An order that ends in between shows up in the
         // executions or in the completed orders, which are read later.
-        if let Some(open) = self
-            .all_open_orders()?
-            .into_iter()
-            .map(|order| order.status)
-            .find(|status| matches(status))
-        {
+        if let Some(open) = find_open()? {
             return Ok(Some(open));
         }
 
-        let updates = self.lock_updates()?;
-        let updates = updates.as_ref().ok_or_else(not_connected)?;
-        let fills = self.executions_of(updates, client_order_id)?;
-        let completed = self.completed_order(client_order_id)?;
-        self.pump(updates)?;
-        self.require_reliable()?;
+        let (fills, completed) = {
+            let updates = self.lock_updates()?;
+            let updates = updates.as_ref().ok_or_else(not_connected)?;
+            let fills = self.executions_of(updates, symbol, client_order_id)?;
+            let completed = self.completed_order(symbol, client_order_id)?;
+            self.pump(updates)?;
+            self.require_reliable()?;
+            (fills, completed)
+        };
+        // Fills without a completed record can belong to an order that reached
+        // IBKR after the first look at the open orders. It may still be live.
+        if completed.is_none()
+            && fills.filled() > 0.0
+            && let Some(open) = find_open()?
+        {
+            return Ok(Some(open));
+        }
         Ok(finished_order(symbol, client_order_id, &fills, completed))
     }
 
@@ -946,6 +980,7 @@ impl IbkrClient {
     fn executions_of(
         &self,
         updates: &Subscription<OrderUpdate>,
+        symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<OrderTracker, BrokerError> {
         self.pump(updates)?;
@@ -965,6 +1000,7 @@ impl IbkrClient {
             self.note(&update)?;
             if let OrderUpdate::ExecutionData(data) = &update
                 && data.execution.order_reference == client_order_id
+                && data.contract.symbol.to_string() == symbol.as_str()
             {
                 fills.apply(&OrderEvent::Execution {
                     id: data.execution.execution_id.clone(),
@@ -976,7 +1012,12 @@ impl IbkrClient {
         Ok(fills)
     }
 
-    fn completed_order(&self, client_order_id: &str) -> Result<Option<OrderData>, BrokerError> {
+    /// Completed orders come from every account of the login.
+    fn completed_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<OrderData>, BrokerError> {
         let subscription = self.inner()?.completed_orders(false).map_err(|e| {
             BrokerError::Connection(format!("failed to request completed orders: {e}"))
         })?;
@@ -984,12 +1025,18 @@ impl IbkrClient {
         wait_for_stream_end(&subscription, QUERY_TIMEOUT, "completed orders", |update| {
             if let ibapi::orders::Orders::OrderData(data) = update
                 && data.order.order_ref == client_order_id
+                && data.contract.symbol.to_string() == symbol.as_str()
+                && self.is_our_account(&data.order.account)
             {
                 found = Some(data);
             }
         })
         .inspect_err(|_| self.mark_unreliable())?;
         Ok(found)
+    }
+
+    fn is_our_account(&self, account: &str) -> bool {
+        is_account(self.account.as_deref(), account)
     }
 
     /// Fetch account summary (equity, cash, buying power).
@@ -1243,33 +1290,51 @@ impl OpenOrderBook {
         Ok(())
     }
 
-    fn into_open_orders(self, account: Option<&str>) -> Vec<IbkrOpenOrder> {
+    /// # Errors
+    ///
+    /// Returns an error when the newest report of an order cannot be read: the
+    /// older one could hide that the order is live.
+    fn into_open_orders(self, account: Option<&str>) -> Result<Vec<IbkrOpenOrder>, BrokerError> {
         let Self { orders, statuses } = self;
-        let mut open: Vec<_> = orders
-            .into_iter()
-            .filter_map(|(key, mut order)| {
-                if let Some(latest) = statuses.get(&key)
-                    && let Ok(parts) = broker_order_status_from_ibkr_parts(
+        let mut open = Vec::new();
+        for (key, mut order) in orders {
+            if !is_account(account, &order.account) {
+                continue;
+            }
+            let latest = statuses.get(&key);
+            if let Some(latest) = latest {
+                order.status = BrokerOrderStatus {
+                    symbol: order.status.symbol,
+                    client_order_id: order.status.client_order_id.take(),
+                    ..broker_order_status_from_ibkr_parts(
                         latest.order_id,
                         &latest.status,
                         latest.filled,
                         latest.remaining,
                         latest.average_fill_price,
-                    )
-                {
-                    order.status = BrokerOrderStatus {
-                        symbol: order.status.symbol,
-                        client_order_id: order.status.client_order_id.take(),
-                        ..parts
-                    };
-                }
-                let ours = account.is_none_or(|a| order.account.is_empty() || order.account == a);
-                (ours && may_be_live(&order.status, statuses.get(&key))).then_some(order)
-            })
-            .collect();
+                    )?
+                };
+            }
+            if may_be_live(&order.status, latest) {
+                open.push(order);
+            }
+        }
         open.sort_by_key(|order| (order.client_id, order.status.id.0, order.perm_id));
-        open
+        Ok(open)
     }
+}
+
+/// True for a report of `wanted`. A report without an account counts too.
+fn is_account(wanted: Option<&str>, reported: &str) -> bool {
+    wanted.is_none_or(|wanted| reported.is_empty() || reported == wanted)
+}
+
+/// Id for a new order: the local counter, or one above every id in a report.
+fn new_order_id(counter: i32, highest_seen: i32) -> Result<i32, BrokerError> {
+    highest_seen
+        .checked_add(1)
+        .map(|above| above.max(counter))
+        .ok_or_else(|| BrokerError::Order("there is no free IBKR order id left".into()))
 }
 
 /// An `Inactive` order can come back to life, so it counts as open.

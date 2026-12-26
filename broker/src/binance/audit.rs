@@ -1,7 +1,7 @@
 //! Audit log integration for Binance idempotency tracking.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use chrono::Utc;
@@ -150,7 +150,21 @@ fn write_audit_event(path: &Path, event: &AuditEvent) {
 fn append_event(path: &Path, event: &AuditEvent) -> std::io::Result<()> {
     let mut line = serde_json::to_string(event)?;
     line.push('\n');
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    // A write that failed halfway leaves a line without an end. Close it, or
+    // this record joins it and nobody can read either.
+    if file.metadata()?.len() > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
     file.write_all(line.as_bytes())?;
     file.sync_data()
 }
@@ -194,6 +208,20 @@ pub fn check_audit_log_for_sequence(path: &Path, sequence: u64) -> Result<bool, 
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_record_after_a_torn_line_can_be_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::fs::write(&path, r#"{"event_type"#).unwrap();
+
+        log_order_intent(&path, Symbol::new("BTC"), 7, "cid-7").unwrap();
+        log_order_intent(&path, Symbol::new("BTC"), 8, "cid-8").unwrap();
+
+        assert!(check_audit_log_for_sequence(&path, 7).unwrap());
+        assert!(check_audit_log_for_sequence(&path, 8).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+    }
 
     #[test]
     fn test_check_audit_log_for_sequence() {

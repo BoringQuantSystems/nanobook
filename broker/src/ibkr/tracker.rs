@@ -107,6 +107,8 @@ pub(super) struct OrderTracker {
     status_avg_price: f64,
     /// Fills by execution id without the correction number.
     fills: HashMap<String, Fill>,
+    /// The broker corrected an execution, so the filled quantity can go down.
+    corrected: bool,
     commissions: HashMap<String, f64>,
     rejected: Option<Rejection>,
     cancel_confirmed: bool,
@@ -152,6 +154,7 @@ impl OrderTracker {
             status_filled: 0.0,
             status_avg_price: 0.0,
             fills: HashMap::new(),
+            corrected: false,
             commissions: HashMap::new(),
             rejected: None,
             cancel_confirmed: false,
@@ -176,8 +179,9 @@ impl OrderTracker {
                     }
                     self.status = Some(status.clone());
                 }
-                // The filled quantity is cumulative and never goes down.
-                if filled.is_finite() && *filled >= self.status_filled {
+                // The filled quantity is cumulative. It goes down only when the
+                // broker corrects an execution.
+                if filled.is_finite() && (self.corrected || *filled >= self.status_filled) {
                     self.status_filled = *filled;
                     if avg_price.is_finite() && *avg_price > 0.0 {
                         self.status_avg_price = *avg_price;
@@ -191,7 +195,8 @@ impl OrderTracker {
                     .get(base)
                     .is_none_or(|known| revision >= split_execution_id(&known.id).1);
                 if newer && shares.is_finite() && price.is_finite() {
-                    self.fills.insert(
+                    let status_has_all = self.status_filled + QTY_EPS >= self.executed();
+                    let earlier = self.fills.insert(
                         base.to_string(),
                         Fill {
                             id: id.clone(),
@@ -199,6 +204,17 @@ impl OrderTracker {
                             price: *price,
                         },
                     );
+                    if let Some(earlier) = earlier
+                        && (earlier.shares != *shares || earlier.price != *price)
+                    {
+                        self.corrected = true;
+                        // The last status still counts the first version.
+                        if status_has_all {
+                            self.status_filled =
+                                (self.status_filled + shares - earlier.shares).max(0.0);
+                            self.status_avg_price = 0.0;
+                        }
+                    }
                 }
             }
             OrderEvent::Commission {
@@ -296,7 +312,7 @@ impl OrderTracker {
     }
 
     /// True when every filled share has an execution and a commission report.
-    fn is_settled(&self) -> bool {
+    pub(super) fn is_settled(&self) -> bool {
         self.executed() + QTY_EPS >= self.status_filled
             && self
                 .fills
@@ -913,6 +929,32 @@ mod tests {
                 price: 10.0,
             });
         }
+        assert_eq!(t.filled(), 35.0);
+    }
+
+    #[test]
+    fn a_correction_also_lowers_what_the_status_reported() {
+        let status = |status: &str, filled: f64| OrderEvent::Status {
+            status: status.into(),
+            filled,
+            avg_price: 10.0,
+        };
+        let execution = |id: &str, shares: f64, price: f64| OrderEvent::Execution {
+            id: id.into(),
+            shares,
+            price,
+        };
+        let mut t = OrderTracker::new(100.0);
+        t.apply(&execution("a.1.01", 40.0, 10.0));
+        t.apply(&status("Submitted", 40.0));
+        t.apply(&execution("a.1.02", 35.0, 11.0));
+        assert_eq!((t.filled(), t.avg_price()), (35.0, 11.0));
+
+        t.apply(&status("Cancelled", 35.0));
+        assert_eq!(t.filled(), 35.0);
+        assert_eq!(t.end(), Some(OrderEnd::Cancelled));
+        // A repeat of the first version changes nothing.
+        t.apply(&execution("a.1.01", 40.0, 10.0));
         assert_eq!(t.filled(), 35.0);
     }
 

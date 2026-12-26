@@ -118,8 +118,8 @@ pub struct MockBroker {
     cash_cents: i64,
     next_order_id: AtomicU64,
     submitted_orders: Mutex<Vec<RecordedOrder>>,
-    open_orders: Mutex<Vec<(OrderId, Symbol, Option<ClientOrderId>)>>,
-    /// Orders ended by `cancel_order`, for `find_order`.
+    open_orders: Mutex<Vec<(OrderId, RecordedOrder)>>,
+    /// Orders taken off the open rows by `cancel_order`, for `find_order`.
     cancelled_orders: Mutex<Vec<BrokerOrderStatus>>,
     /// When set, `open_orders` returns these rows instead of `fill_mode`.
     open_order_statuses: Mutex<Option<Vec<BrokerOrderStatus>>>,
@@ -146,8 +146,8 @@ impl MockBroker {
 
     /// Make `open_orders` return `orders`.
     ///
-    /// `FillMode` builds every row from 100 shares. Call this when the
-    /// caller needs an explicit filled quantity and remaining quantity.
+    /// Without this, each row has the quantity of its order and the state of
+    /// `FillMode`. Call this for other quantities.
     pub fn set_open_order_statuses(&self, orders: Vec<BrokerOrderStatus>) {
         *self
             .open_order_statuses
@@ -155,12 +155,12 @@ impl MockBroker {
             .expect("open_order_statuses mutex poisoned") = Some(orders);
     }
 
-    fn fill_status(&self) -> (OrderState, u64, u64) {
+    fn fill_status(&self, quantity: u64) -> (OrderState, u64, u64) {
         match &self.fill_mode {
-            FillMode::ImmediateFull => (OrderState::Filled, 100, 0),
+            FillMode::ImmediateFull => (OrderState::Filled, quantity, 0),
             FillMode::ImmediatePartial(frac) => {
-                let filled = (100.0 * frac) as u64;
-                (OrderState::PartiallyFilled, filled, 100 - filled)
+                let filled = ((quantity as f64 * frac) as u64).min(quantity);
+                (OrderState::PartiallyFilled, filled, quantity - filled)
             }
             FillMode::Reject => (OrderState::Rejected, 0, 0),
         }
@@ -208,16 +208,17 @@ impl Broker for MockBroker {
         }
 
         // Record the order
+        let record = RecordedOrder {
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            order_type: format!("{:?}", order.order_type),
+            client_order_id: order.client_order_id.clone(),
+        };
         self.submitted_orders
             .lock()
             .expect("submitted_orders mutex poisoned")
-            .push(RecordedOrder {
-                symbol: order.symbol,
-                side: order.side,
-                quantity: order.quantity,
-                order_type: format!("{:?}", order.order_type),
-                client_order_id: order.client_order_id.clone(),
-            });
+            .push(record.clone());
 
         match &self.fill_mode {
             FillMode::Reject => Err(BrokerError::Order("mock: order rejected".into())),
@@ -227,7 +228,7 @@ impl Broker for MockBroker {
                 self.open_orders
                     .lock()
                     .expect("open_orders mutex poisoned")
-                    .push((id, order.symbol, order.client_order_id.clone()));
+                    .push((id, record));
                 Ok(id)
             }
         }
@@ -238,7 +239,15 @@ impl Broker for MockBroker {
             return Err(BrokerError::NotConnected);
         }
 
-        let (status, filled, remaining) = self.fill_status();
+        // An order that this mock never took counts as one of 100 shares.
+        let quantity = self
+            .open_orders
+            .lock()
+            .expect("open_orders mutex poisoned")
+            .iter()
+            .find(|(open, _)| *open == id)
+            .map_or(100, |(_, order)| order.quantity);
+        let (status, filled, remaining) = self.fill_status(quantity);
 
         Ok(BrokerOrderStatus {
             id,
@@ -266,18 +275,23 @@ impl Broker for MockBroker {
         }
 
         let open_ids = self.open_orders.lock().expect("open_orders mutex poisoned");
-        let (status, filled, remaining) = self.fill_status();
 
         Ok(open_ids
             .iter()
-            .map(|(id, symbol, client_order_id)| BrokerOrderStatus {
-                id: *id,
-                symbol: Some(*symbol),
-                status,
-                filled_quantity: filled,
-                remaining_quantity: remaining,
-                avg_fill_price_cents: 0,
-                client_order_id: client_order_id.as_ref().map(|id| id.as_str().to_string()),
+            .map(|(id, order)| {
+                let (status, filled, remaining) = self.fill_status(order.quantity);
+                BrokerOrderStatus {
+                    id: *id,
+                    symbol: Some(order.symbol),
+                    status,
+                    filled_quantity: filled,
+                    remaining_quantity: remaining,
+                    avg_fill_price_cents: 0,
+                    client_order_id: order
+                        .client_order_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_string()),
+                }
             })
             .collect())
     }
@@ -286,20 +300,21 @@ impl Broker for MockBroker {
         if !self.connected {
             return Err(BrokerError::NotConnected);
         }
-        if let Some(order) = self.open_orders()?.into_iter().find(|order| order.id == id) {
+        if let Some(mut order) = self.open_orders()?.into_iter().find(|order| order.id == id) {
+            // A cancel does not change an order that has ended already.
+            if order.is_live() {
+                order.status = OrderState::Cancelled;
+            }
             self.cancelled_orders
                 .lock()
                 .expect("cancelled_orders mutex poisoned")
-                .push(BrokerOrderStatus {
-                    status: OrderState::Cancelled,
-                    ..order
-                });
+                .push(order);
         }
         // Remove from open orders list
         self.open_orders
             .lock()
             .expect("open_orders mutex poisoned")
-            .retain(|(oid, _, _)| *oid != id);
+            .retain(|(oid, _)| *oid != id);
         // Rows set by `set_open_order_statuses` are open orders too.
         if let Some(rows) = self
             .open_order_statuses

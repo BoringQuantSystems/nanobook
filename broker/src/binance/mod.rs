@@ -7,9 +7,9 @@ pub mod client;
 pub mod types;
 pub mod websocket;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -86,6 +86,23 @@ fn whole_quantities(orig: &str, executed: &str) -> Result<(u64, u64), BrokerErro
     Ok((executed as u64, (remaining - 1e-9).ceil().max(0.0) as u64))
 }
 
+/// Refuse a final status whose filled part is not a whole number.
+///
+/// Rounding would report a finished order with less than it really filled.
+fn require_whole_fill(state: OrderState, executed: &str) -> Result<(), BrokerError> {
+    let filled = parse_f64(executed, "binance order.executedQty")?;
+    let is_live = matches!(
+        state,
+        OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
+    );
+    if !is_live && filled.fract() != 0.0 {
+        return Err(BrokerError::Other(format!(
+            "the order ended with {filled} units filled, and this adapter counts whole units only"
+        )));
+    }
+    Ok(())
+}
+
 fn client_id_of(raw: &str) -> Option<String> {
     (!raw.is_empty()).then(|| raw.to_string())
 }
@@ -129,6 +146,11 @@ pub struct BinanceBroker {
     /// Client order ids of every order that was sent, confirmed or not.
     #[zeroize(skip)]
     sent_client_order_ids: Mutex<HashSet<String>>,
+    /// Trading pairs in which each order id was sent or seen. Binance numbers
+    /// the orders of each pair separately, so two pairs can share an id. A poll
+    /// replaces the order cache, but never removes a pair from this map.
+    #[zeroize(skip)]
+    pairs_by_id: Mutex<HashMap<OrderId, BTreeSet<String>>>,
     /// Last account-state REST poll timestamp. Enforces the 5-second fallback poll cadence.
     #[zeroize(skip)]
     last_account_poll: Mutex<Option<SystemTime>>,
@@ -164,6 +186,7 @@ impl BinanceBroker {
             quote_asset: "USDT".to_string(),
             order_cache: Mutex::new(BinanceOrderCache::new()),
             sent_client_order_ids: Mutex::new(HashSet::new()),
+            pairs_by_id: Mutex::new(HashMap::new()),
             last_account_poll: Mutex::new(None),
             last_orders_poll: Mutex::new(None),
             position_cache: Mutex::new(Vec::new()),
@@ -290,30 +313,69 @@ impl BinanceBroker {
         Symbol::try_new(pair.strip_suffix(&self.quote_asset)?)
     }
 
+    fn note_pair(&self, id: OrderId, pair: &str) {
+        // The map stays usable after a panic in another thread.
+        self.pairs_by_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id)
+            .or_default()
+            .insert(pair.to_string());
+    }
+
     /// Trading pair of an order. Binance needs it with every order id.
     ///
-    /// Reads the open orders when this handle did not send the order.
+    /// Reads the open orders when this handle never saw the order. An id that
+    /// exists in more than one pair is refused: a guess could cancel the wrong
+    /// order.
     fn pair_of(&self, id: OrderId) -> Result<String, BrokerError> {
+        let mut pairs = self
+            .pairs_by_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
         if let Some(cached) = self.get_cached_order(id) {
-            return Ok(self.to_binance_symbol(&cached.symbol));
+            pairs.insert(self.to_binance_symbol(&cached.symbol));
         }
-        let client = self.client.as_ref().ok_or_else(|| {
-            BrokerError::Order(format!(
-                "the symbol of order {} is unknown and the broker is not connected",
-                id.0
-            ))
-        })?;
-        client
-            .open_orders()?
-            .into_iter()
-            .find(|order| order.order_id == id.0)
-            .map(|order| order.symbol)
-            .ok_or_else(|| {
+        if pairs.is_empty() {
+            let client = self.client.as_ref().ok_or_else(|| {
                 BrokerError::Order(format!(
-                    "order {} is not open at Binance and was not sent by this handle",
+                    "the symbol of order {} is unknown and the broker is not connected",
                     id.0
                 ))
-            })
+            })?;
+            pairs.extend(
+                client
+                    .open_orders()?
+                    .into_iter()
+                    .filter(|order| order.order_id == id.0)
+                    .map(|order| order.symbol),
+            );
+        }
+        if pairs.len() > 1 {
+            return Err(BrokerError::Order(format!(
+                "order id {} exists in {pairs:?}: name the symbol with cancel_order_in or find_order",
+                id.0
+            )));
+        }
+        pairs.pop_first().ok_or_else(|| {
+            BrokerError::Order(format!(
+                "order {} is not open at Binance and was not sent by this handle",
+                id.0
+            ))
+        })
+    }
+
+    /// Cancel an order of one symbol.
+    ///
+    /// Binance order ids are unique within a trading pair only. Use this when
+    /// [`cancel_order`](Broker::cancel_order) reports that an id exists in more
+    /// than one pair.
+    pub fn cancel_order_in(&self, symbol: &Symbol, id: OrderId) -> Result<(), BrokerError> {
+        self.require_client()?
+            .cancel_order(&self.to_binance_symbol(symbol), id.0)
     }
 
     fn status_from_response(
@@ -336,10 +398,16 @@ impl BinanceBroker {
         };
         let id = OrderId(response.order_id);
         let status = order_state_from_binance(&response.status);
-        self.update_cached_order_status(id, status);
+        require_whole_fill(status, &response.executed_qty)?;
+        self.note_pair(id, &response.symbol);
+        let symbol = self.base_symbol_of(&response.symbol);
+        // The cached order can be one of another pair with the same id.
+        if symbol.is_some() && self.get_cached_order(id).map(|order| order.symbol) == symbol {
+            self.update_cached_order_status(id, status);
+        }
         Ok(BrokerOrderStatus {
             id,
-            symbol: self.base_symbol_of(&response.symbol),
+            symbol,
             status,
             filled_quantity,
             remaining_quantity,
@@ -523,7 +591,8 @@ impl BinanceBroker {
             };
             let status = order_state_from_binance(&order.status);
             let (_, quantity) = whole_quantities(&order.orig_qty, "0")?;
-            snapshot.orders.insert(
+            self.note_pair(OrderId(order.order_id), &order.symbol);
+            let earlier = snapshot.orders.insert(
                 OrderId(order.order_id),
                 CachedOrder {
                     symbol,
@@ -536,6 +605,12 @@ impl BinanceBroker {
                     submitted_at: Utc::now(),
                 },
             );
+            if let Some(earlier) = earlier {
+                return Err(BrokerError::Order(format!(
+                    "order id {} is open in {} and in {symbol}: the cache cannot hold both",
+                    order.order_id, earlier.symbol
+                )));
+            }
         }
         *self
             .order_cache
@@ -587,7 +662,7 @@ impl BinanceBroker {
         if self
             .sent_client_order_ids
             .lock()
-            .expect("Binance client order id mutex poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .contains(client_order_id)
         {
             return true;
@@ -640,12 +715,18 @@ impl BinanceBroker {
             cache.orders.iter().map(|(k, v)| (*k, v.clone())).collect()
         };
 
+        // The id alone can belong to an order of another pair.
+        let same = |broker_order: &types::OrderInfo, id: &OrderId, cached: &CachedOrder| {
+            broker_order.order_id == id.0
+                && broker_order.symbol == self.to_binance_symbol(&cached.symbol)
+        };
+
         // Check for orphan orders (orders on broker but not in cache)
         for broker_order in &open_orders {
             let order_id = OrderId(broker_order.order_id);
             let found = cached_orders
                 .iter()
-                .any(|(id, _)| id.0 == broker_order.order_id);
+                .any(|(id, cached)| same(broker_order, id, cached));
             if !found {
                 discrepancies.push(Discrepancy::OrphanOrder { order_id });
             }
@@ -655,7 +736,7 @@ impl BinanceBroker {
         for (order_id, cached_order) in &cached_orders {
             let found = open_orders
                 .iter()
-                .any(|broker_order| broker_order.order_id == order_id.0);
+                .any(|broker_order| same(broker_order, order_id, cached_order));
             let live = matches!(
                 cached_order.status,
                 OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
@@ -682,7 +763,7 @@ impl BinanceBroker {
             let order_id = OrderId(broker_order.order_id);
             if let Some((_, cached_order)) = cached_orders
                 .iter()
-                .find(|(id, _)| id.0 == broker_order.order_id)
+                .find(|(id, cached)| same(broker_order, id, cached))
             {
                 let broker_status = order_state_from_binance(&broker_order.status);
                 if cached_order.status != broker_status {
@@ -929,9 +1010,10 @@ impl Broker for BinanceBroker {
             .as_ref()
             .map_or_else(BrokerError::order_may_be_live, |_| true)
         {
+            // The order may be live, so a poisoned lock must not stop here.
             self.sent_client_order_ids
                 .lock()
-                .expect("Binance client order id mutex poisoned")
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(client_order_id.clone());
         }
         let resp = match sent {
@@ -952,6 +1034,7 @@ impl Broker for BinanceBroker {
         };
 
         let order_id = OrderId(resp.order_id);
+        self.note_pair(order_id, &binance_sym);
         self.cache_order_with_binance_id(
             order_id,
             order.symbol,
@@ -977,6 +1060,7 @@ impl Broker for BinanceBroker {
             .open_orders()?
             .iter()
             .map(|order| {
+                self.note_pair(OrderId(order.order_id), &order.symbol);
                 let (filled_quantity, remaining_quantity) =
                     whole_quantities(&order.orig_qty, &order.executed_qty)?;
                 Ok(BrokerOrderStatus {
@@ -1642,6 +1726,93 @@ mod tests {
         assert!(seen.lock().unwrap()[0].starts_with("GET /api/v3/order?symbol=BTCUSDT&orderId=3&"));
         let cached = broker.get_cached_order(OrderId(3)).unwrap();
         assert_eq!(cached.status, OrderState::PartiallyFilled);
+    }
+
+    #[test]
+    fn a_fraction_filled_at_the_end_is_an_error_not_zero() {
+        let (url, _) = serve(vec![order_json(3, "CANCELED", "0.5")]);
+        let error = connected_to(&url)
+            .find_order(&Symbol::new("BTC"), "cid")
+            .unwrap_err();
+        assert!(error.to_string().contains("0.5"), "{error}");
+    }
+
+    #[test]
+    fn a_filled_order_keeps_its_pair_after_a_poll() {
+        let (url, seen) = serve(vec![
+            order_json(42, "NEW", "0"),
+            open_orders_json(&[]),
+            order_json(42, "FILLED", "2"),
+        ]);
+        let broker = connected_to(&url);
+        let id = broker
+            .submit_order(&BrokerOrder {
+                symbol: Symbol::new("BTC"),
+                side: BrokerSide::Buy,
+                quantity: 2,
+                order_type: BrokerOrderType::Limit(nanobook::Price(20_200)),
+                client_order_id: None,
+            })
+            .unwrap();
+        broker.poll_open_orders().unwrap();
+
+        assert_eq!(broker.order_status(id).unwrap().status, OrderState::Filled);
+        assert!(
+            seen.lock().unwrap()[2].starts_with("GET /api/v3/order?symbol=BTCUSDT&orderId=42&")
+        );
+    }
+
+    #[test]
+    fn an_id_in_two_pairs_is_never_guessed() {
+        let row = |pair: &str| {
+            format!(
+                r#"{{"symbol":"{pair}","orderId":42,"status":"NEW","side":"BUY","origQty":"1","executedQty":"0"}}"#
+            )
+        };
+        let both = open_orders_json(&[row("BTCUSDT"), row("ETHUSDT")]);
+        let (url, seen) = serve(vec![
+            both.clone(),
+            both.clone(),
+            both,
+            order_json(42, "CANCELED", "0"),
+        ]);
+        let broker = connected_to(&url);
+
+        // Never seen before: both rows count.
+        let error = broker.cancel_order(OrderId(42)).unwrap_err();
+        assert!(error.to_string().contains("ETHUSDT"), "{error}");
+        // The cache cannot hold both, and says so.
+        assert!(broker.poll_open_orders().is_err());
+        // Known from the open orders: still refused.
+        assert_eq!(broker.open_orders().unwrap().len(), 2);
+        assert!(broker.cancel_order(OrderId(42)).is_err());
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        broker
+            .cancel_order_in(&Symbol::new("ETH"), OrderId(42))
+            .unwrap();
+        assert!(
+            seen.lock().unwrap()[3].starts_with("DELETE /api/v3/order?symbol=ETHUSDT&orderId=42&")
+        );
+    }
+
+    #[test]
+    fn reconcile_does_not_take_an_order_of_another_pair_for_ours() {
+        let eth = r#"{"symbol":"ETHUSDT","orderId":3,"status":"NEW","side":"BUY","origQty":"1","executedQty":"0"}"#;
+        let (url, _) = serve(vec![
+            open_orders_json(&[eth.to_string()]),
+            order_json(3, "FILLED", "2"),
+        ]);
+        let mut broker = connected_to(&url);
+        cache(&broker, 3, OrderState::Submitted);
+
+        let report = broker.reconcile_state().unwrap();
+        assert_eq!(
+            report.discrepancies,
+            [Discrepancy::OrphanOrder {
+                order_id: OrderId(3)
+            }]
+        );
     }
 
     #[test]

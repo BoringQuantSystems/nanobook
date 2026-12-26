@@ -510,6 +510,102 @@ fn an_order_is_found_by_its_client_order_id() {
     assert!(find("unknown").is_none());
 }
 
+/// A completed order of another account, or in another symbol, with our reference.
+fn completed_elsewhere(gw: &mut Gateway, symbol: &str, account: &str) {
+    let mut fields: Vec<String> = COMPLETED_ORDER.split('|').map(str::to_string).collect();
+    fields[2] = symbol.into();
+    fields[19] = account.into();
+    fields[22] = "cid".into();
+    gw.send(&fields.join("|"));
+}
+
+#[test]
+fn find_order_leaves_out_other_accounts_and_symbols() {
+    let (client, _) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            // The fixture is an AAPL order.
+            gw.open_order(CLIENT_ID, 101, "DU1", "msft-in-aapl", "Submitted");
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            gw.execution(CLIENT_ID, 90, "e.1.01", 40, "msft-in-aapl");
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            completed_elsewhere(gw, "AAPL", "DU2");
+            completed_elsewhere(gw, "MSFT", "DU1");
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    let client = client.with_account("DU1");
+    let msft = Symbol::try_new("MSFT").unwrap();
+
+    assert!(client.find_order(&aapl(), "cid").unwrap().is_none());
+    assert!(client.find_order(&msft, "msft-in-aapl").unwrap().is_none());
+    assert_eq!(
+        client.find_order(&msft, "cid").unwrap().unwrap().symbol,
+        Some(msft)
+    );
+}
+
+#[test]
+fn an_order_that_arrives_during_the_lookup_is_found_live() {
+    let mut looks = 0;
+    let (client, _) = connect(move |gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            looks += 1;
+            if looks > 1 {
+                gw.open_order(CLIENT_ID, 90, "DU1", "late", "Submitted");
+                gw.status(90, "Submitted", 40, 60);
+            }
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            gw.execution(CLIENT_ID, 90, "e.1.01", 40, "late");
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => gw.send("102|"),
+        _ => {}
+    });
+    let found = client.find_order(&aapl(), "late").unwrap().unwrap();
+    assert!(found.is_live());
+    assert_eq!((found.id.0, found.filled_quantity), (90, 40));
+}
+
+#[test]
+fn an_order_status_that_cannot_be_read_is_an_error() {
+    let (client, _) = connect(|gw, req| {
+        if req[0] == ALL_OPEN_ORDERS {
+            gw.open_order(CLIENT_ID, 90, "DU1", "", "Inactive");
+            let perm = perm_id(CLIENT_ID, 90);
+            gw.send(&format!(
+                "3|90|Submitted|NaN|100|0|{perm}|0|0|{CLIENT_ID}||0|"
+            ));
+            gw.send("53|1|");
+        }
+    });
+    assert!(client.all_open_orders().is_err());
+}
+
+#[test]
+fn a_new_order_id_is_above_every_id_in_the_reports() {
+    let (client, log) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            gw.open_order(CLIENT_ID + 1, 200, "DU1", "", "Submitted");
+            gw.send("53|1|");
+        }
+        PLACE => gw.status(req[1].parse().unwrap(), "Filled", 100, 0),
+        _ => {}
+    });
+    client.all_open_orders().unwrap();
+    for expected in [201, 202] {
+        let result = buy_100(&client, LONG).unwrap();
+        assert_eq!(result.order_id, expected);
+    }
+    assert_eq!(count(&log, PLACE), 2);
+}
+
 fn summary(gw: &mut Gateway, request: &str, account: &str, tags: &[(&str, &str, &str)]) {
     for (tag, value, currency) in tags {
         gw.send(&format!(
