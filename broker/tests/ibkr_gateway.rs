@@ -412,17 +412,35 @@ fn a_submitted_order_shows_a_later_refusal() {
 
 #[test]
 fn a_submitted_order_has_no_known_state_after_a_lost_link() {
-    let (client, _) = connect(|gw, req| {
-        if req[0] == PLACE {
-            gw.status(req[1].parse().unwrap(), "Submitted", 0, 100);
-            gw.error(-1, 1100, "Connectivity has been lost");
+    // The last two look like an end, but do not say how many shares filled.
+    for last in ["Submitted", "202", "Filled"] {
+        let (client, _) = connect(move |gw, req| match req[0].as_str() {
+            PLACE => {
+                let id = req[1].parse().unwrap();
+                gw.status(id, "Submitted", 40, 60);
+                match last {
+                    "202" => gw.error(id, 202, "Order Canceled"),
+                    other => gw.status(id, other, 40, 60),
+                }
+            }
+            ALL_OPEN_ORDERS => gw.error(-1, 1100, "Connectivity has been lost"),
+            _ => {}
+        });
+        client.submit_order(&limit_order("run-1")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.order_status(FIRST_ID).unwrap().filled_quantity != 40 {
+            assert!(Instant::now() < deadline, "the status never showed");
+            std::thread::sleep(Duration::from_millis(20));
         }
-    });
-    client.submit_order(&limit_order("run-1")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while client.order_status(FIRST_ID).is_ok() {
-        assert!(Instant::now() < deadline, "the old state still counts");
-        std::thread::sleep(Duration::from_millis(20));
+        let status = client.order_status(FIRST_ID).unwrap().status;
+        assert_eq!(status, OrderState::PartiallyFilled, "{last}");
+
+        assert!(client.all_open_orders().is_err());
+        let error = client.order_status(FIRST_ID).unwrap_err();
+        assert!(
+            matches!(&error, BrokerError::Connection(text) if text.contains("interrupted")),
+            "{last}: {error:?}"
+        );
     }
 }
 

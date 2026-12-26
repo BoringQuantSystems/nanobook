@@ -543,8 +543,8 @@ impl IbkrClient {
             let updates = updates.as_ref().ok_or_else(not_connected)?;
             self.pump(updates)?;
             if let Some(order) = self.lock_sent()?.get(&order_id) {
-                // After a lost connection only an end that is known still holds.
-                if order.tracker.end().is_none() {
+                // After a lost connection only final figures still hold.
+                if !order.tracker.shares_are_final() {
                     self.require_reliable()?;
                 }
                 return sent_order_status(order_id, order);

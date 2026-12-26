@@ -1722,23 +1722,26 @@ mod tests {
 
     #[test]
     fn a_cancel_without_effect_reports_the_fills_so_far() {
-        let (url, _) = serve_with(vec![
-            (400, api_error(-2011, "Unknown order sent.")),
-            (200, order_json(3, "PARTIALLY_FILLED", "1.5")),
-        ]);
-        let broker = connected_to(&url);
-        cache(&broker, 3, OrderState::Submitted);
-        let error = broker.cancel_order(OrderId(3)).unwrap_err();
-        assert!(
-            matches!(
-                error,
+        for (executed, expected, readable) in [("1.5", 1, true), ("inf", 0, false), ("?", 0, false)]
+        {
+            let (url, _) = serve_with(vec![
+                (400, api_error(-2011, "Unknown order sent.")),
+                (200, order_json(3, "PARTIALLY_FILLED", executed)),
+            ]);
+            let broker = connected_to(&url);
+            cache(&broker, 3, OrderState::Submitted);
+            match broker.cancel_order(OrderId(3)).unwrap_err() {
                 BrokerError::OrderUnconfirmed {
-                    filled_quantity: 1,
+                    filled_quantity,
+                    reason,
                     ..
+                } => {
+                    assert_eq!(filled_quantity, expected, "{executed}");
+                    assert_eq!(!reason.contains("its fills"), readable, "{reason}");
                 }
-            ),
-            "{error:?}"
-        );
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

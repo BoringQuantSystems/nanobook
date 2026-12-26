@@ -337,7 +337,7 @@ impl OrderTracker {
 
     /// True when no fill can be missing: the order filled in full, a final
     /// status named its fills, or the broker refused it at the start.
-    fn shares_are_final(&self) -> bool {
+    pub(super) fn shares_are_final(&self) -> bool {
         match self.end() {
             None => false,
             Some(OrderEnd::Filled) => self.filled() + QTY_EPS >= self.total,
@@ -348,15 +348,27 @@ impl OrderTracker {
         }
     }
 
+    /// True when only code 202 says that the order is cancelled. The notice
+    /// names no shares, so a fill can still be on its way.
+    fn is_cancelled_without_status(&self) -> bool {
+        self.end() == Some(OrderEnd::Cancelled)
+            && !self.status.as_deref().is_some_and(is_terminal_status)
+    }
+
     /// True when a status names more shares than the corrected executions. It
     /// is an old message, or it counts a new fill whose report is missing.
     fn contradicts_a_correction(&self) -> bool {
         self.corrected_down > 0.0 && self.status_filled > self.executed() + QTY_EPS
     }
 
-    /// State in the broker-neutral form.
+    /// State in the broker-neutral form. An order counts as open until its
+    /// shares are final.
     pub(super) fn state(&self) -> OrderState {
-        match self.end() {
+        let open = match self.end() {
+            Some(OrderEnd::Filled) => self.filled() + QTY_EPS < self.total,
+            _ => self.is_cancelled_without_status(),
+        };
+        match self.end().filter(|_| !open) {
             Some(OrderEnd::Filled) => OrderState::Filled,
             Some(OrderEnd::Cancelled) => OrderState::Cancelled,
             Some(OrderEnd::Rejected(_)) => OrderState::Rejected,
@@ -487,8 +499,13 @@ fn settle(
     tracker: &mut OrderTracker,
     order_id: i32,
 ) -> Result<(), BrokerError> {
-    let until = wire.elapsed() + SETTLE;
-    while wire.elapsed() < until {
+    let start = wire.elapsed();
+    loop {
+        let bare = tracker.is_cancelled_without_status();
+        let wait = if bare { CANCEL_CONFIRM } else { SETTLE };
+        if wire.elapsed() >= start + wait {
+            break;
+        }
         let done = match tracker.end() {
             None => return Ok(()),
             // A refusal is followed by a final status that carries any fills.
@@ -513,6 +530,13 @@ fn settle(
             }
             Err(e) => return Err(e),
         }
+    }
+    if tracker.is_cancelled_without_status() {
+        return Err(BrokerError::OrderUnconfirmed {
+            order_id: u64::try_from(order_id).ok(),
+            filled_quantity: tracker.filled().round() as u64,
+            reason: "a cancel notice came, but no status that names the filled shares".into(),
+        });
     }
     Ok(())
 }
@@ -797,13 +821,47 @@ mod tests {
     }
 
     #[test]
-    fn notice_202_without_a_status_is_cancelled_after_the_settle_time() {
+    fn notice_202_without_a_status_is_unconfirmed() {
         let mut s = script(vec![(100, notice(202, "Order Canceled - reason:"))]);
-        assert_eq!(
-            s.run(100.0, 30_000).unwrap().outcome,
-            OrderOutcome::Cancelled
-        );
-        assert!(s.now >= at(100) + SETTLE);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
+        assert!(s.now >= at(100) + CANCEL_CONFIRM);
+    }
+
+    #[test]
+    fn a_fill_long_after_a_bare_cancel_notice_counts() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(202, "Order Canceled")),
+            (6_000, status("Cancelled", 30.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!(report.filled, 30.0);
+    }
+
+    #[test]
+    fn an_order_is_open_until_a_status_follows_the_cancel_notice() {
+        let mut t = OrderTracker::new(100.0);
+        let mut tell = |report: Poll| {
+            if let Poll::Event(event) = report {
+                t.apply(&event);
+            }
+            t.state()
+        };
+        tell(status("Submitted", 0.0, 0.0));
+        let after_the_notice = tell(notice(202, "Order Canceled"));
+        assert_eq!(after_the_notice, OrderState::Submitted);
+        let after_the_status = tell(status("Cancelled", 0.0, 0.0));
+        assert_eq!(after_the_status, OrderState::Cancelled);
+
+        // "Filled" with a part of the shares: the other reports are missing.
+        let mut t = OrderTracker::new(100.0);
+        t.apply(&OrderEvent::Status {
+            status: "Filled".into(),
+            filled: 40.0,
+            avg_price: 10.0,
+        });
+        assert_eq!(t.state(), OrderState::PartiallyFilled);
     }
 
     #[test]

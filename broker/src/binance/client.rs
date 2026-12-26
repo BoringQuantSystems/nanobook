@@ -316,12 +316,20 @@ impl BinanceClient {
         };
         match self.order_status(symbol, order_id) {
             Ok(order) if is_final(&order.status) => Ok(()),
-            Ok(order) => Err(BrokerError::OrderUnconfirmed {
-                order_id: Some(order_id),
-                // Whole units, rounded down.
-                filled_quantity: order.executed_qty.parse::<f64>().unwrap_or(0.0) as u64,
-                reason: format!("{reason}; the order is still {}", order.status),
-            }),
+            Ok(order) => {
+                let filled = super::whole_quantities("0", &order.executed_qty);
+                let unread = filled.as_ref().err().map(|e| format!("; its fills: {e}"));
+                Err(BrokerError::OrderUnconfirmed {
+                    order_id: Some(order_id),
+                    // Whole units, rounded down.
+                    filled_quantity: filled.map_or(0, |(executed, _)| executed),
+                    reason: format!(
+                        "{reason}; the order is still {}{}",
+                        order.status,
+                        unread.unwrap_or_default()
+                    ),
+                })
+            }
             Err(e) => Err(BrokerError::OrderUnconfirmed {
                 order_id: Some(order_id),
                 filled_quantity: 0,
