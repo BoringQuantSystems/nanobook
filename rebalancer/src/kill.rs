@@ -168,14 +168,14 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                 }
             }
             "order_filled" => {
-                let ibkr_id = event.get("ibkr_id").and_then(|i| i.as_i64()).unwrap_or(0) as i32;
+                let ibkr_id = event.get("ibkr_id").and_then(Value::as_i64).unwrap_or(0);
                 // The number alone can be 0, or belong to an order of an earlier
                 // run too: the client order id decides, then the newest order.
                 let filled = match text("client_order_id") {
                     Some(_) => answered(&logged),
-                    None => logged
-                        .iter()
-                        .rposition(|entry| entry.submitted && entry.order.ibkr_id == ibkr_id),
+                    None => logged.iter().rposition(|entry| {
+                        entry.submitted && i64::from(entry.order.ibkr_id) == ibkr_id
+                    }),
                 };
                 if let Some(index) = filled {
                     logged.remove(index);
@@ -223,7 +223,8 @@ fn dangling_order_from(event: &Value) -> Result<DanglingOrder> {
     let ts = event.get("ts").and_then(Value::as_str).unwrap_or("");
     Ok(DanglingOrder {
         symbol: text("symbol"),
-        ibkr_id: event.get("ibkr_id").and_then(Value::as_i64).unwrap_or(0) as i32,
+        ibkr_id: i32::try_from(event.get("ibkr_id").and_then(Value::as_i64).unwrap_or(0))
+            .map_err(|_| Error::AuditValidation("an ibkr_id is out of range".into()))?,
         action: text("action"),
         shares: event.get("shares").and_then(Value::as_i64).unwrap_or(0),
         limit_price_cents: f64_cents_checked(limit_dollars, "limit")
@@ -234,15 +235,6 @@ fn dangling_order_from(event: &Value) -> Result<DanglingOrder> {
     })
 }
 
-/// Send SIGTERM to a process by PID.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - The process does not exist (ESRCH)
-/// - Permission is denied to send the signal (EPERM)
-/// - Other system errors occur
-///
 /// Compile-time kill workflow selected by Cargo features.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillWorkflow {
@@ -492,6 +484,15 @@ fn take_over_from_runner(
     }
 }
 
+/// Send SIGTERM to a process by PID.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The process does not exist (ESRCH)
+/// - Permission is denied to send the signal (EPERM)
+/// - Other system errors occur
+/// - The program runs on Windows, which has no SIGTERM
 pub fn send_sigterm(pid: u32) -> Result<()> {
     info!("Sending SIGTERM to process {}", pid);
 
@@ -566,14 +567,17 @@ fn force_stop(pid: u32) -> Result<()> {
     }
 }
 
-/// Run the kill switch: send SIGTERM to running runner and verify no dangling orders.
+/// Run the kill switch: stop the rebalancer, then look for orders that are left.
 ///
-/// This function:
-/// 1. Reads the PID file to get the running runner's PID
-/// 2. Sends SIGTERM to the runner
-/// 3. Waits for the process to exit (with timeout)
-/// 4. Verifies no dangling orders via audit log
-/// 5. Reports results
+/// It sends SIGTERM to the rebalancer that holds the lock and waits for its
+/// exit. What follows depends on the build ([`active_kill_workflow`]):
+///
+/// - Default: it reads the audit log and reports orders without a known end. It
+///   does not ask the broker. A rebalancer that does not exit in time, or that
+///   does not run, is an error.
+/// - `guaranteed_kill_switch`: it stops a rebalancer that hangs by force. Then
+///   it cancels the open orders at the broker and checks that none is left. It
+///   does this also after a clean exit and when no rebalancer runs.
 pub fn run_kill(config: &Config) -> Result<()> {
     run_kill_with_timeout(config, None)
 }
@@ -667,6 +671,32 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
     }
 }
 
+/// Cancel the open orders, wait, and look again.
+///
+/// The last order of a runner that was stopped can still be on its way to the
+/// broker, so one empty list right after the connection is no proof.
+#[cfg(feature = "guaranteed_kill_switch")]
+fn cancel_and_look_again(
+    broker: &dyn Broker,
+    sleep: impl FnOnce(Duration),
+) -> ForcefulCancelReport {
+    const LATE_ORDER_WAIT: Duration = Duration::from_secs(3);
+    let first = forceful_cancel_open_orders(broker);
+    if !first.succeeded() {
+        return first;
+    }
+    sleep(LATE_ORDER_WAIT);
+    let mut report = forceful_cancel_open_orders(broker);
+    report.attempts += first.attempts;
+    let ids = &first.cancelled_order_ids;
+    report.cancelled_order_ids.retain(|id| !ids.contains(id));
+    report
+        .cancelled_order_ids
+        .splice(0..0, first.cancelled_order_ids);
+    report.errors.splice(0..0, first.errors);
+    report
+}
+
 /// Cancel the open orders of the configured client id.
 ///
 /// The runner must be gone: the gateway refuses a second connection with the
@@ -689,7 +719,7 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
         attempt += 1;
         thread::sleep(Duration::from_secs(1));
     }
-    Ok(forceful_cancel_open_orders(&broker))
+    Ok(cancel_and_look_again(&broker, thread::sleep))
 }
 
 /// A runner that is gone.
@@ -1623,6 +1653,27 @@ timeout_secs = {timeout_secs}
             .collect();
 
         assert_eq!(ids, vec![1, 2, 3, 7]);
+    }
+
+    #[test]
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn an_order_that_arrives_after_the_first_look_is_cancelled_too() {
+        let late = |id: u64| TestBroker::with_orders(&[id]).orders.into_inner();
+        let broker = TestBroker::with_orders(&[]);
+        let report = cancel_and_look_again(&broker, |_| {
+            broker.orders.borrow_mut().extend(late(8));
+        });
+        assert!(report.succeeded());
+        assert_eq!(report.cancelled_order_ids, [8]);
+
+        let broker = TestBroker::with_orders(&[7]);
+        let report = cancel_and_look_again(&broker, |_| {
+            broker.orders.borrow_mut().extend(late(8));
+            broker.fail_open_on_call.set(None);
+        });
+        assert!(report.succeeded());
+        assert_eq!(report.cancelled_order_ids, [7, 8]);
+        assert!(broker.orders.borrow().is_empty());
     }
 
     #[test]

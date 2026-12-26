@@ -43,20 +43,41 @@ pub const DEFAULT_PID_FILE: &str = "rebalancer.pid";
 /// The PID goes to `<path>.tmp` first and is renamed over `path`, so a reader
 /// (`--kill`, which does not take the lock) never sees an empty or partial file.
 ///
+/// On Windows, a file that is replaced can be missing for a moment. An existing
+/// file is therefore written over in place there, with one write.
+///
 /// # Errors
 ///
 /// Returns an error if the file cannot be written or if the PID cannot be obtained.
 pub fn write_pid_file(path: &Path) -> Result<()> {
     let pid = std::process::id();
+    #[cfg(windows)]
+    if path.exists() {
+        return retry_while_replaced(false, || overwrite_in_place(path, pid)).map_err(Error::Audit);
+    }
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
-    fs::write(&tmp, pid.to_string()).map_err(Error::Audit)?;
+    fs::write(&tmp, format!("{pid:<10}")).map_err(Error::Audit)?;
     if let Err(error) = retry_while_replaced(false, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Audit(error));
     }
     Ok(())
+}
+
+/// Write `pid` over the content of an existing file.
+///
+/// The file is never empty or missing. The text has the same length for every
+/// PID, so one write replaces the whole of it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn overwrite_in_place(path: &Path, pid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let text = format!("{pid:<10}");
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)
 }
 
 /// Run `action`, and repeat it for a short time while Windows replaces the file.
@@ -301,6 +322,19 @@ mod tests {
     }
 
     #[test]
+    fn an_old_pid_is_written_over_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        for old in ["", "7", "12345", "2147483647", "2147483647 and more"] {
+            fs::write(&path, old).unwrap();
+            overwrite_in_place(&path, 42).unwrap();
+            assert_eq!(read_pid_file(&path).unwrap(), 42, "{old}");
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(overwrite_in_place(&path, 42).is_err());
+    }
+
+    #[test]
     fn a_reader_never_sees_an_empty_pid_file_while_it_is_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rebalancer.pid");
@@ -319,7 +353,7 @@ mod tests {
                 reads
             })
         };
-        for _ in 0..20_000 {
+        for _ in 0..100_000 {
             write_pid_file(&path).unwrap();
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);

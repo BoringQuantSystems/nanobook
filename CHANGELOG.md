@@ -53,6 +53,9 @@ prices with two decimals.
   replaced by `<account>`.
 - `order_status` showed the last known state after the connection was lost. It is now an
   error, unless the end of the order is known.
+- A cancel notice without a status counted as the end of the order, although it does not
+  say how many shares filled. The adapter now waits for the status, and returns
+  `OrderUnconfirmed` when it does not come.
 - An old status could bring back the price or the quantity from before a correction of
   the broker. The corrected reports now count, and an order whose reports disagree ends
   as `OrderUnconfirmed`.
@@ -113,6 +116,11 @@ prices with two decimals.
   the account, although an earlier order had no known end. That is now a manual review.
 - A fill without a usable order id could settle another order in `recover` and `kill`. It
   now settles only the order that it names, or the newest one with that id.
+- `recover` ignored an order that it could not read in the log, an order that the log did
+  not announce, and a cancel request without an answer when a later one had its answer.
+  Each of them now needs a manual review. A position that only the broker has is reported.
+- The second phase of `kill` trusted one empty list of open orders. The last order of a
+  stopped run could still arrive after it. `kill` now looks again after three seconds.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
   done. `kill` now keeps the lock, and fails when another rebalancer has it.
 - The record of an order now reaches the disk before the order goes out, also in a build
@@ -138,6 +146,8 @@ prices with two decimals.
   new last argument `stop`;
 - you match on `BrokerError`: `OrderRejected` and `OrderUnconfirmed` are new. The rebalancer
   has the new `Error::OrderUnconfirmed`;
+- you build a `RecoveredState`: it has the new fields `positions_known` and
+  `unclear_orders`;
 - you build a `BrokerOrderStatus`: it has the new fields `symbol` and `client_order_id`;
 - you call `IbkrClient::execute_limit_order`: it takes the client order id and `stop`;
 - you call `ibkr::orders::submit_order`, `execute_limit_order`, `cancel_order` or

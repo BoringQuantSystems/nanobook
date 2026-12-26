@@ -39,6 +39,14 @@ pub struct RecoveredState {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     /// Current positions (as of last checkpoint)
     pub positions: Vec<CurrentPosition>,
+    /// Whether the last run logged the positions. Without that, a symbol that
+    /// is missing from `positions` says nothing.
+    #[serde(default)]
+    pub positions_known: bool,
+    /// Whether the log names an order that `orders` cannot show: its event
+    /// cannot be read, or a second plan replaced it before its end was known.
+    #[serde(default)]
+    pub unclear_orders: bool,
     /// Orders submitted (as of last checkpoint)
     pub orders: Vec<RecoveredOrder>,
     /// Total equity (as of last checkpoint)
@@ -93,7 +101,7 @@ pub struct RecoveredState {
     /// Last cancel result checkpoint sequence.
     #[cfg(feature = "write_ahead_logging")]
     pub last_cancel_result_sequence: Option<u64>,
-    /// Whether any cancellation result reported failure.
+    /// Whether a cancellation failed, or has no answer in the log.
     #[cfg(feature = "write_ahead_logging")]
     pub cancel_failed: bool,
 }
@@ -241,13 +249,17 @@ pub fn compare_broker_state(
             .iter()
             .find(|rp| rp.symbol == broker_position.symbol);
 
-        if let Some(recovered_position) = recovered_position
-            && recovered_position.quantity != broker_position.quantity
-        {
+        let expected_qty = match recovered_position {
+            Some(position) => position.quantity,
+            None if recovered_state.positions_known => 0,
+            // The run stopped before it read the positions.
+            None => continue,
+        };
+        if expected_qty != broker_position.quantity {
             discrepancies.push(Discrepancy::PositionMismatch {
                 symbol: broker_position.symbol.as_str().to_string(),
                 broker_qty: broker_position.quantity,
-                expected_qty: recovered_position.quantity,
+                expected_qty,
             });
         }
     }
@@ -631,6 +643,8 @@ impl RecoveredState {
             sequence_number: 0,
             timestamp: chrono::Utc::now(),
             positions: Vec::new(),
+            positions_known: false,
+            unclear_orders: false,
             orders: Vec::new(),
             equity_cents: 0,
             run_completed: false,
@@ -683,11 +697,6 @@ impl RecoveredState {
 
     /// Determine the recovery action based on the reconstructed state.
     pub fn determine_recovery_action(&self) -> RecoveryAction {
-        // If run completed successfully, safe to restart
-        if self.run_completed {
-            return RecoveryAction::Restart;
-        }
-
         // Check for incomplete cancel intent (CancelIntent without CancelResult) before
         // the orders-empty shortcut. A cancellation may be initiated by an operator
         // or future kill-switch path even when the reconstructed order list is empty;
@@ -697,8 +706,14 @@ impl RecoveredState {
             return RecoveryAction::ManualReview;
         }
 
-        // If crashed before any orders were submitted, safe to restart
-        if self.orders.is_empty() {
+        if self.unclear_orders {
+            return RecoveryAction::ManualReview;
+        }
+
+        // Safe to restart when the run completed and left no order without a known
+        // end, or when it stopped before it had any orders.
+        let completed = self.run_completed && !self.orders.iter().any(|o| o.has_unknown_end());
+        if completed || self.orders.is_empty() {
             return RecoveryAction::Restart;
         }
 
@@ -742,6 +757,8 @@ struct EarlierOrders {
     orders: Vec<RecoveredOrder>,
     /// The positions in their symbols from before they were sent.
     positions: Vec<CurrentPosition>,
+    /// The log names an order that `orders` cannot show.
+    unclear_orders: bool,
     /// A cancel failed or was not answered. Its order can be any open order.
     #[cfg(feature = "write_ahead_logging")]
     open_cancel: bool,
@@ -754,6 +771,7 @@ impl EarlierOrders {
         {
             self.open_cancel |= state.has_open_cancel();
         }
+        self.unclear_orders |= state.unclear_orders;
         let open: Vec<RecoveredOrder> = state
             .orders
             .into_iter()
@@ -779,6 +797,10 @@ impl EarlierOrders {
         );
         // The last run can be complete, but the log as a whole is not.
         state.run_completed &= !self.orders.iter().any(RecoveredOrder::has_unknown_end);
+        if self.unclear_orders {
+            state.unclear_orders = true;
+            state.run_completed = false;
+        }
         #[cfg(feature = "write_ahead_logging")]
         if self.open_cancel {
             state.cancel_failed = true;
@@ -826,7 +848,7 @@ fn reconstruct_state_for(
     let mut earlier = EarlierOrders::default();
     let mut state = RecoveredState::new();
     #[cfg_attr(not(feature = "write_ahead_logging"), allow(unused_mut))]
-    let mut failed_cancels = std::collections::HashSet::<u64>::new();
+    let mut open_cancels = std::collections::HashSet::<u64>::new();
 
     for event in events {
         if is_start(&event) {
@@ -838,9 +860,12 @@ fn reconstruct_state_for(
             continue;
         }
         if event.event == crate::audit::OPEN_ORDERS_CHECKED_EVENT {
-            #[cfg(feature = "write_ahead_logging")]
             if owner == account && event.data["count"] == 0 {
-                earlier.open_cancel = false;
+                earlier.unclear_orders = false;
+                #[cfg(feature = "write_ahead_logging")]
+                {
+                    earlier.open_cancel = false;
+                }
             }
             earlier.orders.retain(|order| {
                 !crate::audit::open_orders_check_settles(
@@ -869,7 +894,7 @@ fn reconstruct_state_for(
                     ..RecoveredState::new()
                 };
                 earlier.carry_over(std::mem::replace(&mut state, started));
-                failed_cancels.clear();
+                open_cancels.clear();
             }
             #[cfg(feature = "write_ahead_logging")]
             Some(Checkpoint::PositionsIntent) => {
@@ -884,24 +909,12 @@ fn reconstruct_state_for(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(positions_array) = event.data.get("positions")
-                    && let Some(positions) = positions_array.as_array()
-                {
+                if let Some(positions) = event.data["positions"].as_array() {
                     state.positions = positions
                         .iter()
-                        .filter_map(|p| {
-                            let symbol = p.get("symbol")?.as_str()?;
-                            let qty = p.get("qty")?.as_i64()?;
-                            let avg_cost_f64 = p.get("avg_cost")?.as_f64()?;
-                            let avg_cost_cents =
-                                f64_cents_checked(avg_cost_f64, "avg_cost").ok()?;
-                            Symbol::try_new(symbol).map(|sym| CurrentPosition {
-                                symbol: sym,
-                                quantity: qty,
-                                avg_cost_cents,
-                            })
-                        })
-                        .collect();
+                        .map(logged_position)
+                        .collect::<Result<_>>()?;
+                    state.positions_known = true;
                 }
 
                 if let Some(equity) = event.data.get("equity")
@@ -922,24 +935,12 @@ fn reconstruct_state_for(
                 state.last_positions_result_sequence = event.sequence_number;
 
                 // Extract positions from PositionsResult (same format as PositionsFetched)
-                if let Some(positions_array) = event.data.get("positions")
-                    && let Some(positions) = positions_array.as_array()
-                {
+                if let Some(positions) = event.data["positions"].as_array() {
                     state.positions = positions
                         .iter()
-                        .filter_map(|p| {
-                            let symbol = p.get("symbol")?.as_str()?;
-                            let qty = p.get("qty")?.as_i64()?;
-                            let avg_cost_f64 = p.get("avg_cost")?.as_f64()?;
-                            let avg_cost_cents =
-                                f64_cents_checked(avg_cost_f64, "avg_cost").ok()?;
-                            Symbol::try_new(symbol).map(|sym| CurrentPosition {
-                                symbol: sym,
-                                quantity: qty,
-                                avg_cost_cents,
-                            })
-                        })
-                        .collect();
+                        .map(logged_position)
+                        .collect::<Result<_>>()?;
+                    state.positions_known = true;
                 }
 
                 if let Some(equity) = event.data.get("equity")
@@ -959,6 +960,8 @@ fn reconstruct_state_for(
                 if let Some(orders_array) = event.data.get("orders")
                     && let Some(orders) = orders_array.as_array()
                 {
+                    // A second plan does not settle the orders of the first one.
+                    state.unclear_orders |= state.orders.iter().any(|o| o.has_unknown_end());
                     state.orders = orders
                         .iter()
                         .map(|o| {
@@ -993,48 +996,25 @@ fn reconstruct_state_for(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                // Extract order details from OrderIntent event
-                if let Some(symbol) = event.data.get("symbol").and_then(|s| s.as_str())
-                    && let Some(action) = event.data.get("action").and_then(|a| a.as_str())
-                    && let Some(shares) = event.data.get("shares").and_then(|s| s.as_i64())
-                    && let Some(limit) = event.data.get("limit").and_then(|l| l.as_f64())
-                {
-                    let client_order_id = event
-                        .data
-                        .get("client_order_id")
-                        .and_then(|id| id.as_str())
-                        .map(|s| s.to_string());
-
-                    // The order from DiffComputed. A change from long to short
-                    // has two orders in one symbol, with different actions.
-                    let planned = |o: &RecoveredOrder| {
-                        o.symbol.as_str() == symbol
-                            && (o.client_order_id.is_none() || o.client_order_id == client_order_id)
-                    };
-                    let orders = &state.orders;
-                    let index = orders
-                        .iter()
-                        .position(|o| planned(o) && o.action == action)
-                        .or_else(|| orders.iter().position(planned));
-                    if let Some(index) = index {
-                        // Update existing order with intent details
-                        state.orders[index].client_order_id = client_order_id;
-                    } else {
-                        // Create new order from intent
-                        state.orders.push(RecoveredOrder {
-                            symbol: Symbol::try_new(symbol)
-                                .unwrap_or(Symbol::try_new("UNKNOWN").unwrap()),
-                            action: action.to_string(),
-                            shares,
-                            limit_price_cents: audit_dollars_to_cents(limit)?,
-                            ibkr_id: 0,
-                            client_order_id,
-                            submitted: false,
-                            filled: false,
-                            failed: false,
-                            failure_reason: None,
-                        });
-                    }
+                let Some(announced) = announced_order(&event.data) else {
+                    state.unclear_orders = true;
+                    continue;
+                };
+                // The order from DiffComputed. A change from long to short
+                // has two orders in one symbol, with different actions.
+                let planned = |o: &RecoveredOrder| {
+                    o.symbol == announced.symbol
+                        && (o.client_order_id.is_none()
+                            || o.client_order_id == announced.client_order_id)
+                };
+                let orders = &state.orders;
+                let index = orders
+                    .iter()
+                    .position(|o| planned(o) && o.action == announced.action)
+                    .or_else(|| orders.iter().position(planned));
+                match index {
+                    Some(index) => state.orders[index].client_order_id = announced.client_order_id,
+                    None => state.orders.push(announced),
                 }
             }
             Some(Checkpoint::OrderFailed) => {
@@ -1060,17 +1040,29 @@ fn reconstruct_state_for(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64())
-                    && let Some(symbol) = text("symbol")
-                    && let Some(order) = answered_order(
-                        &mut earlier.orders,
-                        &mut state.orders,
-                        text("client_order_id"),
-                        Some(symbol),
-                    )
-                {
-                    order.ibkr_id = ibkr_id as i32;
-                    order.submitted = true;
+                let ibkr_id = event.data["ibkr_id"]
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok());
+                let order = answered_order(
+                    &mut earlier.orders,
+                    &mut state.orders,
+                    text("client_order_id"),
+                    text("symbol"),
+                );
+                match (ibkr_id, order) {
+                    (Some(ibkr_id), Some(order)) => {
+                        order.ibkr_id = ibkr_id;
+                        order.submitted = true;
+                    }
+                    // The log did not announce it, or the event cannot be read.
+                    (ibkr_id, _) => match announced_order(&event.data).zip(ibkr_id) {
+                        Some((order, ibkr_id)) => state.orders.push(RecoveredOrder {
+                            ibkr_id,
+                            submitted: true,
+                            ..order
+                        }),
+                        None => state.unclear_orders = true,
+                    },
                 }
             }
             Some(Checkpoint::OrderFilled) => {
@@ -1148,8 +1140,8 @@ fn reconstruct_state_for(
                 state.timestamp = event.ts;
                 state.cancel_intent_logged = true;
                 state.last_cancel_intent_sequence = event.sequence_number;
-                // Cancel intent metadata (order_id, cancellation_reason) could be stored here
-                // but is not currently tracked in RecoveredState
+                open_cancels.insert(event.data["order_id"].as_u64().unwrap_or(0));
+                state.cancel_failed = true;
             }
             #[cfg(feature = "write_ahead_logging")]
             Some(Checkpoint::CancelResult) => {
@@ -1158,22 +1150,14 @@ fn reconstruct_state_for(
                 state.timestamp = event.ts;
                 state.cancel_result_logged = true;
                 state.last_cancel_result_sequence = event.sequence_number;
-                // A later success for the same order settles an earlier failure.
-                let order_id = event
-                    .data
-                    .get("order_id")
-                    .and_then(|id| id.as_u64())
-                    .unwrap_or(0);
-                match event.data.get("success").and_then(|s| s.as_bool()) {
-                    Some(true) => {
-                        failed_cancels.remove(&order_id);
-                    }
-                    Some(false) => {
-                        failed_cancels.insert(order_id);
-                    }
-                    None => {}
+                // Only a success for the same order settles its cancellation.
+                let order_id = event.data["order_id"].as_u64().unwrap_or(0);
+                if event.data["success"] == true {
+                    open_cancels.remove(&order_id);
+                } else {
+                    open_cancels.insert(order_id);
                 }
-                state.cancel_failed = !failed_cancels.is_empty();
+                state.cancel_failed = !open_cancels.is_empty();
                 // Cancel result could update order status in RecoveredState
                 // but is not currently implemented as cancel is not used in the main flow
             }
@@ -1190,6 +1174,39 @@ fn reconstruct_state_for(
     earlier.merge_into(&mut state);
     let recovery_action = state.determine_recovery_action();
     Ok((state, recovery_action))
+}
+
+/// A position that cannot be read must not look like "no position".
+fn logged_position(value: &serde_json::Value) -> Result<CurrentPosition> {
+    let position = || {
+        Some(CurrentPosition {
+            symbol: Symbol::try_new(value["symbol"].as_str()?)?,
+            quantity: value["qty"].as_i64()?,
+            avg_cost_cents: f64_cents_checked(value["avg_cost"].as_f64()?, "avg_cost").ok()?,
+        })
+    };
+    position().ok_or_else(|| {
+        Error::AuditValidation(format!(
+            "a position in the audit log cannot be read: {value}"
+        ))
+    })
+}
+
+/// An order from its announcement (`order_intent`, `order_sending`). `None` when
+/// a field is missing or cannot be read.
+fn announced_order(value: &serde_json::Value) -> Option<RecoveredOrder> {
+    Some(RecoveredOrder {
+        symbol: Symbol::try_new(value["symbol"].as_str()?)?,
+        action: value["action"].as_str()?.to_string(),
+        shares: value["shares"].as_i64()?,
+        limit_price_cents: f64_cents_checked(value["limit"].as_f64()?, "limit").ok()?,
+        ibkr_id: 0,
+        client_order_id: value["client_order_id"].as_str().map(str::to_string),
+        submitted: false,
+        filled: false,
+        failed: false,
+        failure_reason: None,
+    })
 }
 
 /// The order that an `order_submitted` or `order_failed` event belongs to.
@@ -1936,6 +1953,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -2010,6 +2029,8 @@ mod tests {
         broker.submit_order(&order).unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -2080,6 +2101,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -2287,6 +2310,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
             timestamp: chrono::Utc::now(),
@@ -2402,6 +2427,8 @@ mod tests {
     #[test]
     fn determine_recovery_action_all_resolved() {
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 3,
             timestamp: chrono::Utc::now(),
@@ -2464,6 +2491,8 @@ mod tests {
     #[test]
     fn determine_recovery_action_incomplete_intent() {
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
             timestamp: chrono::Utc::now(),
@@ -2531,6 +2560,8 @@ mod tests {
         #[cfg(not(feature = "write_ahead_logging"))]
         {
             let state = RecoveredState {
+                positions_known: true,
+                unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
                 timestamp: chrono::Utc::now(),
@@ -2570,6 +2601,8 @@ mod tests {
         #[cfg(feature = "write_ahead_logging")]
         {
             let state = RecoveredState {
+                positions_known: true,
+                unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
                 timestamp: chrono::Utc::now(),

@@ -121,6 +121,127 @@ fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
     }
 }
 
+/// An order that recovery cannot show must not look like "no order".
+#[test]
+fn an_order_that_cannot_be_shown_needs_a_manual_review() {
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    let plan = |symbol: &str| {
+        let order =
+            serde_json::json!({"symbol": symbol, "action": "Buy", "shares": 50, "limit": 160.0});
+        ("diff_computed", serde_json::json!({"orders": [order]}))
+    };
+    let unreadable = ("order_sending", serde_json::json!({"symbol": "AAPL"}));
+    let unnamed = ("order_submitted", serde_json::json!({"symbol": "AAPL"}));
+    let replaced = [plan("AAPL"), ("order_sending", announced()), plan("MSFT")];
+    for order in [&[unreadable][..], &[unnamed], &replaced] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let completed = ("run_completed", serde_json::json!({}));
+        let mut log = vec![start.clone()];
+        log.extend_from_slice(order);
+        write_log(&config, dir.path(), &log);
+        let action = reconstruct_state(&config.audit_path()).unwrap().1;
+        assert_eq!(action, RecoveryAction::ManualReview, "{order:?}");
+        // A later run hides it only when the broker shows no open order.
+        for (count, expected) in [
+            (1, RecoveryAction::ManualReview),
+            (0, RecoveryAction::Restart),
+        ] {
+            let checked =
+                serde_json::json!({"account": "DU1", "count": count, "symbols": ["AAPL"]});
+            let mut log = log.clone();
+            log.extend([
+                start.clone(),
+                ("open_orders_checked", checked),
+                completed.clone(),
+            ]);
+            std::fs::remove_file(config.audit_path()).unwrap();
+            write_log(&config, dir.path(), &log);
+            let action = reconstruct_state(&config.audit_path()).unwrap().1;
+            assert_eq!(action, expected, "{order:?}, {count} open");
+        }
+    }
+}
+
+#[test]
+fn a_submitted_order_that_was_not_announced_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    let sent = |id: i64| {
+        let order = serde_json::json!({
+            "symbol": "AAPL", "action": "Buy", "shares": 50, "limit": 160.0, "ibkr_id": id
+        });
+        ("order_submitted", order)
+    };
+    write_log(&config, dir.path(), &[start.clone(), sent(9)]);
+    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+    assert_eq!((state.orders.len(), state.orders[0].ibkr_id), (1, 9));
+    assert_eq!(action, RecoveryAction::ManualReview);
+    // 2^32 + 9 is not order 9.
+    std::fs::remove_file(config.audit_path()).unwrap();
+    write_log(&config, dir.path(), &[start, sent((1 << 32) + 9)]);
+    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+    assert!(state.orders.is_empty());
+    assert_eq!(action, RecoveryAction::ManualReview);
+    assert!(nanobook_rebalancer::kill::verify_no_dangling_orders(&config.audit_path()).is_err());
+}
+
+/// One answer does not settle two cancel requests.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_cancel_without_an_answer_stays_open_behind_a_later_one() {
+    let cancel = |event: &'static str, id: u64| {
+        (event, serde_json::json!({"order_id": id, "success": true}))
+    };
+    let action = |answers: &[u64]| {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut log = vec![
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            cancel("cancel_intent", 1),
+            cancel("cancel_intent", 2),
+        ];
+        log.extend(answers.iter().map(|id| cancel("cancel_result", *id)));
+        // A run that is complete does not settle it either.
+        log.push(("run_completed", serde_json::json!({})));
+        write_log(&config, dir.path(), &log);
+        reconstruct_state(&config.audit_path()).unwrap().1
+    };
+    assert_eq!(action(&[2]), RecoveryAction::ManualReview);
+    assert_eq!(action(&[1, 2]), RecoveryAction::Restart);
+}
+
+#[test]
+fn a_position_that_only_the_broker_has_is_reported() {
+    let positions = |list: serde_json::Value| {
+        (
+            nanobook_rebalancer::audit::Checkpoint::PositionsFetched.as_event_name(),
+            serde_json::json!({"positions": list}),
+        )
+    };
+    let reported = |positions: Option<(&'static str, serde_json::Value)>| {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut log = vec![("run_started", serde_json::json!({"account": "DU1"}))];
+        log.extend(positions);
+        write_log(&config, dir.path(), &log);
+        let (state, _) = reconstruct_state(&config.audit_path())?;
+        let mut broker = MockBroker::builder()
+            .with_position(Symbol::new("AAPL"), 30, 10_000)
+            .build();
+        broker.connect().unwrap();
+        let report = nanobook_rebalancer::recovery::compare_broker_state(&broker, &state)?;
+        Ok::<_, nanobook_rebalancer::error::Error>(report.discrepancies.len())
+    };
+    assert_eq!(reported(Some(positions(serde_json::json!([])))).unwrap(), 1);
+    // The run stopped before it read them.
+    assert_eq!(reported(None).unwrap(), 0);
+    // A position that cannot be read is not "no position".
+    let damaged = serde_json::json!([{"symbol": "AAPL", "qty": "30"}]);
+    assert!(reported(Some(positions(damaged))).is_err());
+}
+
 /// A later run that stops while it reads the account settles nothing.
 #[cfg(feature = "write_ahead_logging")]
 #[test]
@@ -194,6 +315,33 @@ fn a_fill_settles_only_the_order_that_it_names() {
     let dangling = nanobook_rebalancer::kill::verify_no_dangling_orders(&config.audit_path());
     let dangling: Vec<String> = dangling.unwrap().into_iter().map(|o| o.symbol).collect();
     assert_eq!(dangling, ["AAPL"]);
+}
+
+/// Two runs for one target use the same client order id. A fill settles one of
+/// the two orders, and nobody can say which one.
+#[test]
+fn a_fill_does_not_settle_two_orders_with_the_same_client_order_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    let mut filled = announced();
+    filled["ibkr_id"] = 7.into();
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            start.clone(),
+            ("order_sending", announced()),
+            start,
+            ("order_sending", announced()),
+            ("order_submitted", filled.clone()),
+            ("order_filled", filled.clone()),
+            ("order_filled", filled),
+        ],
+    );
+    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+    assert!(state.orders.iter().any(|order| order.has_unknown_end()));
+    assert_ne!(action, RecoveryAction::Restart);
 }
 
 /// Order ids can start again. A fill then belongs to the newest order.
