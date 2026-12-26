@@ -143,6 +143,10 @@ pub struct BinanceBroker {
     quote_asset: String,
     #[zeroize(skip)]
     order_cache: Mutex<BinanceOrderCache>,
+    /// Orders that lost their place in the cache to an order of another pair
+    /// with the same id. `reconcile_state` still checks them.
+    #[zeroize(skip)]
+    displaced_orders: Mutex<Vec<(OrderId, CachedOrder)>>,
     /// Client order ids of every order that was sent, confirmed or not.
     #[zeroize(skip)]
     sent_client_order_ids: Mutex<HashSet<String>>,
@@ -185,6 +189,7 @@ impl BinanceBroker {
             connection_mode: ConnectionMode::Auto,
             quote_asset: "USDT".to_string(),
             order_cache: Mutex::new(BinanceOrderCache::new()),
+            displaced_orders: Mutex::new(Vec::new()),
             sent_client_order_ids: Mutex::new(HashSet::new()),
             pairs_by_id: Mutex::new(HashMap::new()),
             last_account_poll: Mutex::new(None),
@@ -464,7 +469,7 @@ impl BinanceBroker {
             .order_cache
             .lock()
             .expect("Binance order cache mutex poisoned");
-        cache.orders.insert(
+        let earlier = cache.orders.insert(
             order_id,
             CachedOrder {
                 symbol,
@@ -476,6 +481,14 @@ impl BinanceBroker {
                 submitted_at,
             },
         );
+        if let Some(earlier) = earlier
+            && earlier.symbol != symbol
+        {
+            self.displaced_orders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((order_id, earlier));
+        }
     }
 
     pub fn update_cached_order_status(&self, order_id: OrderId, status: OrderState) {
@@ -618,6 +631,10 @@ impl BinanceBroker {
             .order_cache
             .lock()
             .expect("Binance order cache mutex poisoned") = snapshot;
+        self.displaced_orders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         Ok(())
     }
 
@@ -714,7 +731,16 @@ impl BinanceBroker {
                 .order_cache
                 .lock()
                 .expect("Binance order cache mutex poisoned");
-            cache.orders.iter().map(|(k, v)| (*k, v.clone())).collect()
+            let displaced = self
+                .displaced_orders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache
+                .orders
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .chain(displaced.iter().cloned())
+                .collect()
         };
 
         // The id alone can belong to an order of another pair.
@@ -750,7 +776,11 @@ impl BinanceBroker {
                     .order_status(&self.to_binance_symbol(&cached_order.symbol), order_id.0)
                     .is_ok_and(|order| {
                         let status = order_state_from_binance(&order.status);
-                        self.update_cached_order_status(*order_id, status);
+                        // The cache can hold an order of another pair.
+                        let cached = self.get_cached_order(*order_id);
+                        if cached.is_some_and(|c| c.symbol == cached_order.symbol) {
+                            self.update_cached_order_status(*order_id, status);
+                        }
                         client::is_final(&order.status)
                     })
             };
@@ -1813,6 +1843,33 @@ mod tests {
         assert_eq!(
             report.discrepancies,
             [Discrepancy::OrphanOrder {
+                order_id: OrderId(3)
+            }]
+        );
+    }
+
+    /// BTC order 3 and ETH order 3: the cache holds only the second one.
+    #[test]
+    fn reconcile_checks_both_orders_that_share_an_id() {
+        let eth = r#"{"symbol":"ETHUSDT","orderId":3,"status":"NEW","side":"BUY","origQty":"1","executedQty":"0"}"#;
+        let run = |btc: (u16, String)| {
+            let open = open_orders_json(&[eth.to_string()]);
+            let (url, seen) = serve_with(vec![(200, open), btc]);
+            let mut broker = connected_to(&url);
+            cache(&broker, 3, OrderState::Submitted);
+            broker.cache_order(OrderId(3), Symbol::new("ETH"), 1, BrokerSide::Buy, None);
+            let report = broker.reconcile_state().unwrap();
+            let asked = seen.lock().unwrap()[1].clone();
+            assert!(asked.contains("symbol=BTCUSDT&orderId=3&"), "{asked}");
+            let eth = broker.get_cached_order(OrderId(3)).unwrap();
+            assert_eq!(eth.status, OrderState::Submitted);
+            report.discrepancies
+        };
+        assert_eq!(run((200, order_json(3, "FILLED", "2"))), []);
+        let unknown = (400, api_error(-2013, "Order does not exist."));
+        assert_eq!(
+            run(unknown),
+            [Discrepancy::MissingOrder {
                 order_id: OrderId(3)
             }]
         );

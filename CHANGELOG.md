@@ -65,6 +65,7 @@ prices with two decimals.
   that filled a fraction of a coin: it was cut off to a whole number before.
 - Order ids of Binance are unique in one trading pair only. An id that this program saw in
   two pairs is now refused. The new `cancel_order_in` takes the pair too.
+  `reconcile_state` checks both orders.
 - The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
   reconnect never gave up, and more than 64 attempts overflowed the delay.
