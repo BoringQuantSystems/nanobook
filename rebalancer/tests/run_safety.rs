@@ -10,11 +10,14 @@ use nanobook_broker::error::BrokerError;
 use nanobook_broker::ibkr::orders::{OrderOutcome, OrderResult};
 use nanobook_broker::types::{Account, BrokerOrderStatus, OrderId, OrderState, Position, Quote};
 use nanobook_broker::{BrokerSide, ClientOrderId};
-use nanobook_rebalancer::audit::parse_audit_events;
+use nanobook_rebalancer::audit::{AuditLog, log_cron_completed, parse_audit_events};
 use nanobook_rebalancer::broker::{BrokerGateway, BrokerResult};
 use nanobook_rebalancer::config::Config;
+use nanobook_rebalancer::diff::{Action, RebalanceOrder};
 use nanobook_rebalancer::error::{Error, Result};
-use nanobook_rebalancer::execution::{RunOptions, ShutdownFlag, run_with_client};
+use nanobook_rebalancer::execution::{
+    RunOptions, ShutdownFlag, execute_order_with_write_ahead, run_with_client,
+};
 use nanobook_rebalancer::target::TargetSpec;
 
 type Answer = std::result::Result<OrderOutcome, BrokerError>;
@@ -30,6 +33,8 @@ struct Sim {
     open_orders: RefCell<VecDeque<BrokerResult<Vec<BrokerOrderStatus>>>>,
     /// Answers of `execute_limit_order`, in order. Then: filled.
     answers: RefCell<VecDeque<Answer>>,
+    /// The client order ids of `sent`.
+    ids: RefCell<Vec<String>>,
     sent: RefCell<Vec<(BrokerSide, String, u64)>>,
 }
 
@@ -43,6 +48,7 @@ impl Sim {
             quote_age: Cell::new(Duration::ZERO),
             open_orders: RefCell::default(),
             answers: RefCell::default(),
+            ids: RefCell::default(),
             sent: RefCell::default(),
         }
     }
@@ -114,13 +120,16 @@ impl BrokerGateway for Sim {
         side: BrokerSide,
         shares: u64,
         limit_price_cents: i64,
-        _client_order_id: Option<&ClientOrderId>,
+        client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
         _stop: &dyn Fn() -> bool,
     ) -> BrokerResult<OrderResult> {
         self.sent
             .borrow_mut()
             .push((side, symbol.as_str().to_string(), shares));
+        self.ids
+            .borrow_mut()
+            .extend(client_order_id.map(|id| id.as_str().to_string()));
         let status = self
             .answers
             .borrow_mut()
@@ -271,9 +280,25 @@ fn an_open_order_in_a_symbol_of_the_run_stops_it() {
         (open_order(7, Some("A")), true),
         (open_order(8, None), true),
         (open_order(9, Some("OTHER")), false),
+        // IBKR reports an order that it holds as inactive. It can still fill.
+        (
+            BrokerOrderStatus {
+                status: OrderState::Rejected,
+                ..open_order(10, Some("A"))
+            },
+            true,
+        ),
+        (
+            BrokerOrderStatus {
+                status: OrderState::Cancelled,
+                ..open_order(11, Some("A"))
+            },
+            false,
+        ),
     ] {
         let run = Run::new();
         let sim = Sim::new();
+        let symbol = row.symbol.map(|s| s.as_str().to_string());
         sim.open_orders.borrow_mut().push_back(Ok(vec![row]));
         let result = run.go(&sim, &target(BUY_A));
         if conflict {
@@ -282,7 +307,13 @@ fn an_open_order_in_a_symbol_of_the_run_stops_it() {
             result.unwrap();
         }
         assert_eq!(sim.sent().is_empty(), conflict);
-        assert!(run.logged("open_orders_checked"));
+        let events = parse_audit_events(&run.config().audit_path()).unwrap();
+        let check = events
+            .iter()
+            .find(|event| event.event == "open_orders_checked")
+            .unwrap();
+        assert_eq!(check.data["account"], "DU1");
+        assert_eq!(check.data["symbols"][0], serde_json::json!(symbol));
     }
 }
 
@@ -505,4 +536,130 @@ fn a_refused_order_does_not_stop_the_other_buys() {
     let result = run.go(&sim, &target(&[("A", 0.1), ("B", 0.1)]));
     assert!(matches!(&result, Err(Error::Order(m)) if m.contains("1 failed")));
     assert_eq!(sim.sent().len(), 2);
+}
+
+// === Position flips ===
+
+/// The order that opens the new side waits until every closing order is done.
+#[test]
+fn a_flip_opens_the_new_side_only_after_the_old_one_is_closed() {
+    let flip = target(&[("A", -0.1)]);
+    let mut sim = Sim::new();
+    // 1,000 shares long to 1,000 short: both halves have the same size and side.
+    sim.positions = vec![("A", 1_000)];
+    let sell = (BrokerSide::Sell, "A".to_string(), 1_000);
+    Run::new().go(&sim, &flip).unwrap();
+    assert_eq!(sim.sent(), [sell.clone(), sell.clone()]);
+    let ids = sim.ids.take();
+    assert_ne!(ids[0], ids[1], "the broker must be able to tell them apart");
+
+    sim.sent.take();
+    sim.answers
+        .borrow_mut()
+        .push_back(Ok(OrderOutcome::PartialFill));
+    let run = Run::new();
+    assert!(run.go(&sim, &flip).is_err());
+    assert_eq!(sim.sent(), [sell]);
+    assert!(run.logged("order_skipped"));
+}
+
+#[test]
+fn a_cash_account_cannot_flip_to_a_short_position() {
+    let mut run = Run::new();
+    run.account_type = "cash";
+    let mut sim = Sim::new();
+    sim.positions = vec![("A", 1_000)];
+    let result = run.go(&sim, &target(&[("A", -0.1)]));
+    assert!(matches!(result, Err(Error::RiskFailed(_))), "{result:?}");
+    assert!(sim.sent().is_empty());
+}
+
+// === Amounts, windows and shutdown ===
+
+#[test]
+fn the_smallest_trade_keeps_its_cents() {
+    // A trade of 16,400.00 dollars, and a minimum of one cent more. In binary,
+    // 16400.01 * 100 is a little less than 1,640,001.
+    let small = &[("A", 0.0164)];
+    for (minimum, trades) in [(16_400.0, 1), (16_400.01, 0)] {
+        let sim = Sim::new();
+        let constraints = serde_json::json!({"min_trade_usd": minimum});
+        Run::new()
+            .go(&sim, &target_with(small, constraints))
+            .unwrap();
+        assert_eq!(sim.sent().len(), trades, "minimum {minimum}");
+    }
+    // A value that is no amount of money stops the run.
+    let huge = serde_json::json!({"min_trade_usd": 1e18});
+    let sim = Sim::new();
+    let result = Run::new().go(&sim, &target_with(BUY_A, huge));
+    assert!(matches!(result, Err(Error::Config(_))), "{result:?}");
+    assert!(sim.sent().is_empty());
+}
+
+/// An upgrade must not repeat a window that an older version completed.
+#[test]
+fn a_window_that_an_older_version_completed_does_not_run_again() {
+    let mut run = Run::new();
+    run.opts.cron_mode = true;
+    let old_id = TargetSpec::from_json(&target(BUY_A))
+        .unwrap()
+        .legacy_window_id();
+    let mut log = AuditLog::open_in(&run.config().audit_path(), run.dir.path()).unwrap();
+    log_cron_completed(&mut log, 5, &old_id, 1, 1, 0).unwrap();
+    drop(log);
+
+    let sim = Sim::new();
+    let result = run.go(&sim, &target(BUY_A));
+    assert!(
+        matches!(
+            result,
+            Err(Error::IdempotencyRejection {
+                sequence_number: 5,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(sim.sent().is_empty());
+}
+
+/// The request can come after the loop looked and before the order goes out.
+#[test]
+fn an_order_is_not_sent_after_a_shutdown_request() {
+    let run = Run::new();
+    let sim = Sim::new();
+    let mut log = AuditLog::open_in(&run.config().audit_path(), run.dir.path()).unwrap();
+    let order = RebalanceOrder {
+        symbol: Symbol::new("A"),
+        action: Action::Buy,
+        shares: 10,
+        limit_price_cents: 10_000,
+        notional_cents: 100_000,
+        description: "open",
+    };
+    let send = |log: &mut AuditLog, sim: &Sim, stop: &dyn Fn() -> bool| {
+        execute_order_with_write_ahead(
+            sim,
+            log,
+            &order,
+            &ClientOrderId::derive("t", "A", BrokerSide::Buy, 10),
+            Duration::from_secs(1),
+            1,
+            "t",
+            stop,
+        )
+    };
+    let result = send(&mut log, &sim, &|| true);
+    assert!(matches!(result, Err(Error::Aborted(_))), "{result:?}");
+    assert!(sim.sent().is_empty());
+    assert_eq!(run.events().last().unwrap(), "order_failed");
+
+    // Also not on a second attempt.
+    sim.answers
+        .borrow_mut()
+        .push_back(Err(BrokerError::RateLimit));
+    let result = send(&mut log, &sim, &|| !sim.sent().is_empty());
+    assert!(matches!(result, Err(Error::Aborted(_))), "{result:?}");
+    assert_eq!(sim.sent().len(), 1);
 }

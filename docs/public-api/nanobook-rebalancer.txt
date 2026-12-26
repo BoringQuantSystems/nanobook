@@ -104,6 +104,7 @@ pub fn nanobook_rebalancer::audit::log_idempotency_rejection(&mut nanobook_rebal
 pub fn nanobook_rebalancer::audit::log_kill_completed(&mut nanobook_rebalancer::audit::AuditLog, &str, usize, f64) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_kill_completed_with_summary(&mut nanobook_rebalancer::audit::AuditLog, &str, usize, usize, f64, &[alloc::string::String]) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_kill_requested(&mut nanobook_rebalancer::audit::AuditLog, &str, &str) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::log_open_orders_checked(&mut nanobook_rebalancer::audit::AuditLog, &str, &[nanobook_broker::types::BrokerOrderStatus]) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_failed(&mut nanobook_rebalancer::audit::AuditLog, &str, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_failed_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &str, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_filled(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_broker::ibkr::orders::OrderResult) -> nanobook_rebalancer::error::Result<()>
@@ -815,6 +816,7 @@ pub nanobook_rebalancer::recovery::RecoveredOrder::shares: i64
 pub nanobook_rebalancer::recovery::RecoveredOrder::submitted: bool
 pub nanobook_rebalancer::recovery::RecoveredOrder::symbol: nanobook::types::Symbol
 impl nanobook_rebalancer::recovery::RecoveredOrder
+pub fn nanobook_rebalancer::recovery::RecoveredOrder::has_unknown_end(&self) -> bool
 pub fn nanobook_rebalancer::recovery::RecoveredOrder::is_incomplete(&self) -> bool
 impl core::clone::Clone for nanobook_rebalancer::recovery::RecoveredOrder
 pub fn nanobook_rebalancer::recovery::RecoveredOrder::clone(&self) -> nanobook_rebalancer::recovery::RecoveredOrder
@@ -947,6 +949,7 @@ impl nanobook_rebalancer::target::TargetSpec
 pub fn nanobook_rebalancer::target::TargetSpec::as_target_pairs(&self) -> alloc::vec::Vec<(nanobook::types::Symbol, f64)>
 pub fn nanobook_rebalancer::target::TargetSpec::from_json(&str) -> nanobook_rebalancer::error::Result<Self>
 pub fn nanobook_rebalancer::target::TargetSpec::idempotency_scope(&self) -> alloc::string::String
+pub fn nanobook_rebalancer::target::TargetSpec::legacy_window_id(&self) -> alloc::string::String
 pub fn nanobook_rebalancer::target::TargetSpec::load(&std::path::Path) -> nanobook_rebalancer::error::Result<Self>
 pub fn nanobook_rebalancer::target::TargetSpec::symbols(&self) -> alloc::vec::Vec<nanobook::types::Symbol>
 pub fn nanobook_rebalancer::target::TargetSpec::window_id(&self) -> alloc::string::String

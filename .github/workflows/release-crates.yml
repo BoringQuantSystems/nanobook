@@ -51,13 +51,16 @@ jobs:
             local pkg="$1"
             local current
             current="$(cargo pkgid -p "$pkg" | sed -E 's/.*[@#]([0-9]+\.[0-9]+\.[0-9]+.*)/\1/')"
-            local published
-            published="$(cargo search "$pkg" --limit 1 | head -1 | sed -nE 's/.*"([0-9]+\.[0-9]+\.[0-9]+[^"]*)".*/\1/p')"
-            if [ "$current" = "$published" ]; then
+            # The index lists every version, one JSON object per line. It fails
+            # the job when it cannot be read.
+            local index="https://index.crates.io/${pkg:0:2}/${pkg:2:2}/$pkg"
+            local versions
+            versions="$(curl -fsS --retry 3 "$index" | jq -r .vers)"
+            if grep -Fxq "$current" <<< "$versions"; then
               echo "$pkg $current already published — skipping"
               return 0
             fi
-            echo "publishing $pkg $current (crates.io has $published)"
+            echo "publishing $pkg $current (crates.io has $(tail -1 <<< "$versions"))"
             cargo publish -p "$pkg"
           }
           publish_if_new nanobook-broker

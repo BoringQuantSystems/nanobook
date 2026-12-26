@@ -46,6 +46,8 @@ prices with two decimals.
   confirmation.
 - Account values and positions could come from another account of the same login, in
   another currency, or from an incomplete answer. `with_account` selects the account.
+- An order id could be used twice after orders of other programs were seen. A new id is
+  now above every id in the reports.
 - After a disconnect, the fill of an order was guessed from the position, without the
   side of the order and without the shares held before it.
 
@@ -56,7 +58,10 @@ prices with two decimals.
   `OrderUnconfirmed` when the exchange cannot tell.
 - `open_orders` was always empty and `cancel_order` was always refused. Both work now, and
   open orders are read from the endpoint that has them.
-- Numbers that could not be read became 0. They are now errors.
+- Numbers that could not be read became 0. They are now errors. So is the end of an order
+  that filled a fraction of a coin: it was cut off to a whole number before.
+- Order ids of Binance are unique in one trading pair only. An id that this program saw in
+  two pairs is now refused. The new `cancel_order_in` takes the pair too.
 - The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
   reconnect never gave up, and more than 64 attempts overflowed the delay.
@@ -70,20 +75,26 @@ prices with two decimals.
   them. It now reads all open orders of the account and refuses to start.
 - Purchases could go out before the sales that pay for them, or without them. Trades that
   close a position now go first, and nothing is opened after one that did not fill.
+- A change from long to short, or from short to long, was one order that counted as
+  closing. It is now two orders: one closes the position, and one opens the new position
+  after all closing trades are done. `max_orders_per_run` counts both.
 - Nothing checked cash or buying power. The new "Funding" check does.
 - A symbol without a price was left out of the plan, and the run looked complete. It is
   now an error. Prices and open orders are checked again after the confirmation prompt.
 - A run with failed or partly filled orders ended as a success, and `--cron-mode` counted
   the window as done. It now ends with an error, and the window stays open.
 - A run stopped by SIGTERM ended as a success. It now cancels the current order, waits
-  for the confirmation and exits with code 3. A failed kill also exits with 3, not 0.
+  for the confirmation and exits with code 3. When the broker does not confirm the end,
+  the code is 1. A failed kill also exits with 3, not 0.
 - `kill` could signal a process that has nothing to do with the rebalancer when the PID
   file was old, and reported success when the broker could not be read. With
   `guaranteed_kill_switch`, it now always checks the broker, also after a clean exit and
   without a runner. A runner that hangs is stopped by force first.
 - `recover` matched an order at the broker by its quantity. It now uses the client order
   id. It reports an error when the broker does not answer or the position changed.
-  Orders of earlier runs no longer mix with the last one.
+  An order of an earlier run without a known end stays in view until a later run of the
+  same account finds that the broker does not show it as open any more. `kill` uses the
+  same rule. An interrupted `recover` can run again.
 - The record of an order now reaches the disk before the order goes out, also in a build
   without `write_ahead_logging`.
 - `run` did not write `rebalancer.pid`, so `kill` found nothing. Two runs could also start
@@ -93,9 +104,9 @@ prices with two decimals.
 - `recover` and `kill` read prices in the audit log as cents. They are dollars.
 - `constraints.min_trade_usd` in `target.json` had no effect, and `constraints` accepted
   values without a sense, such as a negative leverage.
+- An event that was logged after a line cut off by a crash became part of that line.
 - The id of a cron window could change with the Rust version, so a window could run twice.
-  It now has a fixed definition. **The id differs from the one of 0.10.2:** a window that
-  0.10.2 completed is not recognised after the update.
+  It now has a fixed definition. Windows that 0.10.2 completed are still recognised.
 
 #### Fixed: risk
 

@@ -628,4 +628,27 @@ mod tests {
         assert_eq!(open[0].remaining_quantity, 55);
         assert_eq!(open[0].avg_fill_price_cents, 12_345);
     }
+
+    #[test]
+    fn a_lookup_keeps_the_size_and_the_end_of_an_order() {
+        for (fill_mode, end, filled) in [
+            (FillMode::ImmediateFull, OrderState::Filled, 30),
+            (FillMode::ImmediatePartial(0.5), OrderState::Cancelled, 15),
+        ] {
+            let mut broker = MockBroker::builder().fill_mode(fill_mode).build();
+            broker.connect().unwrap();
+            let id = ClientOrderId::derive("t", "AAPL", BrokerSide::Buy, 30);
+            let order = BrokerOrder {
+                quantity: 30,
+                client_order_id: Some(id.clone()),
+                ..market_order()
+            };
+            let order_id = broker.submit_order(&order).unwrap();
+            let find = || broker.find_order(&aapl(), id.as_str()).unwrap().unwrap();
+            assert_eq!(find().filled_quantity, filled);
+            // An order that filled already does not become a cancelled one.
+            broker.cancel_order(order_id).unwrap();
+            assert_eq!((find().status, find().filled_quantity), (end, filled));
+        }
+    }
 }

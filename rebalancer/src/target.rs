@@ -206,6 +206,8 @@ impl TargetSpec {
     ///
     /// This ensures that changes to the target portfolio result in a new
     /// window_id, allowing independent execution of different rebalance windows.
+    ///
+    /// Versions before 0.11 used another hash. [`Self::legacy_window_id`] gives it.
     pub fn window_id(&self) -> String {
         use sha2::{Digest, Sha256};
 
@@ -223,6 +225,23 @@ impl TargetSpec {
             .take(8)
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+
+    /// The window id that versions before 0.11 wrote to the audit log.
+    ///
+    /// Only for reading: a window that such a version completed must not run a
+    /// second time after an upgrade. New entries use [`Self::window_id`].
+    pub fn legacy_window_id(&self) -> String {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut hasher = DefaultHasher::new();
+        self.idempotency_scope().hash(&mut hasher);
+        for target in &self.targets {
+            target.symbol.hash(&mut hasher);
+            target.weight.to_bits().hash(&mut hasher);
+        }
+        format!("{:x}", hasher.finish())
     }
 }
 

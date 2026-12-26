@@ -21,7 +21,7 @@ normally. Treat live execution on Windows as unsupported until this gap closes.
 
 ### Graceful-only mode
 
-The default behavior is to signal the running process and let the graceful shutdown path end the current order, skip queued orders, and write a completion event. The command then reads the audit log. **It does not ask the broker.** It fails when an order in the log has no known end or when a line of the log cannot be read.
+The default behavior is to signal the running process and let the graceful shutdown path end the current order, skip queued orders, and write a completion event. The command then reads the audit log. **It does not ask the broker.** It fails when an order in the log has no known end or when a line of the log cannot be read. An order of an earlier run counts too, until a later run of the same account found no open order in its symbol.
 
 Expected audit sequence:
 
@@ -44,9 +44,9 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
 
 2. **Forceful broker-cancel phase**
    - Always runs, also after a clean exit and when no runner was alive.
-   - Holds the run lock, so that no new run can start in the meantime.
+   - Holds the run lock from the end of the runner on, so that no new run can start in the meantime.
    - Connect directly to the broker using configured connection settings.
-   - Query cancellable open orders.
+   - Query cancellable open orders, including those that IBKR holds as inactive.
    - Cancel each order and verify cancellation with retry/backoff.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
    - Fail when an order remains, when a cancel is not confirmed, or when the order list cannot be read.
@@ -86,6 +86,7 @@ Graceful timeout followed by broker cancellation:
 ```text
 kill_requested(method=two_phase)
 kill_phase1_started
+kill_runner_forced
 kill_phase2_started
 kill_phase2_completed
 kill_completed(method=forced)

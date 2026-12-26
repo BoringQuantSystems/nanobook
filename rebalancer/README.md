@@ -19,8 +19,8 @@ both safety features:
 cargo install nanobook-rebalancer --features write_ahead_logging,guaranteed_kill_switch
 ```
 
-- `write_ahead_logging`: `rebalancer recover` can ask the broker what became of each
-  order of an interrupted run.
+- `write_ahead_logging`: `rebalancer recover` can ask the broker what became of an
+  order that was sent, or about to be sent, and has no known end in the log.
 - `guaranteed_kill_switch`: `rebalancer kill` connects to the broker, cancels the open
   orders of the configured client id and checks that they are gone. Without this
   feature, `kill` stops the program and reads the audit log only. Unix only.
@@ -58,9 +58,14 @@ On Windows, `kill` does not work. Do not send orders from Windows.
 
 A run does not start, or stops before the first order, when:
 
-- the account has an open order in a symbol of the run, from any program or by hand;
+- the account has an open order in a symbol of the run, from any program or by hand,
+  also one that IBKR holds as inactive;
 - the open orders, the positions or a price cannot be read;
 - a quote is older than `quote_staleness_threshold_sec`, also after the prompt.
+
+A change from long to short, or from short to long, is two orders: one closes the
+position, and one opens the new position after all closing trades. Both count for
+`max_orders_per_run`.
 
 Between two orders:
 
@@ -94,8 +99,8 @@ the IB Gateway paper-trading account.
 - `0` — success
 - `1` — general error (config, connection, order, and the rest)
 - `2` — a pre-trade risk check failed
-- `3` — aborted: kill-switch failure, a run stopped by SIGTERM, or the confirmation
-  prompt could not run
+- `3` — aborted: kill-switch failure, a run stopped by SIGTERM after the broker
+  confirmed the end of the last order, or the confirmation prompt could not run
 
 A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
 when the end of an order is unknown.

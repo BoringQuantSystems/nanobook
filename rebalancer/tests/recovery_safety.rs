@@ -88,7 +88,73 @@ fn an_announced_order_needs_a_look_at_the_broker() {
 }
 
 #[test]
-fn the_orders_of_an_earlier_run_do_not_mix_with_the_last_run() {
+fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
+    let started = |account: &str| ("run_started", serde_json::json!({"account": account}));
+    let checked = |account: &str, open: &[&str]| {
+        (
+            "open_orders_checked",
+            serde_json::json!({"account": account, "count": open.len(), "symbols": open}),
+        )
+    };
+    for (later, settled) in [
+        // The new run stopped before it asked the broker.
+        (vec![started("DU1")], false),
+        (vec![started("DU1"), checked("DU1", &["AAPL"])], false),
+        (vec![started("DU2"), checked("DU2", &[])], false),
+        (vec![started("DU1"), checked("DU1", &["MSFT"])], true),
+        (vec![started("DU1"), checked("DU1", &[])], true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut events = vec![started("DU1"), ("order_sending", announced())];
+        events.extend(later.clone());
+        write_log(&config, dir.path(), &events);
+
+        // The configured account is DU1.
+        let result = run_recover(&config, &spec(), true, None);
+        assert_eq!(result.is_ok(), settled, "{later:?}");
+        if later[0] == started("DU1") {
+            let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+            assert_eq!(state.orders.is_empty(), settled, "{later:?}");
+            assert_eq!(action == RecoveryAction::Restart, settled, "{later:?}");
+        }
+    }
+}
+
+/// The last run can end well while an order of an earlier run is still open.
+#[test]
+fn a_complete_run_does_not_hide_an_open_order_of_an_earlier_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = ("run_started", serde_json::json!({"account": "DU1"}));
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            start.clone(),
+            ("order_sending", announced()),
+            start,
+            (
+                "open_orders_checked",
+                serde_json::json!({"account": "DU1", "count": 1, "symbols": ["AAPL"]}),
+            ),
+            ("run_completed", serde_json::json!({})),
+        ],
+    );
+    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+    assert_eq!(state.orders.len(), 1);
+    assert!(!state.run_completed);
+    assert_ne!(action, RecoveryAction::Restart);
+}
+
+#[test]
+fn both_orders_of_a_flip_are_followed() {
+    let order = |action: &str, id: &str| {
+        serde_json::json!({
+            "symbol": "AAPL", "action": action, "shares": 50, "limit": 160.0,
+            "client_order_id": id
+        })
+    };
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     write_log(
@@ -96,14 +162,86 @@ fn the_orders_of_an_earlier_run_do_not_mix_with_the_last_run() {
         dir.path(),
         &[
             ("run_started", serde_json::json!({})),
-            ("order_sending", announced()),
-            ("run_started", serde_json::json!({})),
+            (
+                "diff_computed",
+                serde_json::json!({"orders": [order("SELL", ""), order("SELL SHORT", "")]}),
+            ),
+            ("order_sending", order("SELL", "nb-1")),
+            (
+                "order_submitted",
+                serde_json::json!({"symbol": "AAPL", "ibkr_id": 1}),
+            ),
+            (
+                "order_filled",
+                serde_json::json!({"symbol": "AAPL", "ibkr_id": 1}),
+            ),
+            ("order_sending", order("SELL SHORT", "nb-2")),
         ],
     );
-    let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
-    assert!(state.orders.is_empty());
-    // The next run reads the open orders and the positions itself.
-    assert_eq!(action, RecoveryAction::Restart);
+    let (state, _) = reconstruct_state(&config.audit_path()).unwrap();
+    let [closing, opening] = &state.orders[..] else {
+        panic!("{:?}", state.orders);
+    };
+    assert_eq!(closing.client_order_id.as_deref(), Some("nb-1"));
+    assert!(closing.filled);
+    assert_eq!(opening.client_order_id.as_deref(), Some("nb-2"));
+    assert!(opening.is_incomplete());
+}
+
+#[cfg(feature = "write_ahead_logging")]
+fn row(status: OrderState) -> BrokerOrderStatus {
+    BrokerOrderStatus {
+        id: OrderId(9),
+        symbol: Some(Symbol::new("AAPL")),
+        status,
+        filled_quantity: 0,
+        remaining_quantity: 50,
+        avg_fill_price_cents: 0,
+        client_order_id: Some("nb-1".into()),
+    }
+}
+
+/// A recovery that found the order live, or that stopped after its first
+/// record, asks again the next time.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn recovery_can_run_again_until_the_order_is_over() {
+    // IBKR also reports an order that it holds as inactive as refused.
+    for live in [OrderState::Submitted, OrderState::Rejected] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        write_log(
+            &config,
+            dir.path(),
+            &[
+                ("run_started", serde_json::json!({"account": "DU1"})),
+                ("order_sending", announced()),
+                // A later run for another account.
+                ("run_started", serde_json::json!({"account": "DU2"})),
+            ],
+        );
+        let names = || -> Vec<String> {
+            nanobook_rebalancer::audit::parse_audit_events(&config.audit_path())
+                .unwrap()
+                .into_iter()
+                .skip(3)
+                .map(|event| event.event)
+                .collect()
+        };
+        let broker = connected();
+        broker.set_open_order_statuses(vec![row(live)]);
+        for _ in 0..2 {
+            let result = run_recover(&config, &spec(), false, Some(&broker));
+            assert!(is_manual_review(result));
+            assert_eq!(names(), ["order_submitted"]);
+        }
+
+        broker.cancel_order(OrderId(9)).unwrap();
+        run_recover(&config, &spec(), false, Some(&broker)).unwrap();
+        assert_eq!(names(), ["order_submitted", "order_filled"]);
+        run_recover(&config, &spec(), false, Some(&broker)).unwrap();
+        assert_eq!(names().len(), 2);
+    }
 }
 
 #[test]
@@ -171,5 +309,37 @@ fn a_failed_cancel_is_settled_only_by_a_success_for_the_same_order() {
         );
         let (_, got) = reconstruct_state(&config.audit_path()).unwrap();
         assert_eq!(got, action, "success for order {second}");
+    }
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_failed_cancel_of_an_earlier_run_counts_until_no_order_is_open() {
+    for (open, action) in [
+        (None, RecoveryAction::ManualReview),
+        (Some(1), RecoveryAction::ManualReview),
+        (Some(0), RecoveryAction::Restart),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let start = ("run_started", serde_json::json!({"account": "DU1"}));
+        let mut events = vec![
+            start.clone(),
+            (
+                "cancel_result",
+                serde_json::json!({"order_id": 5, "success": false}),
+            ),
+            start,
+        ];
+        events.extend(open.map(|count| {
+            (
+                "open_orders_checked",
+                serde_json::json!({"account": "DU1", "count": count, "symbols": vec!["X"; count]}),
+            )
+        }));
+        events.push(("run_completed", serde_json::json!({})));
+        write_log(&config, dir.path(), &events);
+        let (_, got) = reconstruct_state(&config.audit_path()).unwrap();
+        assert_eq!(got, action, "{open:?} open orders");
     }
 }

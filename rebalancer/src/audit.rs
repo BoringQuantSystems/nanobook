@@ -181,6 +181,20 @@ pub fn parse_audit_events_from_str(contents: &str) -> Result<Vec<AuditEvent>> {
     Ok(events)
 }
 
+/// True for an empty file and for a file whose last line is complete.
+fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
+}
+
 /// Return the highest checkpoint sequence number currently present in an audit log.
 ///
 /// Missing logs are treated as empty so the first run can create the file. Corrupt
@@ -527,7 +541,12 @@ impl AuditLog {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(path)?;
+        let mut file = opts.open(path)?;
+        // A crash can leave half a line at the end. A new event on the same line
+        // would be lost with it.
+        if !ends_with_newline(path)? {
+            file.write_all(b"\n")?;
+        }
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -1033,6 +1052,48 @@ pub const ORDER_UNCONFIRMED_EVENT: &str = "order_unconfirmed";
 /// Name of the event with the number of live orders that a run found at its start.
 /// A count of 0 settles every order that an earlier run left open.
 pub const OPEN_ORDERS_CHECKED_EVENT: &str = "open_orders_checked";
+
+/// Record which open orders the broker showed for `account`.
+///
+/// The record settles earlier orders of the same account without a known end:
+/// an order whose symbol is not in the list has ended. `symbols` holds `null`
+/// for an order without a readable symbol, which can be any order.
+pub fn log_open_orders_checked(
+    audit: &mut AuditLog,
+    account: &str,
+    open_orders: &[nanobook_broker::BrokerOrderStatus],
+) -> Result<()> {
+    let symbols: Vec<Option<&str>> = open_orders
+        .iter()
+        .map(|order| order.symbol.as_ref().map(|symbol| symbol.as_str()))
+        .collect();
+    audit.log(
+        OPEN_ORDERS_CHECKED_EVENT,
+        serde_json::json!({
+            "account": account,
+            "count": open_orders.len(),
+            "symbols": symbols,
+        }),
+    )
+}
+
+/// True when an [`OPEN_ORDERS_CHECKED_EVENT`] with these fields shows that an
+/// earlier order in `symbol`, sent for `account`, is no longer open.
+///
+/// A record without the account or without the symbols settles nothing.
+pub(crate) fn open_orders_check_settles(
+    data: &serde_json::Value,
+    account: Option<&str>,
+    symbol: &str,
+) -> bool {
+    let checked = data.get("account").and_then(serde_json::Value::as_str);
+    checked.is_some()
+        && checked == account
+        && data
+            .get("symbols")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|open| open.iter().all(|s| s.as_str().is_some_and(|s| s != symbol)))
+}
 
 /// Record that an order is about to be sent. Durable before the call returns.
 pub fn log_order_sending(
@@ -1621,6 +1682,28 @@ pub fn log_idempotency_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crash can cut a line off. The next event must not become part of it.
+    #[test]
+    fn an_event_after_a_cut_off_line_gets_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let cut_off = r#"{"event":"order_sub"#;
+        fs::write(&path, cut_off).unwrap();
+        for _ in 0..2 {
+            let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+            log.log_simple("kill_requested").unwrap();
+        }
+        let contents = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], cut_off);
+        for line in &lines[1..] {
+            parse_audit_events_from_str(line).unwrap();
+        }
+        // The damage stays visible.
+        assert!(parse_audit_events(&path).is_err());
+    }
 
     #[test]
     fn audit_log_writes_jsonl() {

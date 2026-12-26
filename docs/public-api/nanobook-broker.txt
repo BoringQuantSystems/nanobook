@@ -348,6 +348,7 @@ impl nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::block_reconciliation(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::cache_order(&self, nanobook_broker::OrderId, nanobook::types::Symbol, i64, nanobook_broker::BrokerSide, core::option::Option<alloc::string::String>)
 pub fn nanobook_broker::binance::BinanceBroker::cached_positions(&self) -> alloc::vec::Vec<nanobook_broker::Position>
+pub fn nanobook_broker::binance::BinanceBroker::cancel_order_in(&self, &nanobook::types::Symbol, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::check_duplicate_client_order_id(&self, &str) -> bool
 pub fn nanobook_broker::binance::BinanceBroker::clear_cache(&self)
 pub fn nanobook_broker::binance::BinanceBroker::connection_mode(&self) -> nanobook_broker::binance::ConnectionMode

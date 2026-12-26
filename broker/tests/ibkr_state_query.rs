@@ -81,12 +81,8 @@ fn test_ibkr_order_status_fully_filled() {
 
 #[test]
 fn test_connect_without_gateway_fails_and_leaves_no_client() {
-    // A loopback port that was just released: the TCP connect is refused at
-    // once (a fixed port could be filtered and hang).
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // Nothing can listen on port 0, so the connection always fails at once.
+    let port = 0;
     let mut broker = IbkrBroker::new("127.0.0.1", port, 100);
 
     let result = broker.connect();

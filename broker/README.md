@@ -15,13 +15,16 @@ TWS API) and Binance (spot REST) adapters behind feature flags.
 
 ## Order handling
 
-An order call ends in one of three ways:
+A call that **sends** an order ends in one of three ways:
 
 - `Ok`: the broker confirmed the state that you get.
 - An error for which `BrokerError::order_may_be_live()` is false: the broker refused
   the order, or it was not sent.
 - `OrderUnconfirmed` or `ConnectionLost`: the order **may be live or filled**. Do not
   send it again. Look it up with `find_order` and its client order id first.
+
+This is about sending only. A failed `cancel_order` or `order_status` says nothing about
+the order that exists already: it can still be live, whatever `order_may_be_live()` says.
 
 `IbkrClient::execute_limit_order` waits until an order is over. After the timeout it
 cancels the rest and waits for the confirmation of that cancel. Fills count from the

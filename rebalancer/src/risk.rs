@@ -134,15 +134,21 @@ fn funding_check(
         |shares: i64, order: &RebalanceOrder| shares.saturating_mul(order.limit_price_cents);
     let mut needed = 0_i64;
     let mut freed = 0_i64;
+    // What earlier orders of this list closed is gone for the later ones.
+    let mut held_now = current_qty.clone();
     for order in orders {
-        let held = current_qty.get(&order.symbol).copied().unwrap_or(0);
+        let held = held_now.entry(order.symbol).or_insert(0);
         let side = action_to_side(order.action);
         // The part of the order that closes a position. The rest opens one.
         let closing = match side {
-            BrokerSide::Sell => held.max(0),
-            BrokerSide::Buy => held.min(0).saturating_abs(),
+            BrokerSide::Sell => (*held).max(0),
+            BrokerSide::Buy => (*held).min(0).saturating_abs(),
         }
         .min(order.shares);
+        *held = match side {
+            BrokerSide::Sell => held.saturating_sub(order.shares),
+            BrokerSide::Buy => held.saturating_add(order.shares),
+        };
         let opening = order.shares - closing;
         match account_type {
             AccountType::Cash if side == BrokerSide::Sell && opening > 0 => {
@@ -244,6 +250,32 @@ mod tests {
         );
 
         assert!(!report.has_failures());
+    }
+
+    #[test]
+    fn the_opening_half_of_a_flip_does_not_close_the_position_again() {
+        let order = |action, shares| RebalanceOrder {
+            symbol: aapl(),
+            action,
+            shares,
+            limit_price_cents: 10_000,
+            notional_cents: shares * 10_000,
+            description: "flip to short",
+        };
+        let orders = [order(Action::Sell, 40), order(Action::SellShort, 40)];
+        let held = FxHashMap::from_iter([(aapl(), 40)]);
+        let poor = Account {
+            cash_cents: 0,
+            buying_power_cents: -1,
+            ..account(10_000_000)
+        };
+
+        let cash = funding_check(&orders, &account(10_000_000), AccountType::Cash, &held);
+        assert_eq!(cash.status, RiskStatus::Fail);
+        assert!(cash.detail.contains("short"), "{}", cash.detail);
+        // 40 shares close and free the money for the 40 that open, minus one cent.
+        let margin = funding_check(&orders, &poor, AccountType::Margin, &held);
+        assert_eq!(margin.status, RiskStatus::Fail, "{}", margin.detail);
     }
 
     #[test]

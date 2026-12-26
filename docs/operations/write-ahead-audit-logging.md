@@ -16,7 +16,7 @@ Write-ahead audit logging records an intent before every broker operation that c
 
 Read-only diagnostic commands may call the broker directly. The write-ahead model applies to the live execution path and shared cancellation paths where incomplete state can affect future trading decisions.
 
-The intent of an order is on disk (`fsync`) before the order goes to the broker. A build without the `write_ahead_logging` feature writes `order_sending` in the same place, with the same fields.
+The intent of an order is on disk (`fsync`) before the order goes to the broker. A build without the `write_ahead_logging` feature writes `order_sending` in the same place. That event has the order and its client order id, but not the fields `timestamp`, `execution_context`, `sequence_number` and `checkpoint` of `order_intent`; its time is in `ts`.
 
 `order_unconfirmed` means that the order may be live or filled. The run stops there and sends nothing more.
 

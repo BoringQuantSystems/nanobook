@@ -8,7 +8,7 @@ use nanobook_broker::ibkr::orders;
 use nanobook_broker::{
     BrokerSide, ClientOrderId,
     error::BrokerError,
-    types::{Account, BrokerOrderStatus, Position, Quote},
+    types::{Account, BrokerOrderStatus, OrderState, Position, Quote},
 };
 
 use crate::config::Config;
@@ -20,6 +20,15 @@ pub fn as_connection_error<T>(result: BrokerResult<T>) -> Result<T> {
     result.map_err(|e| Error::Connection(e.to_string()))
 }
 
+/// True for an entry of a broker's open-order list that can still fill.
+///
+/// IBKR reports an order as `Inactive` when it refused the order, but also when
+/// it holds an order that can become active again. The adapter maps both to
+/// [`OrderState::Rejected`], so in a list of *open* orders that state is not an end.
+pub(crate) fn may_still_fill(order: &BrokerOrderStatus) -> bool {
+    !matches!(order.status, OrderState::Filled | OrderState::Cancelled)
+}
+
 /// Minimal broker API needed by the rebalancer runtime.
 pub trait BrokerGateway {
     fn account_summary(&self) -> BrokerResult<Account>;
@@ -29,6 +38,7 @@ pub trait BrokerGateway {
     /// Live orders of the account in instruments that this gateway trades,
     /// from every source: this program, other API clients and manual entry.
     ///
+    /// A row with the state `Rejected` counts as live: IBKR can still hold it.
     /// Return an error when the list cannot be read in full. A run does not
     /// start while one of these orders is in a symbol that it may trade.
     fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>>;
@@ -93,7 +103,7 @@ impl BrokerGateway for IbkrClient {
         Ok(self
             .all_open_orders()?
             .into_iter()
-            .filter(|order| order.is_usd_stock && order.status.is_live())
+            .filter(|order| order.is_usd_stock && may_still_fill(&order.status))
             .map(|order| order.status)
             .collect())
     }
@@ -123,9 +133,14 @@ impl BrokerGateway for IbkrClient {
     }
 
     fn cancel_order(&self, order_id: u64) -> BrokerResult<()> {
-        let order_id = i32::try_from(order_id)
-            .map_err(|_| BrokerError::Order("order id exceeds i32::MAX".into()))?;
-        self.cancel_order(order_id)
+        // An order from TWS has a negative id, stored as `id as u64`.
+        let narrow = order_id as i32;
+        if narrow as u64 != order_id {
+            return Err(BrokerError::Order(format!(
+                "order id {order_id} is not an IBKR order id"
+            )));
+        }
+        self.cancel_order(narrow)
     }
 }
 

@@ -67,6 +67,10 @@ pub struct CurrentPosition {
 ///
 /// Positions in current but NOT in targets get closed.
 ///
+/// A change from long to short, or from short to long, becomes two orders: one
+/// closes the position and one opens the new one. The minimum applies to both
+/// together.
+///
 /// Trades that close exposure come first, so that their proceeds and their
 /// buying power are there before the trades that open exposure.
 pub fn compute_diff(
@@ -152,14 +156,31 @@ pub fn compute_diff(
 
         let (action, desc) = classify_trade(current_qty, diff_qty);
 
-        orders.push(RebalanceOrder {
-            symbol: sym,
-            action,
-            shares: diff_qty.abs(),
-            limit_price_cents: limit,
-            notional_cents: notional,
-            description: desc,
-        });
+        // The part that closes the position does not depend on other trades. The
+        // part that opens one must wait until all closing trades are done.
+        let closing = if (current_qty > 0) == is_buy {
+            0
+        } else {
+            current_qty.abs().min(diff_qty.abs())
+        };
+        let opening = diff_qty.abs() - closing;
+        let opening_action = if is_buy {
+            Action::Buy
+        } else {
+            Action::SellShort
+        };
+        for (action, shares) in [(action, closing), (opening_action, opening)] {
+            if shares > 0 {
+                orders.push(RebalanceOrder {
+                    symbol: sym,
+                    action,
+                    shares,
+                    limit_price_cents: limit,
+                    notional_cents: shares * price,
+                    description: desc,
+                });
+            }
+        }
     }
 
     // Stable: the order inside each group does not change.
@@ -253,6 +274,74 @@ impl std::fmt::Display for CostEstimate {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_flip_closes_first_and_opens_after_every_closing_trade() {
+        let held = |symbol, quantity| CurrentPosition {
+            symbol,
+            quantity,
+            avg_cost_cents: 10_000,
+        };
+        let plan = |quantity, weight| {
+            compute_diff(
+                1_000_000,
+                &[held(aapl(), quantity), held(msft(), 10)],
+                &[(aapl(), weight)],
+                &[(aapl(), 10_000), (msft(), 10_000)],
+                0,
+                0,
+            )
+            .into_iter()
+            .map(|order| {
+                (
+                    order.symbol,
+                    order.action,
+                    order.shares,
+                    order.notional_cents,
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            plan(30, -0.2),
+            [
+                (msft(), Action::Sell, 10, 100_000),
+                (aapl(), Action::Sell, 30, 300_000),
+                (aapl(), Action::SellShort, 20, 200_000),
+            ]
+        );
+        assert_eq!(
+            plan(-30, 0.2),
+            [
+                (msft(), Action::Sell, 10, 100_000),
+                (aapl(), Action::BuyCover, 30, 300_000),
+                (aapl(), Action::Buy, 20, 200_000),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_minimum_counts_both_parts_of_a_flip() {
+        let position = CurrentPosition {
+            symbol: aapl(),
+            quantity: 3,
+            avg_cost_cents: 10_000,
+        };
+        let plan = |min_trade_cents| {
+            compute_diff(
+                1_000_000,
+                std::slice::from_ref(&position),
+                &[(aapl(), -0.03)],
+                &[(aapl(), 10_000)],
+                0,
+                min_trade_cents,
+            )
+            .len()
+        };
+        assert_eq!(plan(60_000), 2);
+        assert_eq!(plan(60_001), 0);
+    }
+
     fn aapl() -> Symbol {
         Symbol::new("AAPL")
     }
@@ -311,10 +400,13 @@ mod tests {
             0,
             0,
         );
-        assert_eq!(flip_short.len(), 1);
+        assert_eq!(flip_short.len(), 2);
         assert_eq!(flip_short[0].action, Action::Sell);
-        assert_eq!(flip_short[0].shares, 3500);
+        assert_eq!(flip_short[0].shares, 1000);
         assert_eq!(flip_short[0].description, "flip to short");
+        assert_eq!(flip_short[1].action, Action::SellShort);
+        assert_eq!(flip_short[1].shares, 2500);
+        assert_eq!(flip_short[1].description, "flip to short");
 
         let flip_long = compute_diff(
             100_000_000,
@@ -328,10 +420,13 @@ mod tests {
             0,
             0,
         );
-        assert_eq!(flip_long.len(), 1);
+        assert_eq!(flip_long.len(), 2);
         assert_eq!(flip_long[0].action, Action::BuyCover);
-        assert_eq!(flip_long[0].shares, 3500);
+        assert_eq!(flip_long[0].shares, 1000);
         assert_eq!(flip_long[0].description, "flip to long");
+        assert_eq!(flip_long[1].action, Action::Buy);
+        assert_eq!(flip_long[1].shares, 2500);
+        assert_eq!(flip_long[1].description, "flip to long");
     }
 
     #[test]

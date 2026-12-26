@@ -35,8 +35,9 @@
 
 use crate::audit::{
     AuditLog, OPEN_ORDERS_CHECKED_EVENT, ORDER_SENDING_EVENT, log_kill_completed_with_summary,
-    log_kill_requested,
+    log_kill_requested, open_orders_check_settles,
 };
+use crate::broker::may_still_fill;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::pid_file::{self, pid_file_exists, read_pid_file};
@@ -76,6 +77,9 @@ pub struct DanglingOrder {
 /// - `order_intent` or `order_sending` without `order_submitted` or
 ///   `order_failed` after it: the end of the order is unknown. `ibkr_id` is 0.
 ///
+/// A later `open_orders_checked` settles an order of the same account when the
+/// broker showed no open order in that symbol. A later run alone settles nothing.
+///
 /// This reads only the audit log. It does not ask the broker.
 ///
 /// # Arguments
@@ -95,14 +99,18 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
     // Read the audit log
     let contents = std::fs::read_to_string(audit_path).map_err(Error::Audit)?;
 
-    // Track submitted orders and filled orders by IBKR ID
-    let mut submitted_orders: std::collections::HashMap<i32, DanglingOrder> =
-        std::collections::HashMap::new();
+    /// An order that the log announces, with what identifies it.
+    struct Logged {
+        order: DanglingOrder,
+        run: usize,
+        account: Option<String>,
+        client_order_id: Option<String>,
+        submitted: bool,
+    }
+    let mut run = 0_usize;
+    let mut account: Option<String> = None;
+    let mut logged: Vec<Logged> = Vec::new();
     let mut filled_order_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
-    // A run sends one order at a time, so at most one order per run is announced
-    // and not answered. Orders of an earlier run stay in the list.
-    let mut announced: Option<DanglingOrder> = None;
-    let mut unanswered: Vec<DanglingOrder> = Vec::new();
 
     for (index, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -115,37 +123,67 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                 index + 1
             ))
         })?;
+        let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_string);
+        // The order that an answer belongs to. An answer without a client order
+        // id belongs to the last order of the same run without one: a run sends
+        // one order at a time.
+        let answered = |logged: &[Logged]| match text("client_order_id") {
+            Some(id) => logged
+                .iter()
+                .rposition(|entry| entry.client_order_id.as_ref() == Some(&id)),
+            None => logged
+                .iter()
+                .rposition(|entry| entry.run == run && !entry.submitted),
+        };
         match event.get("event").and_then(Value::as_str).unwrap_or("") {
-            "order_intent" | ORDER_SENDING_EVENT => {
-                unanswered.extend(announced.replace(dangling_order_from(&event)));
+            "run_started" => {
+                run += 1;
+                account = text("account");
             }
-            "order_failed" => announced = None,
+            "order_intent" | ORDER_SENDING_EVENT => logged.push(Logged {
+                order: dangling_order_from(&event)?,
+                run,
+                account: account.clone(),
+                client_order_id: text("client_order_id"),
+                submitted: false,
+            }),
+            "order_failed" => {
+                if let Some(index) = answered(&logged) {
+                    logged.remove(index);
+                }
+            }
             "order_submitted" => {
-                announced = None;
-                let order = dangling_order_from(&event);
-                submitted_orders.insert(order.ibkr_id, order);
+                let order = dangling_order_from(&event)?;
+                match answered(&logged) {
+                    Some(index) => {
+                        logged[index].order.ibkr_id = order.ibkr_id;
+                        logged[index].submitted = true;
+                    }
+                    None => logged.push(Logged {
+                        order,
+                        run,
+                        account: account.clone(),
+                        client_order_id: text("client_order_id"),
+                        submitted: true,
+                    }),
+                }
             }
             "order_filled" => {
                 let ibkr_id = event.get("ibkr_id").and_then(|i| i.as_i64()).unwrap_or(0) as i32;
                 filled_order_ids.insert(ibkr_id);
             }
-            // The broker had no live order at this point.
-            OPEN_ORDERS_CHECKED_EVENT if event.get("count").and_then(Value::as_u64) == Some(0) => {
-                announced = None;
-                unanswered.clear();
-                submitted_orders.clear();
-            }
+            OPEN_ORDERS_CHECKED_EVENT => logged.retain(|entry| {
+                !open_orders_check_settles(&event, entry.account.as_deref(), &entry.order.symbol)
+            }),
             _ => {}
         }
     }
-    unanswered.extend(announced);
 
     // Filter out orders that were filled
-    let dangling: Vec<DanglingOrder> = submitted_orders
+    let dangling: Vec<DanglingOrder> = logged
         .into_iter()
-        .filter(|(id, _)| !filled_order_ids.contains(id))
-        .map(|(_, order)| order)
-        .chain(unanswered)
+        .filter(|entry| !entry.submitted || !filled_order_ids.contains(&entry.order.ibkr_id))
+        .map(|entry| entry.order)
         .collect();
 
     if dangling.is_empty() {
@@ -168,7 +206,8 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
 }
 
 /// Read the order fields of an audit event. A missing field gets a neutral value.
-fn dangling_order_from(event: &Value) -> DanglingOrder {
+/// A limit price that is not an amount of money is an error.
+fn dangling_order_from(event: &Value) -> Result<DanglingOrder> {
     let text = |key: &str| {
         event
             .get(key)
@@ -178,17 +217,17 @@ fn dangling_order_from(event: &Value) -> DanglingOrder {
     };
     let limit_dollars = event.get("limit").and_then(Value::as_f64).unwrap_or(0.0);
     let ts = event.get("ts").and_then(Value::as_str).unwrap_or("");
-    DanglingOrder {
+    Ok(DanglingOrder {
         symbol: text("symbol"),
         ibkr_id: event.get("ibkr_id").and_then(Value::as_i64).unwrap_or(0) as i32,
         action: text("action"),
         shares: event.get("shares").and_then(Value::as_i64).unwrap_or(0),
         limit_price_cents: f64_cents_checked(limit_dollars, "limit")
-            .unwrap_or_else(|_| (limit_dollars * 100.0).round() as i64),
+            .map_err(|error| Error::AuditValidation(error.to_string()))?,
         timestamp: chrono::DateTime::parse_from_rfc3339(ts)
             .map(|dt| dt.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now()),
-    }
+    })
 }
 
 /// Send SIGTERM to a process by PID.
@@ -242,12 +281,9 @@ impl ForcefulCancelReport {
 fn cancellable_open_orders(orders: Vec<BrokerOrderStatus>) -> Vec<BrokerOrderStatus> {
     orders
         .into_iter()
-        .filter(|order| {
-            matches!(
-                order.status,
-                OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
-            ) && order.remaining_quantity > 0
-        })
+        .filter(may_still_fill)
+        // An order that IBKR holds as inactive need not say what remains of it.
+        .filter(|order| order.remaining_quantity > 0 || order.status == OrderState::Rejected)
         .collect()
 }
 
@@ -406,20 +442,50 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<bool> {
     }
 }
 
-/// Wait until the rebalancer is gone: its process ended, or it released the
-/// lock. A process that ended stays visible until its parent collects it.
-fn wait_for_runner_exit(pid_path: &Path, pid: u32, timeout: Duration) -> Result<bool> {
+/// What a wait for the runner found.
+enum RunnerExit {
+    Alive,
+    /// The lock is `None` when another rebalancer has it already.
+    Gone(Option<pid_file::RunLock>),
+}
+
+/// Wait until the rebalancer is gone, and take its lock. While the caller has
+/// the lock, no other rebalancer starts.
+///
+/// A process that ended stays visible until its parent collects it, so a free
+/// lock counts as well as a process that no longer exists.
+fn wait_for_runner_exit(pid_path: &Path, pid: u32, timeout: Duration) -> Result<RunnerExit> {
     let started = std::time::Instant::now();
     loop {
-        if pid_file::lock_if_free(pid_path)?.is_some()
-            || wait_for_process_exit(pid, Duration::ZERO)?
-        {
-            return Ok(true);
+        if let Some(lock) = pid_file::lock_if_free(pid_path)? {
+            return Ok(RunnerExit::Gone(Some(lock)));
+        }
+        if wait_for_process_exit(pid, Duration::ZERO)? {
+            // The process can have ended after the first look at the lock.
+            return Ok(RunnerExit::Gone(pid_file::lock_if_free(pid_path)?));
         }
         if started.elapsed() >= timeout {
-            return Ok(false);
+            return Ok(RunnerExit::Alive);
         }
         thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Wait for the end of the runner and keep its lock until the kill is done.
+/// `None` means that the runner is still alive after `timeout`.
+#[cfg(feature = "guaranteed_kill_switch")]
+fn take_over_from_runner(
+    pid_path: &Path,
+    pid: u32,
+    timeout: Duration,
+) -> Result<Option<pid_file::RunLock>> {
+    match wait_for_runner_exit(pid_path, pid, timeout)? {
+        RunnerExit::Alive => Ok(None),
+        RunnerExit::Gone(Some(lock)) => Ok(Some(lock)),
+        RunnerExit::Gone(None) => Err(Error::Aborted(format!(
+            "Process {pid} ended, but another rebalancer started during the kill. \
+             The broker was not asked for open orders. Run the kill again"
+        ))),
     }
 }
 
@@ -570,24 +636,25 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
 
     match find_runner(pid_path)? {
         Runner::Alive(pid) => {
-            stop_runner(
+            // No new rebalancer may start, or send orders, before phase 2 ends.
+            let stopped = stop_runner(
                 &mut audit,
                 pid,
                 timeout,
                 send_sigterm,
-                |pid, timeout| wait_for_runner_exit(pid_path, pid, timeout),
+                |pid, timeout| take_over_from_runner(pid_path, pid, timeout),
                 force_stop,
             )?;
-            // No new rebalancer may start, or send orders, during phase 2.
-            let _lock = pid_file::lock_if_free(pid_path)?.ok_or_else(|| {
-                Error::Aborted("another rebalancer started during the kill".into())
-            })?;
-            cancel_at_broker(&mut audit, Some(pid), started, || cancel_with_ibkr(config))
+            cancel_at_broker(&mut audit, Some(pid), stopped.forced, started, || {
+                cancel_with_ibkr(config)
+            })
         }
         // Without a runner, its orders can still be live at the broker.
         Runner::Gone { reason, lock } => {
             info!("{reason}. Checking the broker for open orders");
-            let result = cancel_at_broker(&mut audit, None, started, || cancel_with_ibkr(config));
+            let result = cancel_at_broker(&mut audit, None, false, started, || {
+                cancel_with_ibkr(config)
+            });
             drop(lock);
             result.map_err(|error| match error {
                 Error::Aborted(message) => Error::Aborted(format!("{reason}. {message}")),
@@ -622,31 +689,49 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
     Ok(forceful_cancel_open_orders(&broker))
 }
 
-/// Phase 1: end the runner. `Ok` means that the process is gone.
+/// A runner that is gone.
 #[cfg(feature = "guaranteed_kill_switch")]
-fn stop_runner(
+#[derive(Debug)]
+struct Stopped<Lock> {
+    /// Held until the kill is done, so that no other rebalancer starts.
+    _lock: Lock,
+    /// True when SIGTERM was not enough.
+    forced: bool,
+}
+
+/// Phase 1: end the runner. `Ok` means that the process is gone.
+///
+/// `wait_for_exit_fn` returns the lock of the runner, or `None` while it lives.
+#[cfg(feature = "guaranteed_kill_switch")]
+fn stop_runner<Lock>(
     audit: &mut AuditLog,
     pid: u32,
     timeout: Duration,
     send_sigterm_fn: impl FnOnce(u32) -> Result<()>,
-    wait_for_exit_fn: impl Fn(u32, Duration) -> Result<bool>,
+    wait_for_exit_fn: impl Fn(u32, Duration) -> Result<Option<Lock>>,
     force_stop_fn: impl FnOnce(u32) -> Result<()>,
-) -> Result<()> {
+) -> Result<Stopped<Lock>> {
     log_kill_phase(audit, "kill_phase1_started", pid)?;
-    if let Err(error) = send_sigterm_fn(pid) {
+    let lock = match send_sigterm_fn(pid) {
+        Ok(()) => wait_for_exit_fn(pid, timeout)?,
         // The process may have ended on its own in the meantime.
-        if !wait_for_exit_fn(pid, Duration::ZERO)? {
-            return Err(error);
-        }
-    }
-    if wait_for_exit_fn(pid, timeout)? {
-        return log_kill_phase(audit, "kill_phase1_completed", pid);
+        Err(error) => Some(wait_for_exit_fn(pid, Duration::ZERO)?.ok_or(error)?),
+    };
+    if let Some(lock) = lock {
+        log_kill_phase(audit, "kill_phase1_completed", pid)?;
+        return Ok(Stopped {
+            _lock: lock,
+            forced: false,
+        });
     }
     // It hangs. While it lives it can send orders and holds the client id.
     log_kill_phase(audit, "kill_runner_forced", pid)?;
     force_stop_fn(pid)?;
-    if wait_for_exit_fn(pid, FORCE_STOP_WAIT)? {
-        Ok(())
+    if let Some(lock) = wait_for_exit_fn(pid, FORCE_STOP_WAIT)? {
+        Ok(Stopped {
+            _lock: lock,
+            forced: true,
+        })
     } else {
         Err(Error::Aborted(format!(
             "Process {pid} is still alive after a forced stop. Its open orders were not \
@@ -663,6 +748,7 @@ fn stop_runner(
 fn cancel_at_broker(
     audit: &mut AuditLog,
     pid: Option<u32>,
+    runner_forced: bool,
     started: std::time::Instant,
     cancel_fn: impl FnOnce() -> Result<ForcefulCancelReport>,
 ) -> Result<()> {
@@ -687,7 +773,7 @@ fn cancel_at_broker(
             "verified": report.verified,
         }),
     )?;
-    let method = if report.succeeded() && report.cancelled_order_ids.is_empty() {
+    let method = if !runner_forced && report.succeeded() && report.cancelled_order_ids.is_empty() {
         "graceful"
     } else {
         "forced"
@@ -744,13 +830,13 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
 
     // Step 4: Wait for process to exit (with timeout)
     info!("Waiting for process {} to exit...", pid);
-    if !wait_for_runner_exit(pid_path, pid, timeout)? {
+    let RunnerExit::Gone(_lock) = wait_for_runner_exit(pid_path, pid, timeout)? else {
         return Err(Error::Aborted(format!(
             "Process {} did not exit within {} seconds timeout",
             pid,
             timeout.as_secs()
         )));
-    }
+    };
     info!("Process {} has exited", pid);
 
     // Step 5: Verify no dangling orders
@@ -1168,7 +1254,7 @@ timeout_secs = {timeout_secs}
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
-            |_, _| Ok(true),
+            |_, _| Ok(Some(())),
             |_| panic!("the runner ended on its own"),
         )
         .unwrap();
@@ -1187,12 +1273,12 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let forced = Cell::new(0);
-        stop_runner(
+        let stopped = stop_runner(
             &mut audit,
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
-            |_, _| Ok(forced.get() > 0),
+            |_, _| Ok((forced.get() > 0).then_some(())),
             |pid| {
                 assert_eq!(pid, 4242);
                 forced.set(forced.get() + 1);
@@ -1200,6 +1286,7 @@ timeout_secs = {timeout_secs}
             },
         )
         .unwrap();
+        assert!(stopped.forced);
         assert_eq!(forced.get(), 1);
         assert_eq!(
             event_names(&audit_path),
@@ -1211,7 +1298,7 @@ timeout_secs = {timeout_secs}
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
-            |_, _| Ok(false),
+            |_, _| Ok(None::<()>),
             |_| Ok(()),
         )
         .unwrap_err();
@@ -1230,7 +1317,7 @@ timeout_secs = {timeout_secs}
                 4242,
                 Duration::from_secs(30),
                 |_| Err(Error::Aborted("no signal".into())),
-                |_, _| Ok(gone),
+                |_, _| Ok(gone.then_some(())),
                 |_| panic!("not reached"),
             );
             assert_eq!(result.is_ok(), gone);
@@ -1244,7 +1331,10 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, Some(1), started, || Ok(report(&[], &[], true))).unwrap();
+        cancel_at_broker(&mut audit, Some(1), false, started, || {
+            Ok(report(&[], &[], true))
+        })
+        .unwrap();
 
         assert_eq!(
             event_names(&audit_path),
@@ -1265,12 +1355,18 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, None, started, || {
+        cancel_at_broker(&mut audit, None, false, started, || {
             Ok(report(&[10, 11], &[], true))
+        })
+        .unwrap();
+        // Nothing to cancel, but the runner did not stop on its own.
+        cancel_at_broker(&mut audit, Some(1), true, started, || {
+            Ok(report(&[], &[], true))
         })
         .unwrap();
 
         let events = crate::audit::parse_audit_events(&audit_path).unwrap();
+        assert_eq!(events[5].data["method"], "forced");
         assert_eq!(events[1].data["orders_cancelled_count"], 2);
         assert_eq!(events[2].data["method"], "forced");
     }
@@ -1282,7 +1378,7 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        let error = cancel_at_broker(&mut audit, Some(1), started, || {
+        let error = cancel_at_broker(&mut audit, Some(1), false, started, || {
             Ok(report(&[10], &[11], true))
         })
         .unwrap_err();
@@ -1306,7 +1402,8 @@ timeout_secs = {timeout_secs}
             Ok(report(&[], &[], false)),
             Err(Error::Connection("refused".into())),
         ] {
-            let error = cancel_at_broker(&mut audit, Some(1), started, || unread).unwrap_err();
+            let error =
+                cancel_at_broker(&mut audit, Some(1), false, started, || unread).unwrap_err();
             assert!(error.to_string().contains("could not be read"), "{error}");
         }
         let events = crate::audit::parse_audit_events(&audit_path).unwrap();
@@ -1379,23 +1476,66 @@ timeout_secs = {timeout_secs}
         }
     }
 
+    /// The log of a run for account U1 that left three orders without a known
+    /// end, and of what follows.
+    fn dangling_after(following: &str) -> Vec<String> {
+        let log = format!(
+            r#"{{"event":"run_started","ts":"2024-01-01T00:00:00Z","account":"U1"}}
+{{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"A","client_order_id":"a"}}
+{{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"A","ibkr_id":2}}
+{{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"B","client_order_id":"b"}}
+{{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"B","ibkr_id":3}}
+{{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"C","client_order_id":"c"}}
+{following}"#
+        );
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), log).unwrap();
+        verify_no_dangling_orders(file.path())
+            .unwrap()
+            .into_iter()
+            .map(|order| order.symbol)
+            .collect()
+    }
+
     #[test]
-    fn a_start_check_without_open_orders_settles_earlier_orders() {
-        let sent = r#"{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"A"}
-{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"B","ibkr_id":3}
-{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"C"}
-"#;
-        // B was submitted after A was announced, so A is settled. B and C have
-        // no known end.
-        for (count, dangling) in [(0, 0), (1, 2)] {
-            let file = NamedTempFile::new().unwrap();
-            let check = format!(
-                r#"{{"event":"open_orders_checked","ts":"2024-01-01T00:00:00Z","count":{count}}}"#
-            );
-            std::fs::write(file.path(), format!("{sent}{check}")).unwrap();
-            let found = verify_no_dangling_orders(file.path()).unwrap();
-            assert_eq!(found.len(), dangling);
-        }
+    fn a_start_check_settles_only_what_the_broker_no_longer_shows() {
+        let check = |fields: &str| {
+            dangling_after(&format!(
+                r#"{{"event":"run_started","ts":"2024-01-02T00:00:00Z","account":"U1"}}
+{{"event":"open_orders_checked","ts":"2024-01-02T00:00:00Z",{fields}}}"#
+            ))
+        };
+        let settled = check(r#""account":"U1","count":0,"symbols":[]"#);
+        assert!(settled.is_empty(), "{settled:?}");
+        assert_eq!(check(r#""account":"U1","count":1,"symbols":["B"]"#), ["B"]);
+        // An order without a readable symbol can be any of them.
+        let unknown = check(r#""account":"U1","count":1,"symbols":[null]"#);
+        assert_eq!(unknown, ["A", "B", "C"]);
+        // Orders of another account say nothing about this one.
+        let other = check(r#""account":"U2","count":0,"symbols":[]"#);
+        assert_eq!(other, ["A", "B", "C"]);
+        assert_eq!(check(r#""count":0"#), ["A", "B", "C"]);
+    }
+
+    /// The next run can stop before it reads the broker's open orders.
+    #[test]
+    fn a_new_run_alone_settles_nothing() {
+        let run = r#"{"event":"run_started","ts":"2024-01-02T00:00:00Z","account":"U1"}"#;
+        assert_eq!(dangling_after(run), ["A", "B", "C"]);
+        // Its failed order is not the open order of the earlier run.
+        let failed = format!(
+            r#"{run}
+{{"event":"order_sending","ts":"2024-01-02T00:00:00Z","symbol":"D","client_order_id":"d"}}
+{{"event":"order_failed","ts":"2024-01-02T00:00:00Z"}}
+{{"event":"order_failed","ts":"2024-01-02T00:00:00Z","error_type":"not_sent"}}"#
+        );
+        assert_eq!(dangling_after(&failed), ["A", "B", "C"]);
+        // `recover` names the order that it settled.
+        let recovered = format!(
+            r#"{run}
+{{"event":"order_failed","ts":"2024-01-02T00:00:00Z","symbol":"C","client_order_id":"c"}}"#
+        );
+        assert_eq!(dangling_after(&recovered), ["A", "B"]);
     }
 
     #[test]
@@ -1462,6 +1602,16 @@ timeout_secs = {timeout_secs}
                 avg_fill_price_cents: 0,
                 client_order_id: None,
             },
+            // IBKR reports an order that it holds as inactive. It can come back.
+            BrokerOrderStatus {
+                id: OrderId(7),
+                symbol: None,
+                status: OrderState::Rejected,
+                filled_quantity: 0,
+                remaining_quantity: 0,
+                avg_fill_price_cents: 0,
+                client_order_id: None,
+            },
         ];
 
         let ids: Vec<_> = cancellable_open_orders(orders)
@@ -1469,7 +1619,7 @@ timeout_secs = {timeout_secs}
             .map(|order| order.id.0)
             .collect();
 
-        assert_eq!(ids, vec![1, 2, 3]);
+        assert_eq!(ids, vec![1, 2, 3, 7]);
     }
 
     #[test]
@@ -1876,19 +2026,49 @@ timeout_secs = {timeout_secs}
     }
 
     #[test]
-    fn dangling_order_limit_outside_cents_range_saturates() {
-        // 1e17 dollars is 1e19 cents, above i64::MAX, so the checked conversion
-        // fails and the saturating fallback `(dollars * 100.0).round() as i64`
-        // is used. A different operator in the fallback gives another value.
-        let temp_file = NamedTempFile::new().unwrap();
-        let audit_log = r#"{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"AAPL","action":"Buy","shares":1,"limit":1e17,"ibkr_id":1}
-{"event":"order_submitted","ts":"2024-01-01T00:00:01Z","symbol":"MSFT","action":"Sell","shares":1,"limit":-1e17,"ibkr_id":2}"#;
-        std::fs::write(temp_file.path(), audit_log).unwrap();
+    fn a_limit_that_is_not_an_amount_of_money_is_an_error() {
+        // 1e17 dollars is 1e19 cents, above i64::MAX.
+        for limit in ["1e17", "-1e17"] {
+            let temp_file = NamedTempFile::new().unwrap();
+            std::fs::write(
+                temp_file.path(),
+                format!(
+                    r#"{{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"AAPL","action":"Buy","shares":1,"limit":{limit},"ibkr_id":1}}"#
+                ),
+            )
+            .unwrap();
+            let error = verify_no_dangling_orders(temp_file.path()).unwrap_err();
+            assert!(error.to_string().contains("limit"), "{error}");
+        }
+    }
 
-        let mut dangling = verify_no_dangling_orders(temp_file.path()).unwrap();
-        dangling.sort_by_key(|order| order.ibkr_id);
-        assert_eq!(dangling.len(), 2);
-        assert_eq!(dangling[0].limit_price_cents, i64::MAX);
-        assert_eq!(dangling[1].limit_price_cents, i64::MIN);
+    /// The lock goes from the runner to the kill without a gap.
+    #[test]
+    #[cfg(all(unix, feature = "guaranteed_kill_switch"))]
+    fn the_kill_keeps_the_lock_of_the_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("rebalancer.pid");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let runner = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
+        let alive = take_over_from_runner(&pid_path, pid, Duration::ZERO).unwrap();
+        assert!(alive.is_none());
+
+        drop(runner);
+        let lock = take_over_from_runner(&pid_path, pid, Duration::ZERO)
+            .unwrap()
+            .expect("the lock is free");
+        assert!(pid_file::PidFileGuard::create(pid_path.clone()).is_err());
+        drop(lock);
+
+        // Another rebalancer was faster.
+        let _successor = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let error = take_over_from_runner(&pid_path, pid, Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("another rebalancer"), "{error}");
     }
 }

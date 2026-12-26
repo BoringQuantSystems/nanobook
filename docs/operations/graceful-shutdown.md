@@ -13,7 +13,7 @@ During execution, the runner checks the flag before each order, while it waits f
 3. If the broker does not confirm the end, the audit log receives `order_unconfirmed` and the run stops with an error.
 4. Remaining queued orders are skipped.
 5. The audit log receives `kill_completed` with `method=graceful`, `orders_cancelled_count` (the orders that were not sent), and `duration_seconds`.
-6. The run ends with exit code 3. It is not logged as completed.
+6. The run ends with exit code 3. It is not logged as completed. After `order_unconfirmed` (step 3) the exit code is 1 and there is no `kill_completed`: the shutdown is not confirmed.
 
 ## Expected operator workflow
 

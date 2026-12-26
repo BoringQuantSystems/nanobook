@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use nanobook::Symbol;
 use nanobook_broker::error::BrokerError;
 use nanobook_broker::ibkr::orders::{self, OrderOutcome};
-use nanobook_broker::types::{Account, BrokerOrderStatus, Position, Quote};
+use nanobook_broker::types::{Account, BrokerOrderStatus, Position, Quote, f64_cents_checked};
 use nanobook_broker::{BrokerSide, ClientOrderId};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{error, info, warn};
 
 use crate::audit::{self, AuditLog};
-use crate::broker::{BrokerGateway, as_connection_error, connect_ibkr};
+use crate::broker::{BrokerGateway, as_connection_error, connect_ibkr, may_still_fill};
 use crate::config::Config;
 use crate::diff::{self, Action, CurrentPosition, RebalanceOrder};
 use crate::error::{Error, Result};
@@ -174,6 +174,10 @@ pub fn remaining_orders_after(current_index: usize, total_orders: usize) -> usiz
 }
 
 /// Derive the stable broker-side idempotency key for a computed rebalance order.
+///
+/// Trades on the short side have a scope of their own. When a position changes
+/// from long to short, the order that closes it and the order that opens the new
+/// one have the same symbol and side, and can have the same size.
 pub fn derive_client_order_id(
     target: &TargetSpec,
     order: &RebalanceOrder,
@@ -181,7 +185,10 @@ pub fn derive_client_order_id(
     let side = action_to_side(order.action);
     let qty = u64::try_from(order.shares)
         .map_err(|_| Error::Order(format!("invalid share quantity for order {order:?}")))?;
-    let scope = target.idempotency_scope();
+    let mut scope = target.idempotency_scope();
+    if matches!(order.action, Action::SellShort | Action::BuyCover) {
+        scope.push_str("\0short");
+    }
 
     Ok(ClientOrderId::derive(
         &scope,
@@ -209,22 +216,7 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
 
     // In cron mode, check idempotency before connecting
     if opts.cron_mode {
-        let window_id = target.window_id();
-        // Open audit log to check for previous completion
-        let mut audit_check = AuditLog::open(&config.audit_path())?;
-        if let Some(existing_seq) = audit_check.check_window_already_complete(&window_id)? {
-            warn!(
-                "Rebalance window {} already completed with sequence number {} — refusing to run",
-                window_id, existing_seq
-            );
-            // Log the rejection
-            let mut audit = AuditLog::open(&config.audit_path())?;
-            audit::log_idempotency_rejection(&mut audit, &window_id, existing_seq)?;
-            return Err(Error::IdempotencyRejection {
-                window_id,
-                sequence_number: existing_seq,
-            });
-        }
+        refuse_completed_window(&mut AuditLog::open(&config.audit_path())?, target)?;
     }
 
     // 1. Connect to IBKR
@@ -249,6 +241,28 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
         &workdir,
         &mut prompt_yes_no,
     )
+}
+
+/// Stop when the audit log shows that this window was completed, also when an
+/// older version with another window id completed it.
+fn refuse_completed_window(audit: &mut AuditLog, target: &TargetSpec) -> Result<()> {
+    let window_id = target.window_id();
+    let mut completed = audit.check_window_already_complete(&window_id)?;
+    if completed.is_none() {
+        completed = audit.check_window_already_complete(&target.legacy_window_id())?;
+    }
+    let Some(sequence_number) = completed else {
+        return Ok(());
+    };
+    warn!(
+        "Rebalance window {window_id} already completed with sequence number {sequence_number} \
+         — refusing to run"
+    );
+    audit::log_idempotency_rejection(audit, &window_id, sequence_number)?;
+    Err(Error::IdempotencyRejection {
+        window_id,
+        sequence_number,
+    })
 }
 
 fn prompt_yes_no() -> Result<bool> {
@@ -286,19 +300,7 @@ pub fn run_with_client(
     if opts.cron_mode {
         let audit_path = resolve_audit_path(config, workdir);
         if audit_path.exists() {
-            let window_id = target.window_id();
-            let mut audit_check = AuditLog::open_in(&audit_path, workdir)?;
-            if let Some(existing_seq) = audit_check.check_window_already_complete(&window_id)? {
-                warn!(
-                    "Rebalance window {} already completed with sequence number {} — refusing to run",
-                    window_id, existing_seq
-                );
-                audit::log_idempotency_rejection(&mut audit_check, &window_id, existing_seq)?;
-                return Err(Error::IdempotencyRejection {
-                    window_id,
-                    sequence_number: existing_seq,
-                });
-            }
+            refuse_completed_window(&mut AuditLog::open_in(&audit_path, workdir)?, target)?;
         }
     }
 
@@ -355,10 +357,7 @@ pub fn run_with_client(
     // 4. Read the open orders, then the positions. In this order a fill in
     // between is in the positions. The other order could miss it.
     let open_orders = as_connection_error(client.open_orders())?;
-    audit.log(
-        audit::OPEN_ORDERS_CHECKED_EVENT,
-        serde_json::json!({ "count": open_orders.len() }),
-    )?;
+    audit::log_open_orders_checked(&mut audit, &config.account.id, &open_orders)?;
 
     // Fetch current positions (convert from broker types to rebalancer types)
     let broker_positions = {
@@ -414,7 +413,8 @@ pub fn run_with_client(
     // 6. Compute diff
     let targets = target.as_target_pairs();
     let risk_config = apply_constraint_overrides(&config.risk, target);
-    let min_trade_cents = (risk_config.min_trade_usd * 100.0) as i64;
+    let min_trade_cents = f64_cents_checked(risk_config.min_trade_usd, "min_trade_usd")
+        .map_err(|error| Error::Config(error.to_string()))?;
 
     let orders = {
         let _span = tracing::info_span!(
@@ -641,6 +641,16 @@ pub fn run_with_client(
                 failed += 1;
                 false
             }
+            // The shutdown request came before this order went out.
+            Err(Error::Aborted(_)) if shutdown.is_requested() => {
+                println!("NOT SENT");
+                return Err(stop_for_shutdown(
+                    &mut audit,
+                    i,
+                    orders.len(),
+                    shutdown_started_at,
+                )?);
+            }
             // An order in an unknown state, a lost connection or an audit log
             // that cannot be written: nothing more may be sent.
             Err(e) => {
@@ -834,7 +844,7 @@ fn require_prices(symbols: &[Symbol], prices: &[(Symbol, i64)]) -> Result<()> {
 fn refuse_open_orders(open_orders: &[BrokerOrderStatus], symbols: &[Symbol]) -> Result<()> {
     let conflicts: Vec<String> = open_orders
         .iter()
-        .filter(|order| order.is_live())
+        .filter(|order| may_still_fill(order))
         .filter(|order| order.symbol.is_none_or(|symbol| symbols.contains(&symbol)))
         .map(|order| {
             let symbol = order
@@ -1222,11 +1232,13 @@ fn wait_before_retry(delay: Duration, stop: &dyn Fn() -> bool) -> bool {
 /// sent (`RateLimit`, `NotConnected`), at most five times. It is never sent
 /// again after an unclear answer.
 ///
-/// `stop` ends the order early: what is left of it is cancelled.
+/// `stop` ends the order early: what is left of it is cancelled. When `stop` is
+/// true before a send, the order is not sent.
 ///
 /// # Errors
 ///
 /// - [`Error::Order`]: refused or not sent. The next order can go out.
+/// - [`Error::Aborted`]: `stop` was true before the order went out. Stop the run.
 /// - [`Error::OrderUnconfirmed`]: the order may be live or filled. Stop the run.
 /// - [`Error::Connection`]: not sent, and no connection. Stop the run.
 /// - [`Error::Audit`]: the audit log cannot be written. Stop the run.
@@ -1265,7 +1277,11 @@ pub fn execute_order_with_write_ahead(
     }
 
     let mut attempt = 1;
+    // `None`: stopped before the order went out.
     let broker_error = loop {
+        if stop() {
+            break None;
+        }
         let error = match broker.execute_limit_order(
             order.symbol,
             side,
@@ -1290,7 +1306,7 @@ pub fn execute_order_with_write_ahead(
             Err(error) => error,
         };
         if !was_not_sent(&error) || attempt == MAX_ATTEMPTS {
-            break error;
+            break Some(error);
         }
         let delay = Duration::from_secs(retry_backoff_secs(attempt));
         warn!(
@@ -1298,12 +1314,12 @@ pub fn execute_order_with_write_ahead(
             order.symbol
         );
         if !wait_before_retry(delay, stop) {
-            break error;
+            break None;
         }
         attempt += 1;
     };
 
-    if may_be_live(&broker_error) {
+    if let Some(broker_error) = broker_error.as_ref().filter(|error| may_be_live(error)) {
         error!("{} has no confirmed end: {broker_error}", order.symbol);
         audit::log_order_unconfirmed(audit, order, id, &broker_error.to_string())?;
         return Err(Error::OrderUnconfirmed(format!(
@@ -1313,13 +1329,18 @@ pub fn execute_order_with_write_ahead(
         )));
     }
 
-    error!("Order for {} failed: {broker_error}", order.symbol);
-    let error_type = if was_not_sent(&broker_error) {
-        "not_sent"
-    } else {
-        "permanent_error"
+    let (error_type, message) = match &broker_error {
+        None => ("not_sent", "stopped before the order was sent".to_string()),
+        Some(error) => {
+            error!("Order for {} failed: {error}", order.symbol);
+            let error_type = if was_not_sent(error) {
+                "not_sent"
+            } else {
+                "permanent_error"
+            };
+            (error_type, format!("{error} (attempts: {attempt})"))
+        }
     };
-    let message = format!("{broker_error} (attempts: {attempt})");
     let context = format!("symbol:{}, client_order_id:{id}", order.symbol);
     #[cfg(feature = "write_ahead_logging")]
     audit::log_order_failed_checkpoint(
@@ -1332,12 +1353,16 @@ pub fn execute_order_with_write_ahead(
     #[cfg(not(feature = "write_ahead_logging"))]
     audit::log_order_failed(audit, error_type, &message, &context)?;
 
-    match broker_error {
-        BrokerError::NotConnected | BrokerError::Auth(_) => {
-            Err(Error::Connection(format!("order not sent: {broker_error}")))
+    Err(match broker_error {
+        None => Error::Aborted(format!(
+            "stopped before the order for {} was sent",
+            order.symbol
+        )),
+        Some(error @ (BrokerError::NotConnected | BrokerError::Auth(_))) => {
+            Error::Connection(format!("order not sent: {error}"))
         }
-        _ => Err(Error::Order(format!("order failed: {broker_error}"))),
-    }
+        Some(error) => Error::Order(format!("order failed: {error}")),
+    })
 }
 
 #[cfg(test)]
