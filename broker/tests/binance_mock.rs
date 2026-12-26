@@ -345,3 +345,24 @@ fn test_mock_binance_order_ids_are_monotonic() {
     assert_eq!(id2, "2");
     assert_eq!(id3, "3");
 }
+
+#[test]
+fn test_mock_broker_open_orders_carry_id_and_symbol() {
+    let mut broker = MockBroker::new();
+    broker.connect().unwrap();
+    let order = BrokerOrder {
+        symbol: Symbol::new("BTC"),
+        side: BrokerSide::Buy,
+        order_type: BrokerOrderType::Market,
+        quantity: 100,
+        client_order_id: None,
+    };
+    let first = broker.submit_order(&order).unwrap();
+    let second = broker.submit_order(&order).unwrap();
+    broker.cancel_order(first).unwrap();
+
+    let open = broker.open_orders().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, second);
+    assert_eq!(open[0].symbol, Some(Symbol::new("BTC")));
+}

@@ -68,6 +68,7 @@ impl nanobook_rebalancer::audit::AuditLog
 pub fn nanobook_rebalancer::audit::AuditLog::check_window_already_complete(&mut self, &str) -> nanobook_rebalancer::error::Result<core::option::Option<u64>>
 pub fn nanobook_rebalancer::audit::AuditLog::log(&mut self, &'static str, serde_json::value::Value) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::AuditLog::log_checkpoint(&mut self, nanobook_rebalancer::audit::Checkpoint, u64, serde_json::value::Value) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::AuditLog::log_durable(&mut self, &'static str, serde_json::value::Value) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::AuditLog::log_simple(&mut self, &'static str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::AuditLog::log_with_idempotency(&mut self, &'static str, core::option::Option<u64>, core::option::Option<alloc::string::String>, serde_json::value::Value) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::AuditLog::open(&std::path::Path) -> nanobook_rebalancer::error::Result<Self>
@@ -84,6 +85,9 @@ impl core::marker::Unpin for nanobook_rebalancer::audit::AuditLog
 impl core::marker::UnsafeUnpin for nanobook_rebalancer::audit::AuditLog
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::audit::AuditLog
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::audit::AuditLog
+pub const nanobook_rebalancer::audit::OPEN_ORDERS_CHECKED_EVENT: &str
+pub const nanobook_rebalancer::audit::ORDER_SENDING_EVENT: &str
+pub const nanobook_rebalancer::audit::ORDER_UNCONFIRMED_EVENT: &str
 pub fn nanobook_rebalancer::audit::log_account_summary_intent(&mut nanobook_rebalancer::audit::AuditLog, chrono::datetime::DateTime<chrono::offset::utc::Utc>, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_account_summary_intent_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, chrono::datetime::DateTime<chrono::offset::utc::Utc>, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_account_summary_result(&mut nanobook_rebalancer::audit::AuditLog, i64, i64) -> nanobook_rebalancer::error::Result<()>
@@ -100,14 +104,17 @@ pub fn nanobook_rebalancer::audit::log_idempotency_rejection(&mut nanobook_rebal
 pub fn nanobook_rebalancer::audit::log_kill_completed(&mut nanobook_rebalancer::audit::AuditLog, &str, usize, f64) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_kill_completed_with_summary(&mut nanobook_rebalancer::audit::AuditLog, &str, usize, usize, f64, &[alloc::string::String]) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_kill_requested(&mut nanobook_rebalancer::audit::AuditLog, &str, &str) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::log_open_orders_checked(&mut nanobook_rebalancer::audit::AuditLog, &str, &[nanobook_broker::types::BrokerOrderStatus]) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_failed(&mut nanobook_rebalancer::audit::AuditLog, &str, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_failed_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &str, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_filled(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_broker::ibkr::orders::OrderResult) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_filled_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &nanobook_broker::ibkr::orders::OrderResult) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_intent(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, chrono::datetime::DateTime<chrono::offset::utc::Utc>, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_intent_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &nanobook_rebalancer::diff::RebalanceOrder, &str, chrono::datetime::DateTime<chrono::offset::utc::Utc>, &str, &str) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::log_order_sending(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_submitted(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, i32) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_submitted_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &nanobook_rebalancer::diff::RebalanceOrder, i32) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::log_order_unconfirmed(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_positions(&mut nanobook_rebalancer::audit::AuditLog, &[nanobook_rebalancer::diff::CurrentPosition], i64) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_positions_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &[nanobook_rebalancer::diff::CurrentPosition], i64) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_positions_intent(&mut nanobook_rebalancer::audit::AuditLog, chrono::datetime::DateTime<chrono::offset::utc::Utc>, &str) -> nanobook_rebalancer::error::Result<()>
@@ -132,14 +139,16 @@ pub mod nanobook_rebalancer::broker
 pub trait nanobook_rebalancer::broker::BrokerGateway
 pub fn nanobook_rebalancer::broker::BrokerGateway::account_summary(&self) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::types::Account>
 pub fn nanobook_rebalancer::broker::BrokerGateway::cancel_order(&self, u64) -> nanobook_rebalancer::broker::BrokerResult<()>
-pub fn nanobook_rebalancer::broker::BrokerGateway::execute_limit_order(&self, nanobook::types::Symbol, nanobook_broker::types::BrokerSide, u64, i64, core::option::Option<&nanobook_broker::types::ClientOrderId>, core::time::Duration) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::ibkr::orders::OrderResult>
+pub fn nanobook_rebalancer::broker::BrokerGateway::execute_limit_order(&self, nanobook::types::Symbol, nanobook_broker::types::BrokerSide, u64, i64, core::option::Option<&nanobook_broker::types::ClientOrderId>, core::time::Duration, &dyn core::ops::function::Fn() -> bool) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::ibkr::orders::OrderResult>
+pub fn nanobook_rebalancer::broker::BrokerGateway::open_orders(&self) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::BrokerOrderStatus>>
 pub fn nanobook_rebalancer::broker::BrokerGateway::positions(&self) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::Position>>
 pub fn nanobook_rebalancer::broker::BrokerGateway::prices(&self, &[nanobook::types::Symbol]) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<(nanobook::types::Symbol, i64)>>
 pub fn nanobook_rebalancer::broker::BrokerGateway::quotes(&self, &[nanobook::types::Symbol]) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::Quote>>
 impl nanobook_rebalancer::broker::BrokerGateway for nanobook_broker::ibkr::client::IbkrClient
 pub fn nanobook_broker::ibkr::client::IbkrClient::account_summary(&self) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::types::Account>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cancel_order(&self, u64) -> nanobook_rebalancer::broker::BrokerResult<()>
-pub fn nanobook_broker::ibkr::client::IbkrClient::execute_limit_order(&self, nanobook::types::Symbol, nanobook_broker::types::BrokerSide, u64, i64, core::option::Option<&nanobook_broker::types::ClientOrderId>, core::time::Duration) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::ibkr::orders::OrderResult>
+pub fn nanobook_broker::ibkr::client::IbkrClient::execute_limit_order(&self, nanobook::types::Symbol, nanobook_broker::types::BrokerSide, u64, i64, core::option::Option<&nanobook_broker::types::ClientOrderId>, core::time::Duration, &dyn core::ops::function::Fn() -> bool) -> nanobook_rebalancer::broker::BrokerResult<nanobook_broker::ibkr::orders::OrderResult>
+pub fn nanobook_broker::ibkr::client::IbkrClient::open_orders(&self) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::BrokerOrderStatus>>
 pub fn nanobook_broker::ibkr::client::IbkrClient::positions(&self) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::Position>>
 pub fn nanobook_broker::ibkr::client::IbkrClient::prices(&self, &[nanobook::types::Symbol]) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<(nanobook::types::Symbol, i64)>>
 pub fn nanobook_broker::ibkr::client::IbkrClient::quotes(&self, &[nanobook::types::Symbol]) -> nanobook_rebalancer::broker::BrokerResult<alloc::vec::Vec<nanobook_broker::types::Quote>>
@@ -365,6 +374,8 @@ pub nanobook_rebalancer::diff::Action::Buy
 pub nanobook_rebalancer::diff::Action::BuyCover
 pub nanobook_rebalancer::diff::Action::Sell
 pub nanobook_rebalancer::diff::Action::SellShort
+impl nanobook_rebalancer::diff::Action
+pub fn nanobook_rebalancer::diff::Action::reduces_exposure(self) -> bool
 impl core::clone::Clone for nanobook_rebalancer::diff::Action
 pub fn nanobook_rebalancer::diff::Action::clone(&self) -> nanobook_rebalancer::diff::Action
 impl core::cmp::Eq for nanobook_rebalancer::diff::Action
@@ -463,6 +474,7 @@ pub nanobook_rebalancer::error::Error::IdempotencyRejection
 pub nanobook_rebalancer::error::Error::IdempotencyRejection::sequence_number: u64
 pub nanobook_rebalancer::error::Error::IdempotencyRejection::window_id: alloc::string::String
 pub nanobook_rebalancer::error::Error::Order(alloc::string::String)
+pub nanobook_rebalancer::error::Error::OrderUnconfirmed(alloc::string::String)
 pub nanobook_rebalancer::error::Error::Reconcile(alloc::string::String)
 pub nanobook_rebalancer::error::Error::Recovery(alloc::string::String)
 pub nanobook_rebalancer::error::Error::RiskFailed(alloc::string::String)
@@ -494,6 +506,7 @@ impl core::marker::Unpin for nanobook_rebalancer::error::Error
 impl core::marker::UnsafeUnpin for nanobook_rebalancer::error::Error
 impl !core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::error::Error
 impl !core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::error::Error
+pub fn nanobook_rebalancer::error::exit_code(&nanobook_rebalancer::error::Error) -> i32
 pub type nanobook_rebalancer::error::Result<T> = core::result::Result<T, nanobook_rebalancer::error::Error>
 pub mod nanobook_rebalancer::execution
 pub struct nanobook_rebalancer::execution::CronMode
@@ -550,13 +563,14 @@ pub fn nanobook_rebalancer::execution::check_status(&nanobook_rebalancer::config
 pub fn nanobook_rebalancer::execution::collect_all_symbols(&[nanobook_rebalancer::diff::CurrentPosition], &nanobook_rebalancer::target::TargetSpec) -> alloc::vec::Vec<nanobook::types::Symbol>
 pub fn nanobook_rebalancer::execution::derive_client_order_id(&nanobook_rebalancer::target::TargetSpec, &nanobook_rebalancer::diff::RebalanceOrder) -> nanobook_rebalancer::error::Result<nanobook_broker::types::ClientOrderId>
 pub fn nanobook_rebalancer::execution::enforce_max_orders_per_run(usize, usize) -> nanobook_rebalancer::error::Result<()>
-pub fn nanobook_rebalancer::execution::execute_order_with_write_ahead(&dyn nanobook_rebalancer::broker::BrokerGateway, &mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &nanobook_broker::types::ClientOrderId, core::time::Duration, u64, &str) -> nanobook_rebalancer::error::Result<nanobook_broker::ibkr::orders::OrderResult>
+pub fn nanobook_rebalancer::execution::execute_order_with_write_ahead(&dyn nanobook_rebalancer::broker::BrokerGateway, &mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &nanobook_broker::types::ClientOrderId, core::time::Duration, u64, &str, &dyn core::ops::function::Fn() -> bool) -> nanobook_rebalancer::error::Result<nanobook_broker::ibkr::orders::OrderResult>
 pub fn nanobook_rebalancer::execution::fetch_account_summary_with_write_ahead(&dyn nanobook_rebalancer::broker::BrokerGateway, &mut nanobook_rebalancer::audit::AuditLog, &mut u64, &str) -> nanobook_rebalancer::error::Result<nanobook_broker::types::Account>
 pub fn nanobook_rebalancer::execution::fetch_positions_with_write_ahead(&dyn nanobook_rebalancer::broker::BrokerGateway, &mut nanobook_rebalancer::audit::AuditLog, &mut u64, &str, i64) -> nanobook_rebalancer::error::Result<alloc::vec::Vec<nanobook_broker::types::Position>>
 pub fn nanobook_rebalancer::execution::fetch_quotes_with_write_ahead(&dyn nanobook_rebalancer::broker::BrokerGateway, &mut nanobook_rebalancer::audit::AuditLog, &mut u64, &str, &[nanobook::types::Symbol], u64) -> nanobook_rebalancer::error::Result<alloc::vec::Vec<nanobook_broker::types::Quote>>
 pub fn nanobook_rebalancer::execution::remaining_orders_after(usize, usize) -> usize
 pub fn nanobook_rebalancer::execution::run(&nanobook_rebalancer::config::Config, &nanobook_rebalancer::target::TargetSpec, &nanobook_rebalancer::execution::RunOptions) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::execution::run_reconcile(&nanobook_rebalancer::config::Config, &nanobook_rebalancer::target::TargetSpec) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::execution::run_with_client(&nanobook_rebalancer::config::Config, &nanobook_rebalancer::target::TargetSpec, &nanobook_rebalancer::execution::RunOptions, &dyn nanobook_rebalancer::broker::BrokerGateway, &nanobook_rebalancer::execution::ShutdownFlag, &std::path::Path, &mut dyn core::ops::function::FnMut() -> nanobook_rebalancer::error::Result<bool>) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::execution::show_positions(&nanobook_rebalancer::config::Config) -> nanobook_rebalancer::error::Result<()>
 pub mod nanobook_rebalancer::kill
 pub enum nanobook_rebalancer::kill::KillWorkflow
@@ -601,6 +615,7 @@ pub nanobook_rebalancer::kill::ForcefulCancelReport::attempts: usize
 pub nanobook_rebalancer::kill::ForcefulCancelReport::cancelled_order_ids: alloc::vec::Vec<u64>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::errors: alloc::vec::Vec<alloc::string::String>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::remaining_order_ids: alloc::vec::Vec<u64>
+pub nanobook_rebalancer::kill::ForcefulCancelReport::verified: bool
 impl nanobook_rebalancer::kill::ForcefulCancelReport
 pub fn nanobook_rebalancer::kill::ForcefulCancelReport::succeeded(&self) -> bool
 impl core::clone::Clone for nanobook_rebalancer::kill::ForcefulCancelReport
@@ -630,7 +645,33 @@ pub mod nanobook_rebalancer::observability
 pub fn nanobook_rebalancer::observability::generate_correlation_id() -> alloc::string::String
 pub fn nanobook_rebalancer::observability::init_tracing(impl core::convert::AsRef<std::path::Path>) -> nanobook_rebalancer::error::Result<()>
 pub mod nanobook_rebalancer::pid_file
+pub struct nanobook_rebalancer::pid_file::PidFileGuard
+impl nanobook_rebalancer::pid_file::PidFileGuard
+pub fn nanobook_rebalancer::pid_file::PidFileGuard::create(std::path::PathBuf) -> nanobook_rebalancer::error::Result<Self>
+impl core::fmt::Debug for nanobook_rebalancer::pid_file::PidFileGuard
+pub fn nanobook_rebalancer::pid_file::PidFileGuard::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for nanobook_rebalancer::pid_file::PidFileGuard
+pub fn nanobook_rebalancer::pid_file::PidFileGuard::drop(&mut self)
+impl core::marker::Freeze for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::marker::Send for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::marker::Sync for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::marker::Unpin for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::marker::UnsafeUnpin for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::pid_file::PidFileGuard
+impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::pid_file::PidFileGuard
+pub struct nanobook_rebalancer::pid_file::RunLock
+impl core::fmt::Debug for nanobook_rebalancer::pid_file::RunLock
+pub fn nanobook_rebalancer::pid_file::RunLock::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for nanobook_rebalancer::pid_file::RunLock
+impl core::marker::Send for nanobook_rebalancer::pid_file::RunLock
+impl core::marker::Sync for nanobook_rebalancer::pid_file::RunLock
+impl core::marker::Unpin for nanobook_rebalancer::pid_file::RunLock
+impl core::marker::UnsafeUnpin for nanobook_rebalancer::pid_file::RunLock
+impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::pid_file::RunLock
+impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::pid_file::RunLock
 pub const nanobook_rebalancer::pid_file::DEFAULT_PID_FILE: &str
+pub fn nanobook_rebalancer::pid_file::lock_if_free(&std::path::Path) -> nanobook_rebalancer::error::Result<core::option::Option<nanobook_rebalancer::pid_file::RunLock>>
+pub fn nanobook_rebalancer::pid_file::lock_path(&std::path::Path) -> std::path::PathBuf
 pub fn nanobook_rebalancer::pid_file::pid_file_exists(&std::path::Path) -> bool
 pub fn nanobook_rebalancer::pid_file::read_pid_file(&std::path::Path) -> nanobook_rebalancer::error::Result<u32>
 pub fn nanobook_rebalancer::pid_file::remove_pid_file(&std::path::Path) -> nanobook_rebalancer::error::Result<()>
@@ -774,6 +815,9 @@ pub nanobook_rebalancer::recovery::RecoveredOrder::limit_price_cents: i64
 pub nanobook_rebalancer::recovery::RecoveredOrder::shares: i64
 pub nanobook_rebalancer::recovery::RecoveredOrder::submitted: bool
 pub nanobook_rebalancer::recovery::RecoveredOrder::symbol: nanobook::types::Symbol
+impl nanobook_rebalancer::recovery::RecoveredOrder
+pub fn nanobook_rebalancer::recovery::RecoveredOrder::has_unknown_end(&self) -> bool
+pub fn nanobook_rebalancer::recovery::RecoveredOrder::is_incomplete(&self) -> bool
 impl core::clone::Clone for nanobook_rebalancer::recovery::RecoveredOrder
 pub fn nanobook_rebalancer::recovery::RecoveredOrder::clone(&self) -> nanobook_rebalancer::recovery::RecoveredOrder
 impl core::fmt::Debug for nanobook_rebalancer::recovery::RecoveredOrder
@@ -808,12 +852,14 @@ pub nanobook_rebalancer::recovery::RecoveredState::last_quotes_result_sequence: 
 pub nanobook_rebalancer::recovery::RecoveredState::orders: alloc::vec::Vec<nanobook_rebalancer::recovery::RecoveredOrder>
 pub nanobook_rebalancer::recovery::RecoveredState::positions: alloc::vec::Vec<nanobook_rebalancer::diff::CurrentPosition>
 pub nanobook_rebalancer::recovery::RecoveredState::positions_intent_logged: bool
+pub nanobook_rebalancer::recovery::RecoveredState::positions_known: bool
 pub nanobook_rebalancer::recovery::RecoveredState::positions_result_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::quotes_intent_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::quotes_result_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::run_completed: bool
 pub nanobook_rebalancer::recovery::RecoveredState::sequence_number: u64
 pub nanobook_rebalancer::recovery::RecoveredState::timestamp: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub nanobook_rebalancer::recovery::RecoveredState::unclear_orders: bool
 impl nanobook_rebalancer::recovery::RecoveredState
 pub fn nanobook_rebalancer::recovery::RecoveredState::determine_recovery_action(&self) -> nanobook_rebalancer::recovery::RecoveryAction
 pub fn nanobook_rebalancer::recovery::RecoveredState::new() -> Self
@@ -837,13 +883,14 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::recovery::Rec
 pub fn nanobook_rebalancer::recovery::compare_broker_state(&dyn nanobook_broker::Broker, &nanobook_rebalancer::recovery::RecoveredState) -> nanobook_rebalancer::error::Result<nanobook_rebalancer::recovery::DiscrepancyReport>
 pub fn nanobook_rebalancer::recovery::reconcile_incomplete_intents(&dyn nanobook_broker::Broker, &nanobook_rebalancer::recovery::RecoveredState, &std::path::Path) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::recovery::reconcile_order_intent(&dyn nanobook_broker::Broker, &nanobook::types::Symbol, i64) -> nanobook_rebalancer::error::Result<core::option::Option<u64>>
+pub fn nanobook_rebalancer::recovery::reconcile_order_intent_with(&dyn nanobook_broker::Broker, &nanobook::types::Symbol, i64, &mut dyn core::ops::function::FnMut(core::time::Duration)) -> nanobook_rebalancer::error::Result<core::option::Option<u64>>
 pub fn nanobook_rebalancer::recovery::reconstruct_state(&std::path::Path) -> nanobook_rebalancer::error::Result<(nanobook_rebalancer::recovery::RecoveredState, nanobook_rebalancer::recovery::RecoveryAction)>
 pub fn nanobook_rebalancer::recovery::run_recover(&nanobook_rebalancer::config::Config, &nanobook_rebalancer::target::TargetSpec, bool, core::option::Option<&dyn nanobook_broker::Broker>) -> nanobook_rebalancer::error::Result<()>
 pub mod nanobook_rebalancer::risk
 pub use nanobook_rebalancer::risk::RiskCheck
 pub use nanobook_rebalancer::risk::RiskReport
 pub use nanobook_rebalancer::risk::RiskStatus
-pub fn nanobook_rebalancer::risk::check_risk(&[nanobook_rebalancer::diff::RebalanceOrder], i64, &[(nanobook::types::Symbol, f64)], &[(nanobook::types::Symbol, i64)], &rustc_hash::FxHashMap<nanobook::types::Symbol, i64>, &nanobook_rebalancer::config::RiskConfig) -> nanobook_risk::report::RiskReport
+pub fn nanobook_rebalancer::risk::check_risk(&[nanobook_rebalancer::diff::RebalanceOrder], &nanobook_broker::types::Account, nanobook_rebalancer::config::AccountType, &[(nanobook::types::Symbol, f64)], &[(nanobook::types::Symbol, i64)], &rustc_hash::FxHashMap<nanobook::types::Symbol, i64>, &nanobook_rebalancer::config::RiskConfig) -> nanobook_risk::report::RiskReport
 pub mod nanobook_rebalancer::target
 pub struct nanobook_rebalancer::target::Constraints
 pub nanobook_rebalancer::target::Constraints::max_leverage: core::option::Option<f64>
@@ -904,6 +951,7 @@ impl nanobook_rebalancer::target::TargetSpec
 pub fn nanobook_rebalancer::target::TargetSpec::as_target_pairs(&self) -> alloc::vec::Vec<(nanobook::types::Symbol, f64)>
 pub fn nanobook_rebalancer::target::TargetSpec::from_json(&str) -> nanobook_rebalancer::error::Result<Self>
 pub fn nanobook_rebalancer::target::TargetSpec::idempotency_scope(&self) -> alloc::string::String
+pub fn nanobook_rebalancer::target::TargetSpec::legacy_window_id(&self) -> alloc::string::String
 pub fn nanobook_rebalancer::target::TargetSpec::load(&std::path::Path) -> nanobook_rebalancer::error::Result<Self>
 pub fn nanobook_rebalancer::target::TargetSpec::symbols(&self) -> alloc::vec::Vec<nanobook::types::Symbol>
 pub fn nanobook_rebalancer::target::TargetSpec::window_id(&self) -> alloc::string::String

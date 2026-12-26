@@ -47,6 +47,10 @@ pub enum FailureMode {
     ServerError,
 }
 
+fn base_symbol(pair: &str) -> Option<Symbol> {
+    Symbol::try_new(pair.strip_suffix("USDT").unwrap_or(pair))
+}
+
 /// Mock order stored in the MockBinance.
 #[derive(Debug, Clone)]
 pub struct MockOrder {
@@ -239,6 +243,7 @@ impl MockBinance {
                     }
                     _ => "0".to_string(),
                 },
+                client_order_id: o.client_order_id.clone().unwrap_or_default(),
             })
             .collect();
 
@@ -389,6 +394,7 @@ impl Broker for MockBroker {
 
         // Extract sequence number from client_order_id if it follows the pattern
         // Format: "nanobook-{short_uuid}-{sequence}"
+        #[cfg(feature = "binance")]
         let sequence_number = client_order_id
             .and_then(|cid| cid.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()));
 
@@ -448,6 +454,7 @@ impl Broker for MockBroker {
 
         Ok(BrokerOrderStatus {
             id,
+            symbol: base_symbol(&order.symbol),
             status: order.status,
             filled_quantity: match order.status {
                 OrderState::Filled => quantity,
@@ -460,6 +467,7 @@ impl Broker for MockBroker {
                 _ => quantity,
             },
             avg_fill_price_cents: 0,
+            client_order_id: order.client_order_id,
         })
     }
 
@@ -468,26 +476,18 @@ impl Broker for MockBroker {
             return Err(BrokerError::NotConnected);
         }
 
-        let orders = self.binance.get_open_orders();
-        let mut result = Vec::new();
-
-        for order in orders {
-            let order_id: u64 = order.symbol.parse().unwrap_or(0); // Fallback, though this shouldn't happen
-            let quantity: u64 = order
-                .quantity
-                .parse()
-                .map_err(|e| BrokerError::Order(format!("Invalid quantity: {}", e)))?;
-
-            result.push(BrokerOrderStatus {
-                id: OrderId(order_id),
-                status: order.status,
-                filled_quantity: 0,
-                remaining_quantity: quantity,
-                avg_fill_price_cents: 0,
-            });
-        }
-
-        Ok(result)
+        let ids: Vec<u64> = self
+            .binance
+            .orders
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        ids.into_iter()
+            .map(|id| self.order_status(OrderId(id)))
+            .filter(|status| status.as_ref().map_or(true, BrokerOrderStatus::is_live))
+            .collect()
     }
 
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {

@@ -550,6 +550,8 @@ pub trait Broker {
     fn order_status(&self, id: OrderId) -> Result<BrokerOrderStatus, BrokerError>;
     fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError>;
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError>;
+    fn find_order(&self, symbol: &Symbol, client_order_id: &str)
+        -> Result<Option<BrokerOrderStatus>, BrokerError>;  // default: always an error
     fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError>;
 }
 ```
@@ -593,12 +595,16 @@ pub struct Quote {
 
 pub struct BrokerOrderStatus {
     pub id: OrderId,
+    pub symbol: Option<Symbol>,    // None when the broker gives none, or Symbol cannot hold it
     pub status: OrderState,        // Pending | Submitted | PartiallyFilled | Filled | Cancelled | Rejected
     pub filled_quantity: u64,
     pub remaining_quantity: u64,
     pub avg_fill_price_cents: i64,
+    pub client_order_id: Option<String>,
 }
 ```
+
+`submit_order` can end with `OrderUnconfirmed` or `ConnectionLost`: the order may be live or filled (`BrokerError::order_may_be_live()`). Do not send it again before `find_order` has shown what became of it. `cancel_order` returns `Ok` only after the broker confirmed that the order is no longer live.
 
 `client_order_id` lets a retried submission be recognised as the same order. `ClientOrderId::derive(scope, symbol, side, qty)` builds a deterministic 32-character id from those inputs; `ClientOrderId::new(value)` accepts a caller-supplied id of 1 to 36 characters from `A-Z a-z 0-9 _ . -`. Set `client_order_id: None` to submit without one.
 
@@ -755,9 +761,9 @@ CLI tool that bridges target weights to IBKR execution with risk checks, rate li
 1. Read target weights from `target.json` (output of your optimizer)
 2. Connect to IBKR Gateway for live positions, prices, account data
 3. Compute CURRENT → TARGET diff (share quantities, limit prices)
-4. Run pre-trade risk checks (position limits, leverage, short exposure)
+4. Run pre-trade risk checks (position limits, leverage, short exposure, cash or buying power)
 5. Show plan, confirm (or `--force` for automation)
-6. Execute limit orders with rate limiting and timeout-based cancellation
+6. Execute limit orders, closing trades first, with rate limiting and timeout-based cancellation
 7. Reconcile and log to JSONL audit trail
 
 ### Commands
@@ -779,6 +785,8 @@ All commands read `config.toml` from the current directory; `--config <path>` se
 
 ### Operations & Recovery
 
+The rebalancer and the broker adapters were tested with simulated brokers only; the current version was never run against a real account, live or paper. Read "What is not fully tested" in the [rebalancer README](../rebalancer/README.md) before you send an order.
+
 The rebalancer includes crash recovery via audit log reconstruction. After a process crash or TWS restart, use `rebalancer recover` to reconstruct state and determine the appropriate recovery action (Restart, Resume, ManualReview, or Rollback).
 
 ### target.json
@@ -799,7 +807,7 @@ The rebalancer includes crash recovery via audit log reconstruction. After a pro
 }
 ```
 
-Positive weights are long, negative are short. Symbols absent from the target but present in the account get closed. See `rebalancer/config.toml.example` for the full configuration reference.
+Positive weights are long, negative are short. Symbols absent from the target but present in the account get closed. A value in `constraints` replaces the value of `config.toml` for the run, also when it is less strict. See `rebalancer/config.toml.example` for the full configuration reference.
 
 ---
 

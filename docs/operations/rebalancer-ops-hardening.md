@@ -1,6 +1,6 @@
 # Rebalancer Operations Hardening
 
-This document summarizes the operational failure modes that shaped the rebalancer hardening work. The goal is to make live or paper rebalancing fail safe: no duplicate submissions, no silent state drift, clear recovery guidance, and enough audit evidence for an operator to decide what happened.
+This document summarizes the operational failure modes that shaped the rebalancer hardening work. The goal is to make rebalancing fail safe: no duplicate submissions, no silent state drift, clear recovery guidance, and enough audit evidence for an operator to decide what happened.
 
 ## Scope
 
@@ -10,10 +10,13 @@ The hardening work covers broker adapters, the rebalancer execution path, audit 
 | --- | --- | --- |
 | Duplicate order-status callbacks | Broker repeats status/fill callbacks | Deduplicate callbacks by order/status/fill key before acting on them |
 | Cancel reject race | Cancel request races with an in-flight fill | Treat cancel rejection as ambiguous until broker state is reconciled |
-| Partial fill then disconnect | Order partially fills before connection loss | Reconnect, query broker state, and avoid automatic remainder resubmission |
+| Partial fill then disconnect | Order partially fills before connection loss | Stop the run, log `order_unconfirmed`, and never resend the order |
+| Unclear answer | A timeout or an error after an order was sent | Treat the order as possibly live; stop the run |
+| Foreign open orders | Another program or a person has an order in a symbol of the run | Read all open orders of the account; refuse to start |
+| Unfunded buys | A sale does not fill, and the buys that depend on it go out | Send closing trades first; open nothing after an incomplete one |
 | Stale market data | Rebalance uses quotes that are too old | Timestamp quotes and reject stale inputs before submitting orders |
 | Clock skew | Host clock jumps forward/backward | Detect skew in audit logging and surface warnings |
-| Broker restart | TWS/Gateway restarts during a run | Reconnect with backoff, query open orders/positions, and reconcile local state |
+| Broker restart | TWS/Gateway restarts during a run | Stop the run; `rebalancer recover` compares the log with the broker |
 | Duplicate scheduled run | Cron/manual retry fires same window twice | Use sequence/window identifiers in the audit log to reject duplicates |
 | Emergency stop | Operator needs to stop a running rebalance | Provide kill workflows that stop the runner and verify/cancel open orders |
 | Process crash | Runner dies mid-rebalance | Reconstruct state from audit checkpoints and require broker reconciliation |
@@ -48,7 +51,7 @@ The system deliberately avoids pretending ambiguous trading state is safe. When 
 
 ### Deterministic failure-injection tests
 
-The hardening work uses mock broker behavior to reproduce disconnects, duplicate callbacks, stale data, cancel races, and restart scenarios without depending on a live broker session. Real broker paper/live validation is still required before making public battle-tested claims.
+The hardening work uses mock broker behavior to reproduce disconnects, duplicate callbacks, stale data, cancel races, and restart scenarios without depending on a live broker session. No test ran against a real broker, live or paper. That validation is still open, and these documents claim nothing beyond the simulated tests.
 
 ## Operator guidance
 

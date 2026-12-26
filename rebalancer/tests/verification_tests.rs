@@ -101,7 +101,9 @@ fn test_no_duplicate_orders_idempotency() {
         side: BrokerSide::Buy,
         quantity: 50,
         order_type: BrokerOrderType::Market,
-        client_order_id: None,
+        client_order_id: Some(
+            nanobook_broker::types::ClientOrderId::new("client_aapl_idempotency").unwrap(),
+        ),
     };
     broker.submit_order(&order).unwrap();
 
@@ -637,21 +639,20 @@ fn test_broker_reconciliation_finds_order() {
     // Recover state
     let (state, _) = reconstruct_state(&audit_path).unwrap();
 
-    // Create MockBroker with the order
+    // 50 shares open, none filled. The mock fill mode is based on 100 shares.
     let mut broker = MockBroker::builder()
-        .fill_mode(FillMode::ImmediatePartial(0.5))
         .with_position(Symbol::new("AAPL"), 100, 150_00)
         .build();
     broker.connect().unwrap();
-
-    let order = BrokerOrder {
-        symbol: Symbol::new("AAPL"),
-        side: BrokerSide::Buy,
-        quantity: 50,
-        order_type: BrokerOrderType::Market,
-        client_order_id: None,
-    };
-    broker.submit_order(&order).unwrap();
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(1),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Submitted,
+        filled_quantity: 0,
+        remaining_quantity: 50,
+        avg_fill_price_cents: 0,
+        client_order_id: Some("client_aapl_reconcile".to_string()),
+    }]);
 
     // Run broker reconciliation
     #[cfg(feature = "write_ahead_logging")]
@@ -724,7 +725,9 @@ fn test_recovery_does_not_resubmit_idempotency() {
         side: BrokerSide::Buy,
         quantity: 50,
         order_type: BrokerOrderType::Market,
-        client_order_id: None,
+        client_order_id: Some(
+            nanobook_broker::types::ClientOrderId::new("client_aapl_no_resubmit").unwrap(),
+        ),
     };
     broker.submit_order(&order).unwrap();
 

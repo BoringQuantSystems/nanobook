@@ -63,6 +63,13 @@ impl MockBroker {
 }
 
 impl BrokerGateway for MockBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> Result<nanobook_broker::types::Account, BrokerError> {
         unimplemented!()
     }
@@ -122,6 +129,7 @@ impl BrokerGateway for MockBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
         unimplemented!()
     }

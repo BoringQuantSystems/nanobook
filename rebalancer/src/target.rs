@@ -36,12 +36,46 @@ pub struct TargetPosition {
 }
 
 /// Optional per-run constraint overrides.
+///
+/// A value replaces the value of `config.toml` for this run, also when it is
+/// less strict. Whoever writes the target file can therefore raise these limits.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Constraints {
     pub max_position_pct: Option<f64>,
     pub max_leverage: Option<f64>,
     pub min_trade_usd: Option<f64>,
+}
+
+impl Constraints {
+    /// The same ranges as the `[risk]` section of `config.toml`.
+    fn validate(&self) -> Result<()> {
+        if self
+            .max_position_pct
+            .is_some_and(|value| !(value > 0.0 && value <= 1.0))
+        {
+            return Err(Error::Target(
+                "constraints.max_position_pct must be in (0.0, 1.0]".into(),
+            ));
+        }
+        if self
+            .max_leverage
+            .is_some_and(|value| !(value >= 1.0 && value.is_finite()))
+        {
+            return Err(Error::Target(
+                "constraints.max_leverage must be >= 1.0".into(),
+            ));
+        }
+        if self
+            .min_trade_usd
+            .is_some_and(|value| !(value >= 0.0 && value.is_finite()))
+        {
+            return Err(Error::Target(
+                "constraints.min_trade_usd must be >= 0".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TargetSpec {
@@ -67,6 +101,18 @@ impl TargetSpec {
     fn validate(&self) -> Result<()> {
         if self.targets.is_empty() {
             return Err(Error::Target("targets list is empty".into()));
+        }
+
+        // "aapl" and "AAPL" would be two targets, and the broker knows only one.
+        // The run would sell the position in AAPL.
+        for t in &self.targets {
+            let is_clean = |c: char| !c.is_lowercase() && !c.is_control();
+            if t.symbol.trim() != t.symbol || !t.symbol.chars().all(is_clean) {
+                return Err(Error::Target(format!(
+                    "symbol {:?} must be in capital letters, without spaces around it",
+                    t.symbol
+                )));
+            }
         }
 
         // Check for duplicate symbols
@@ -104,6 +150,10 @@ impl TargetSpec {
                     t.symbol
                 )));
             }
+        }
+
+        if let Some(constraints) = &self.constraints {
+            constraints.validate()?;
         }
 
         // Sum of absolute weights should be reasonable (allow up to max_leverage)
@@ -156,8 +206,9 @@ impl TargetSpec {
     ///
     /// # Format
     ///
-    /// The window_id is a 16-character hexadecimal string representing the
-    /// hash of the target specification.
+    /// The window_id is the first 16 hexadecimal characters of a SHA-256 hash
+    /// of the target specification. It is the same in every build: the audit
+    /// log of an older build must still show which windows are done.
     ///
     /// # Derivation
     ///
@@ -167,17 +218,40 @@ impl TargetSpec {
     ///
     /// This ensures that changes to the target portfolio result in a new
     /// window_id, allowing independent execution of different rebalance windows.
+    ///
+    /// Versions before 0.11 used another hash. [`Self::legacy_window_id`] gives it.
     pub fn window_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(self.idempotency_scope());
+        for target in &self.targets {
+            hasher.update(b"\0");
+            hasher.update(&target.symbol);
+            hasher.update(b"\0");
+            hasher.update(target.weight.to_bits().to_le_bytes());
+        }
+        hasher
+            .finalize()
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// The window id that versions before 0.11 wrote to the audit log.
+    ///
+    /// Only for reading: a window that such a version completed must not run a
+    /// second time after an upgrade. New entries use [`Self::window_id`].
+    pub fn legacy_window_id(&self) -> String {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
         let mut hasher = DefaultHasher::new();
-        // Hash the idempotency scope (metadata.id or timestamp)
         self.idempotency_scope().hash(&mut hasher);
-        // Hash the targets
         for target in &self.targets {
             target.symbol.hash(&mut hasher);
-            (target.weight.to_bits()).hash(&mut hasher);
+            target.weight.to_bits().hash(&mut hasher);
         }
         format!("{:x}", hasher.finish())
     }
@@ -198,6 +272,14 @@ mod tests {
                 { "symbol": "QQQ",  "weight": 0.20 }
             ]
         }"#
+    }
+
+    /// The logs of earlier versions hold ids like this one. If a new Rust
+    /// version changes the hash, a completed window would run a second time.
+    #[test]
+    fn the_window_id_of_older_versions_stays_the_same() {
+        let spec = TargetSpec::from_json(valid_json()).unwrap();
+        assert_eq!(spec.legacy_window_id(), "cdf9202bde9dfca7");
     }
 
     #[test]
@@ -242,6 +324,19 @@ mod tests {
             ]
         }"#;
         assert!(TargetSpec::from_json(json).is_err());
+    }
+
+    #[test]
+    fn reject_a_symbol_that_the_broker_spells_differently() {
+        for symbols in [["AAPL", "aapl"], ["AAPL ", "MSFT"], ["Aapl", "MSFT"]] {
+            let targets = symbols.map(|s| serde_json::json!({"symbol": s, "weight": 0.1}));
+            let json = serde_json::json!({"timestamp": "2026-02-08T15:30:00Z", "targets": targets});
+            let error = TargetSpec::from_json(&json.to_string()).unwrap_err();
+            assert!(error.to_string().contains("capital letters"), "{error}");
+        }
+        let json =
+            r#"{"timestamp":"2026-02-08T15:30:00Z","targets":[{"symbol":"BRK B","weight":0.1}]}"#;
+        assert!(TargetSpec::from_json(json).is_ok());
     }
 
     #[test]
@@ -309,6 +404,34 @@ mod tests {
     }
 
     #[test]
+    fn constraints_have_the_ranges_of_the_config() {
+        let parse = |field: &str, value: &str| {
+            TargetSpec::from_json(&format!(
+                r#"{{"timestamp": "2026-02-08T15:30:00Z",
+                     "targets": [{{"symbol": "AAPL", "weight": 0.5}}],
+                     "constraints": {{"{field}": {value}}}}}"#
+            ))
+        };
+        for (field, value) in [
+            ("max_position_pct", "0"),
+            ("max_position_pct", "1.01"),
+            ("max_leverage", "0.99"),
+            ("max_leverage", "-2"),
+            ("min_trade_usd", "-1"),
+        ] {
+            let error = parse(field, value).unwrap_err().to_string();
+            assert!(error.contains(field), "{field} = {value}: {error}");
+        }
+        for (field, value) in [
+            ("max_position_pct", "1.0"),
+            ("max_leverage", "1.0"),
+            ("min_trade_usd", "0"),
+        ] {
+            parse(field, value).unwrap();
+        }
+    }
+
+    #[test]
     fn accept_short_positions() {
         let json = r#"{
             "timestamp": "2026-01-01T00:00:00Z",
@@ -350,6 +473,13 @@ mod tests {
         assert_eq!(window_id1.len(), 16); // hex hash
     }
 
+    /// A new value here lets every cron window of an existing log run again.
+    #[test]
+    fn window_id_does_not_change_between_builds() {
+        let spec = TargetSpec::from_json(valid_json()).unwrap();
+        assert_eq!(spec.window_id(), "7a65fd7faa673cad");
+    }
+
     #[test]
     fn window_id_differs_for_different_targets() {
         let json1 = r#"{
@@ -369,5 +499,61 @@ mod tests {
         let spec1 = TargetSpec::from_json(json1).unwrap();
         let spec2 = TargetSpec::from_json(json2).unwrap();
         assert_ne!(spec1.window_id(), spec2.window_id());
+    }
+
+    #[test]
+    fn eight_byte_symbol_is_valid() {
+        let json = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "ABCDEFGH", "weight": 0.5 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(json).is_ok());
+    }
+
+    #[test]
+    fn weight_magnitude_boundaries() {
+        let too_short = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "AAPL", "weight": -1.5 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(too_short).is_err());
+        let long_one = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "AAPL", "weight": 1.0 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(long_one).is_ok());
+        let short_one = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "AAPL", "weight": -1.0 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(short_one).is_ok());
+    }
+
+    #[test]
+    fn long_weights_sum_to_one() {
+        let json = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "AAPL", "weight": 0.5 },
+                { "symbol": "MSFT", "weight": 0.5 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(json).is_ok());
+        let over = r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [
+                { "symbol": "AAPL", "weight": 0.6 },
+                { "symbol": "MSFT", "weight": 0.5 }
+            ]
+        }"#;
+        assert!(TargetSpec::from_json(over).is_err());
     }
 }

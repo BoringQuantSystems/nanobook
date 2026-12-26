@@ -57,6 +57,15 @@ a status (`Pass`, `Warn` or `Fail`) and a detail message.
 The same engine is available from Python as `nanobook.RiskEngine`. See the
 [nanobook README](https://github.com/BoringQuantSystems/nanobook#risk-engine).
 
+The checks do not look at cash or buying power. `nanobook-rebalancer` adds a check for
+that; if you call this crate yourself, compare the orders with the cash first.
+
+## What is not fully tested
+
+This crate sends no orders. Its arithmetic is covered by unit tests. This
+version was never run against a real broker account, live or paper: the account values
+in the tests are made up. Do not rely on it as the only guard for live orders.
+
 ## Disclaimer
 
 This software is provided "as is", without warranty of any kind. To the extent

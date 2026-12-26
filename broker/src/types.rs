@@ -85,6 +85,25 @@ pub struct BrokerOrder {
     pub client_order_id: Option<ClientOrderId>,
 }
 
+impl BrokerOrder {
+    /// Refuse an order without a quantity or with a price of zero or less.
+    #[cfg(any(feature = "ibkr", feature = "binance"))]
+    pub(crate) fn require_positive(&self) -> Result<(), BrokerError> {
+        let prices = match self.order_type {
+            BrokerOrderType::Market => [None, None],
+            BrokerOrderType::Limit(price) | BrokerOrderType::Stop(price) => [Some(price), None],
+            BrokerOrderType::StopLimit { stop, limit } => [Some(stop), Some(limit)],
+        };
+        if self.quantity == 0 || prices.into_iter().flatten().any(|price| price.0 <= 0) {
+            return Err(BrokerError::Order(format!(
+                "the quantity ({}) and every price ({:?}) must be positive",
+                self.quantity, self.order_type
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Buy or sell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrokerSide {
@@ -205,10 +224,26 @@ pub struct OrderId(pub u64);
 #[derive(Debug, Clone)]
 pub struct BrokerOrderStatus {
     pub id: OrderId,
+    /// Symbol of the order, or `None` when the adapter cannot tell (a status
+    /// query by order id alone, or a symbol that `Symbol` cannot hold). An
+    /// order with no symbol never matches a symbol in recovery.
+    pub symbol: Option<Symbol>,
     pub status: OrderState,
     pub filled_quantity: u64,
     pub remaining_quantity: u64,
     pub avg_fill_price_cents: i64,
+    /// The client order id sent with the order, when the broker reports it.
+    pub client_order_id: Option<String>,
+}
+
+impl BrokerOrderStatus {
+    /// True when the order can still fill.
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.status,
+            OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
+        )
+    }
 }
 
 /// Lifecycle state of an order.

@@ -7,6 +7,198 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
+
+The order handling of the broker adapters and the rebalancer is rebuilt. These three
+crates now need `nanobook` 0.20. The `nanobook` crate itself does not change.
+
+**Not fully tested.** Every test uses a simulated broker. This version was never run
+against a real broker account, live or paper, and not against the test network of
+Binance. Test it with your own paper account before you send live orders. Not proved:
+
+- the real TWS or IB Gateway and the real Binance service: their timing, daily restarts,
+  and the orders that they refuse;
+- `rebalancer recover` and the second phase of `rebalancer kill` with a real gateway;
+- a cash account that holds back the money of a sale until it is settled: the new cash
+  check counts planned sales as money;
+- a long run: all order sizes come from the prices at its start;
+- the prices that a real gateway sends for a halted share or a closed market.
+
+Known limits: two runs for one account from two different directories do not see each
+other, so always start the rebalancer in the same directory. A fraction of a share is not
+in the plan. `kill` does not see an order that reaches the broker more than three seconds
+after the first look. The websocket client for Binance is a building block, not a
+complete feed.
+
+`rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
+feature, and does not work on Windows. Binance orders have whole-number quantities, and
+prices with two decimals.
+
+#### Fixed: IBKR orders
+
+- After a timeout, an order was reported as cancelled without a confirmation, so it could
+  still fill. The adapter now waits for the end of the order, and returns
+  `OrderUnconfirmed` when the broker does not confirm it.
+- A refused order looked like an order without fills. It is now `OrderRejected`, with the
+  reason of the broker.
+- Fills could count twice or get lost, because status messages repeat. Fills now count
+  from the execution reports, each one once. Commission and average price come from them.
+- A lost connection during an order was not reported, also when the gateway only lost its
+  link to the servers. New orders are now refused until the connection is good again.
+- Messages about an order of another program with the same number could change the state
+  of our order.
+- `order_status` and `open_orders` returned made-up or incomplete answers. They now come
+  from the broker. A list that cannot be read is an error, not an empty list.
+- `cancel_order` returned success when the request was sent. It now waits for the
+  confirmation.
+- Account values and positions could come from another account of the same login, in
+  another currency, or from an incomplete answer. `with_account` selects the account, and
+  closes a connection that is open for a different one.
+- An order id could be used twice after orders of other programs were seen. A new id is
+  now above every id in the reports.
+- Broker messages went to the log with the account number in them. The number is now
+  replaced by `<account>`.
+- `order_status` showed the last known state after the connection was lost. It is now an
+  error, unless the end of the order is known.
+- A cancel notice without a status counted as the end of the order, although it does not
+  say how many shares filled. The adapter now waits for the status, and returns
+  `OrderUnconfirmed` when it does not come.
+- An old status could bring back the price or the quantity from before a correction of
+  the broker. The corrected reports now count, and an order whose reports disagree ends
+  as `OrderUnconfirmed`.
+- After a disconnect, the fill of an order was guessed from the position, without the
+  side of the order and without the shares held before it. An order without any fill, and
+  one that filled completely, were called partly filled.
+- An old end marker in the list of open orders could make the list look empty while orders
+  were live. An old position update could be part of a new answer.
+- Positions, account values and quotes that came while the gateway had lost its link to
+  the servers were accepted. They are now an error.
+- A quote had the time of its arrival, also when its only price was that of an old trade.
+  It now has the time of that trade, and a halted share has no quote.
+- `positions` left out some positions without a way to see them. The new `all_positions`
+  names them.
+- `find_order` mixed the fills of two finished orders with the same client order id. That
+  is now an error.
+- Orders without a quantity, or with a price of zero or less, went to the broker. Both
+  adapters now refuse them.
+
+#### Fixed: Binance orders
+
+- After an unclear answer (timeout, server error, codes -1006 and -1007) an order counted
+  as failed, so a caller could send it again. The adapter now looks it up, and returns
+  `OrderUnconfirmed` when the exchange cannot tell.
+- `open_orders` was always empty and `cancel_order` was always refused. Both work now, and
+  open orders are read from the endpoint that has them.
+- Numbers that could not be read became 0. They are now errors. So is the end of an order
+  that filled a fraction of a coin: it was cut off to a whole number before.
+- Order ids of Binance are unique in one trading pair only. An id that this program saw in
+  two pairs is now refused. The new `cancel_order_in` takes the pair too.
+  `reconcile_state` checks both orders.
+- `reconcile_state` did not check an order that a poll of the open orders no longer
+  listed. It now asks Binance how that order ended.
+- An order that Binance refused as a duplicate gave its sequence number free, so the next
+  attempt could go out with a new id. The number now stays taken.
+- After a restart, `cancel_order` could cancel the order of another pair with the same id,
+  because the loaded cache did not say in which pairs an id was used. The same could happen
+  after a failed `cancel_order_in`.
+- Two threads could send one client order id at the same time. An id that Binance refused
+  as a duplicate could be sent again.
+- An asset with a name of more than 8 bytes was missing from the positions without a
+  notice. It is now an error.
+- The client now refuses an address without encryption (`http://`).
+- The websocket ignored the `testnet` setting and connected to the live stream, its
+  reconnect never gave up, and more than 64 attempts overflowed the delay. A closed stream
+  looked like success, and a silent one blocked for ever. Both are now errors.
+
+#### Fixed: rebalancer
+
+- An order could go out twice: after a timeout or a lost connection it was sent again.
+  Only an order that was certainly not sent is now sent again. An order with an unknown
+  end stops the run and is logged as `order_unconfirmed`.
+- A run started although other orders were open in the same symbols, and traded on top of
+  them. It now reads all open orders of the account and refuses to start.
+- Purchases could go out before the sales that pay for them, or without them. Trades that
+  close a position now go first, and nothing is opened after one that did not fill.
+- A change from long to short, or from short to long, was one order that counted as
+  closing. It is now two orders: one closes the position, and one opens the new position
+  after all closing trades are done. `max_orders_per_run` counts both.
+- Nothing checked cash or buying power. The new "Funding" check does.
+- A symbol without a price was left out of the plan, and the run looked complete. It is
+  now an error. Prices, open orders and positions are checked again after the confirmation
+  prompt.
+- A run with failed or partly filled orders ended as a success, and `--cron-mode` counted
+  the window as done. It now ends with an error, and the window stays open.
+- When every order had filled but the check after it failed, `--cron-mode` ran the window
+  again. The window is now done as soon as the last order filled.
+- An account with positions that the rebalancer cannot handle, such as options or stocks in
+  another currency, was traded as if they did not exist, so a run could exceed its limits.
+  It now stops and names them.
+- Old prices of a halted share or a closed market counted as fresh. The run now stops.
+- "AAPL" and "aapl" counted as two targets. A target symbol must now be in capital letters.
+- A run stopped by SIGTERM ended as a success. It now cancels the current order, waits
+  for the confirmation and exits with code 3. When the broker does not confirm the end,
+  the code is 1. A failed kill also exits with 3, not 0.
+- `kill` could signal a process that has nothing to do with the rebalancer when the PID
+  file was old, and reported success when the broker could not be read. With
+  `guaranteed_kill_switch`, it now always checks the broker, also after a clean exit and
+  without a runner. A runner that hangs is stopped by force first.
+- `recover` matched an order at the broker by its quantity. It now uses the client order
+  id. It reports an error when the broker does not answer or the position changed.
+  An order of an earlier run without a known end stays in view until a later run of the
+  same account finds that the broker does not show it as open any more. `kill` uses the
+  same rule. An interrupted `recover` can run again.
+- `recover` could call it safe to start again when a later run had stopped while it read
+  the account, although an earlier order had no known end. That is now a manual review.
+- A fill without a usable order id could settle another order in `recover` and `kill`. It
+  now settles only the order that it names, or the newest one with that id.
+- `recover` ignored an order that it could not read in the log, an order that the log did
+  not announce, and a cancel request without an answer when a later one had its answer.
+  Each of them now needs a manual review. A position that only the broker has is reported.
+- The second phase of `kill` trusted one empty list of open orders. The last order of a
+  stopped run could still arrive after it. `kill` now looks again after three seconds.
+- `kill` waited for the rebalancer to end, but another one could start before the kill was
+  done. `kill` now keeps the lock, and fails when another rebalancer has it.
+- The record of an order now reaches the disk before the order goes out, also in a build
+  without `write_ahead_logging`.
+- `run` did not write `rebalancer.pid`, so `kill` found nothing. Two runs could also start
+  at the same time.
+- Trades that close a position had a limit price on the wrong side of the middle price,
+  and a limit of 0 when no price was known.
+- `recover` and `kill` read prices in the audit log as cents. They are dollars.
+- `constraints.min_trade_usd` in `target.json` had no effect, and `constraints` accepted
+  values without a sense, such as a negative leverage.
+- An event that was logged after a line cut off by a crash became part of that line.
+- The id of a cron window could change with the Rust version, so a window could run twice.
+  It now has a fixed definition. Windows that 0.10.2 completed are still recognised.
+
+#### Fixed: risk
+
+- The "Weight allocation" line printed `-0.0%` for an empty side.
+
+#### Changed: check your code if
+
+- you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
+  new last argument `stop`;
+- you match on `BrokerError`: `OrderRejected` and `OrderUnconfirmed` are new. The rebalancer
+  has the new `Error::OrderUnconfirmed`;
+- you build a `RecoveredState`: it has the new fields `positions_known` and
+  `unclear_orders`;
+- you build a `BrokerOrderStatus`: it has the new fields `symbol` and `client_order_id`;
+- you call `IbkrClient::execute_limit_order`: it takes the client order id and `stop`;
+- you call `ibkr::orders::submit_order`, `execute_limit_order`, `cancel_order` or
+  `reconcile_partial_fill`, or `IbkrClient::inner`: they are gone. Use the methods of
+  `IbkrClient`;
+- you call `risk::check_risk` or `execute_order_with_write_ahead` of the rebalancer: they
+  take more arguments;
+- you read the exit code of `rebalancer run`: an incomplete run is no longer 0.
+
+#### Added
+
+- `Broker::find_order` looks up an order by client order id, `BrokerError::order_may_be_live`
+  tells if it may still be active, and `IbkrClient::all_open_orders` lists the open orders of
+  the whole account.
+- `run_with_client` runs a rebalance with your own broker and confirmation.
+
 ## [0.20.0] - 2026-12-25
 
 - Only `nanobook` and the Python package get a new version. The published `nanobook-broker` 0.10.1, `nanobook-risk` 0.8.1 and `nanobook-rebalancer` 0.10.2 still need `nanobook` 0.19, and their types do not match the types of `nanobook` 0.20. If you use one of these crates from crates.io, stay on `nanobook` 0.19 until they get a new version.

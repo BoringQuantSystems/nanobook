@@ -36,6 +36,13 @@ impl MockBroker {
 }
 
 impl BrokerGateway for MockBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> Result<nanobook_broker::types::Account, BrokerError> {
         unimplemented!()
     }
@@ -63,6 +70,7 @@ impl BrokerGateway for MockBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> Result<OrderResult, BrokerError> {
         *self.call_count.borrow_mut() += 1;
 
@@ -116,6 +124,7 @@ fn test_order_submission_without_feature() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_ok());
@@ -166,6 +175,7 @@ fn test_order_submission_with_feature() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_ok());
@@ -758,6 +768,7 @@ fn test_dry_run_with_feature_enabled() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         // The function will call the broker when invoked
@@ -780,6 +791,7 @@ fn test_dry_run_with_feature_enabled() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         assert!(result.is_ok());
@@ -822,6 +834,7 @@ fn test_dry_run_audit_log_valid() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         // Verify audit log is parseable
@@ -848,6 +861,7 @@ fn test_dry_run_audit_log_valid() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         // Without feature, the function doesn't write to audit log
@@ -892,6 +906,7 @@ fn test_dry_run_no_broker_calls() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     // Verify broker call count is tracked correctly
@@ -1047,6 +1062,7 @@ fn test_write_ahead_disabled_uses_direct_call() {
         timeout,
         sequence_number,
         target_spec,
+        &|| false,
     );
 
     assert!(result.is_ok());
@@ -1099,6 +1115,7 @@ fn test_write_ahead_enabled_uses_wrapper() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         assert!(result.is_ok());
@@ -1119,6 +1136,7 @@ fn test_write_ahead_enabled_uses_wrapper() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         assert!(result.is_ok());
@@ -1161,6 +1179,7 @@ fn test_audit_log_sequence_correct() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         let events = parse_audit_events(&audit_path).unwrap();
@@ -1191,6 +1210,7 @@ fn test_audit_log_sequence_correct() {
             timeout,
             sequence_number,
             target_spec,
+            &|| false,
         );
 
         let events = parse_audit_events(&audit_path).unwrap();

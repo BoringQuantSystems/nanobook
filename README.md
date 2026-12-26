@@ -323,6 +323,10 @@ broker = nanobook.IbkrBroker("127.0.0.1", 4002, client_id=1)
 
 ### Rebalancer CLI
 
+The broker adapters and the rebalancer were tested with simulated brokers only. The
+current version was never run against a real account, live or paper. See what is
+[not fully tested](https://github.com/BoringQuantSystems/nanobook/blob/main/rebalancer/README.md#what-is-not-fully-tested).
+
 ```bash
 # Build
 cargo build -p nanobook-rebalancer --release

@@ -7,7 +7,10 @@ use crate::error::{Error, Result};
 use crate::target::TargetSpec;
 use nanobook::Symbol;
 use nanobook_broker::Broker;
+use nanobook_broker::error::BrokerError;
 use nanobook_broker::types::f64_cents_checked;
+#[cfg(feature = "write_ahead_logging")]
+use nanobook_broker::types::{BrokerOrderStatus, OrderState};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "write_ahead_logging")]
 use std::time::Duration;
@@ -36,6 +39,14 @@ pub struct RecoveredState {
     pub timestamp: chrono::DateTime<chrono::Utc>,
     /// Current positions (as of last checkpoint)
     pub positions: Vec<CurrentPosition>,
+    /// Whether the last run logged the positions. Without that, a symbol that
+    /// is missing from `positions` says nothing.
+    #[serde(default)]
+    pub positions_known: bool,
+    /// Whether the log names an order that `orders` cannot show: its event
+    /// cannot be read, or a second plan replaced it before its end was known.
+    #[serde(default)]
+    pub unclear_orders: bool,
     /// Orders submitted (as of last checkpoint)
     pub orders: Vec<RecoveredOrder>,
     /// Total equity (as of last checkpoint)
@@ -90,7 +101,7 @@ pub struct RecoveredState {
     /// Last cancel result checkpoint sequence.
     #[cfg(feature = "write_ahead_logging")]
     pub last_cancel_result_sequence: Option<u64>,
-    /// Whether any cancellation result reported failure.
+    /// Whether a cancellation failed, or has no answer in the log.
     #[cfg(feature = "write_ahead_logging")]
     pub cancel_failed: bool,
 }
@@ -171,7 +182,16 @@ pub struct DiscrepancyReport {
     pub has_critical_issues: bool,
 }
 
+/// An empty list would read as "no open orders" or "no positions".
+fn broker_unreadable(what: &str, error: &BrokerError) -> Error {
+    Error::Recovery(format!("the broker's {what} could not be read: {error}"))
+}
+
 /// Compare broker state with reconstructed state and generate discrepancy report.
+///
+/// # Errors
+///
+/// [`Error::Recovery`] when the broker's open orders or positions cannot be read.
 pub fn compare_broker_state(
     broker: &dyn Broker,
     recovered_state: &RecoveredState,
@@ -179,7 +199,9 @@ pub fn compare_broker_state(
     let mut discrepancies = Vec::new();
 
     // Get broker open orders
-    let broker_orders = broker.open_orders().unwrap_or_else(|_| Vec::new());
+    let broker_orders = broker
+        .open_orders()
+        .map_err(|error| broker_unreadable("open orders", &error))?;
 
     // Check for orphan orders (in broker but not in reconstructed state)
     for broker_order in &broker_orders {
@@ -191,7 +213,9 @@ pub fn compare_broker_state(
         if is_orphan {
             discrepancies.push(Discrepancy::OrphanOrder {
                 broker_order_id: broker_order.id.0,
-                symbol: "UNKNOWN".to_string(), // BrokerOrderStatus doesn't include symbol
+                symbol: broker_order
+                    .symbol
+                    .map_or_else(|| "UNKNOWN".to_string(), |s| s.as_str().to_string()),
                 status: format!("{:?}", broker_order.status),
             });
         }
@@ -214,7 +238,9 @@ pub fn compare_broker_state(
     }
 
     // Get broker positions
-    let broker_positions = broker.positions().unwrap_or_else(|_| Vec::new());
+    let broker_positions = broker
+        .positions()
+        .map_err(|error| broker_unreadable("positions", &error))?;
 
     // Check for position mismatches
     for broker_position in &broker_positions {
@@ -223,13 +249,17 @@ pub fn compare_broker_state(
             .iter()
             .find(|rp| rp.symbol == broker_position.symbol);
 
-        if let Some(recovered_position) = recovered_position
-            && recovered_position.quantity != broker_position.quantity
-        {
+        let expected_qty = match recovered_position {
+            Some(position) => position.quantity,
+            None if recovered_state.positions_known => 0,
+            // The run stopped before it read the positions.
+            None => continue,
+        };
+        if expected_qty != broker_position.quantity {
             discrepancies.push(Discrepancy::PositionMismatch {
                 symbol: broker_position.symbol.as_str().to_string(),
                 broker_qty: broker_position.quantity,
-                expected_qty: recovered_position.quantity,
+                expected_qty,
             });
         }
     }
@@ -251,7 +281,7 @@ pub fn compare_broker_state(
     // Check for incomplete order intents (OrderIntent without OrderSubmitted or OrderFailed)
     for order in &recovered_state.orders {
         // An order is incomplete if it has a client_order_id but is neither submitted nor failed
-        if order.client_order_id.is_some() && !order.submitted && !order.failed {
+        if order.is_incomplete() {
             discrepancies.push(Discrepancy::IncompleteIntent {
                 symbol: order.symbol.as_str().to_string(),
                 client_order_id: order.client_order_id.clone(),
@@ -302,186 +332,306 @@ pub fn compare_broker_state(
     })
 }
 
-/// Query the broker for an order matching the given criteria with retry logic.
+/// Convert an audit `limit` dollar amount to cents.
 ///
-/// This function attempts to find an order in the broker's open orders
-/// that matches the given symbol and quantity. It uses heuristic matching
-/// since the broker API doesn't support querying by client_order_id.
-/// It retries on network failures with exponential backoff.
+/// A number that is not an amount of money means that the log is damaged.
+fn audit_dollars_to_cents(limit_dollars: f64) -> Result<i64> {
+    f64_cents_checked(limit_dollars, "limit")
+        .map_err(|error| Error::AuditValidation(error.to_string()))
+}
+
+/// Find one open order of `symbol` whose filled and remaining shares sum to
+/// `quantity`.
 ///
-/// # Arguments
+/// An order with another symbol, or with no symbol, does not match. A filled
+/// order does not match. Two matches return an error.
 ///
-/// * `broker` - The broker connection to query
-/// * `symbol` - The symbol to search for
-/// * `quantity` - The order quantity to match
-///
-/// # Returns
-///
-/// * `Ok(Some(order_id))` - Order found at broker matching the criteria
-/// * `Ok(None)` - Order not found at broker
-/// * `Err(Error)` - Broker query failed after all retries
+/// A match by quantity is a guess: the order can come from another program.
+/// [`reconcile_incomplete_intents`] looks orders up by client order id instead.
 #[cfg(feature = "write_ahead_logging")]
 pub fn reconcile_order_intent(
     broker: &dyn Broker,
-    _symbol: &Symbol,
-    _quantity: i64,
+    symbol: &Symbol,
+    quantity: i64,
 ) -> Result<Option<u64>> {
-    const MAX_RETRIES: usize = 5;
-    const BASE_DELAY_MS: u64 = 1000; // 1 second
+    reconcile_order_intent_with(broker, symbol, quantity, &mut std::thread::sleep)
+}
 
-    for attempt in 0..MAX_RETRIES {
-        match broker.open_orders() {
-            Ok(orders) => {
-                // Search for order with matching symbol and quantity
-                // Note: This is a heuristic match since broker API doesn't provide client_order_id
-                for order in &orders {
-                    // We can only match by order ID since BrokerOrderStatus doesn't include symbol
-                    // In a real implementation, we would need to maintain a local order cache
-                    // For now, we return the first open order as a best-effort match
-                    // This is a limitation of the current broker API
-                    if order.remaining_quantity > 0 {
-                        return Ok(Some(order.id.0));
-                    }
-                }
-                // Order not found
-                return Ok(None);
+/// Find one open order of `symbol` whose filled and remaining shares sum to
+/// `quantity`.
+///
+/// The open-order query retries five times. `sleep` receives each delay.
+#[cfg(feature = "write_ahead_logging")]
+pub fn reconcile_order_intent_with(
+    broker: &dyn Broker,
+    symbol: &Symbol,
+    quantity: i64,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<Option<u64>> {
+    let expected = u64::try_from(quantity).unwrap_or(0);
+    let orders = retry_query(sleep, || broker.open_orders())?;
+    let mut matched = None;
+    for order in &orders {
+        if !order_matches_intent(order, symbol, expected) {
+            continue;
+        }
+        if matched.is_some() {
+            return Err(Error::Recovery(format!(
+                "More than one open order matches quantity {quantity}"
+            )));
+        }
+        matched = Some(order.id.0);
+        tracing::debug!(
+            symbol = %symbol,
+            quantity,
+            broker_order_id = order.id.0,
+            filled = order.filled_quantity,
+            remaining = order.remaining_quantity,
+            "matched open order by symbol and original quantity"
+        );
+    }
+    Ok(matched)
+}
+
+/// An open order matches an intent when it has the intent's symbol and its
+/// filled and remaining shares sum to `expected`.
+#[cfg(feature = "write_ahead_logging")]
+fn order_matches_intent(order: &BrokerOrderStatus, symbol: &Symbol, expected: u64) -> bool {
+    order.symbol == Some(*symbol)
+        && order.remaining_quantity > 0
+        && order.filled_quantity.checked_add(order.remaining_quantity) == Some(expected)
+}
+
+/// Ask the broker a question that changes nothing, at most five times.
+#[cfg(feature = "write_ahead_logging")]
+fn retry_query<T>(
+    sleep: &mut dyn FnMut(Duration),
+    query: impl Fn() -> std::result::Result<T, nanobook_broker::BrokerError>,
+) -> Result<T> {
+    const MAX_RETRIES: usize = 5;
+    const BASE_DELAY_MS: u64 = 1000;
+
+    let mut attempt = 0;
+    loop {
+        match query() {
+            Ok(answer) => return Ok(answer),
+            Err(error) if attempt + 1 < MAX_RETRIES => {
+                let delay_ms = BASE_DELAY_MS * 2_u64.pow(attempt as u32);
+                tracing::warn!(
+                    "Broker query failed (attempt {}/{}), retrying in {}ms: {}",
+                    attempt + 1,
+                    MAX_RETRIES,
+                    delay_ms,
+                    error
+                );
+                sleep(Duration::from_millis(delay_ms));
+                attempt += 1;
             }
-            Err(e) => {
-                // Retry on network failures
-                if attempt < MAX_RETRIES - 1 {
-                    let delay_ms = BASE_DELAY_MS * 2_u64.pow(attempt as u32);
-                    tracing::warn!(
-                        "Broker query failed (attempt {}/{}), retrying in {}ms: {}",
-                        attempt + 1,
-                        MAX_RETRIES,
-                        delay_ms,
-                        e
-                    );
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                } else {
-                    return Err(Error::Recovery(format!(
-                        "Broker query failed after {} attempts: {}",
-                        MAX_RETRIES, e
-                    )));
-                }
+            Err(error) => {
+                return Err(Error::Recovery(format!(
+                    "Broker query failed after {MAX_RETRIES} attempts: {error}"
+                )));
             }
         }
     }
-
-    // This should never be reached, but required for type checking
-    Err(Error::Recovery(
-        "Unexpected error in broker reconciliation".to_string(),
-    ))
 }
 
-/// Reconcile incomplete order intents with the broker and update audit log.
+/// Ask the broker what became of each order without a known end.
 ///
-/// This function scans for incomplete intents (orders with client_order_id
-/// but neither submitted nor failed), queries the broker for each, and
-/// updates the audit log with the reconciliation results.
+/// The broker is asked with the client order id, which the order carried.
 ///
-/// # Arguments
+/// - The order is live: `OrderSubmitted` is appended.
+/// - The order ended: `OrderSubmitted` and `OrderFilled` are appended, with
+///   the filled quantity.
+/// - The log has `OrderSubmitted` already: only the end is appended. A recovery
+///   that stopped halfway, or that found a live order, can thus run again.
+/// - The log has `OrderSubmitted`, but the broker does not list the order any
+///   more: nothing is appended, and the order stays unclear.
+/// - The broker never knew the order **and** the position is still the one
+///   from before the run: `OrderFailed` is appended.
 ///
-/// * `broker` - The broker connection to query
-/// * `recovered_state` - The reconstructed state from audit log
-/// * `audit_log_path` - Path to the audit log file for updates
+/// # Errors
 ///
-/// # Returns
-///
-/// * `Ok(())` - All incomplete intents reconciled successfully
-/// * `Err(Error)` - Reconciliation failed for one or more intents
+/// [`Error::Recovery`] when an order stays unclear, which needs a manual
+/// review. A broker lists only the orders and fills of the current day, so "not
+/// known" with a changed position does not mean "not sent".
 #[cfg(feature = "write_ahead_logging")]
 pub fn reconcile_incomplete_intents(
     broker: &dyn Broker,
     recovered_state: &RecoveredState,
     audit_log_path: &std::path::Path,
 ) -> Result<()> {
+    reconcile_orders(broker, recovered_state, audit_log_path, None)
+}
+
+/// [`reconcile_incomplete_intents`] for the orders of `account`. The appended
+/// events name the account: the last run in the log can belong to another one.
+#[cfg(feature = "write_ahead_logging")]
+fn reconcile_orders(
+    broker: &dyn Broker,
+    recovered_state: &RecoveredState,
+    audit_log_path: &std::path::Path,
+    account: Option<&str>,
+) -> Result<()> {
     use crate::audit::AuditLog;
 
-    let mut reconciled_count = 0;
-    let mut failed_count = 0;
-    let mut next_sequence = recovered_state.sequence_number + 1;
+    let incomplete: Vec<&RecoveredOrder> = recovered_state
+        .orders
+        .iter()
+        .filter(|order| order.client_order_id.is_some() && order.has_unknown_end())
+        .collect();
+    if incomplete.is_empty() {
+        return Ok(());
+    }
 
-    // Get the parent directory as workdir for audit log validation
     let workdir = audit_log_path
         .parent()
         .ok_or_else(|| Error::Recovery("Invalid audit log path".to_string()))?;
+    let mut audit = AuditLog::open_in(audit_log_path, workdir)?;
+    let mut next_sequence = crate::audit::max_checkpoint_sequence(audit_log_path)? + 1;
+    let mut append = |checkpoint: Checkpoint, mut data: serde_json::Value| -> Result<()> {
+        if let Some(account) = account {
+            data["account"] = account.into();
+        }
+        audit.log_checkpoint(checkpoint, next_sequence, data)?;
+        next_sequence += 1;
+        Ok(())
+    };
 
-    for order in &recovered_state.orders {
-        // Check if this is an incomplete intent
-        if order.client_order_id.is_some() && !order.submitted && !order.failed {
-            let symbol = &order.symbol;
-            let quantity = order.shares;
-
-            tracing::info!(
-                "Reconciling incomplete intent for {} (client_order_id: {:?})",
-                symbol.as_str(),
-                order.client_order_id
-            );
-
-            match reconcile_order_intent(broker, symbol, quantity) {
-                Ok(Some(broker_order_id)) => {
-                    // Order found at broker - append OrderSubmitted event
-                    tracing::info!(
-                        "Order found at broker with ID {}, appending OrderSubmitted event",
-                        broker_order_id
-                    );
-                    let mut audit = AuditLog::open_in(audit_log_path, workdir)?;
-                    audit.log_checkpoint(
-                        Checkpoint::OrderSubmitted,
-                        next_sequence,
-                        serde_json::json!({
-                            "symbol": symbol.as_str(),
-                            "ibkr_id": broker_order_id,
-                            "reconciled": true,
-                        }),
-                    )?;
-                    next_sequence += 1;
-                    reconciled_count += 1;
+    let total = incomplete.len();
+    let mut unclear = Vec::new();
+    for order in incomplete {
+        let symbol = order.symbol.as_str();
+        let id = order.client_order_id.as_deref().unwrap_or_default();
+        let found = retry_query(&mut std::thread::sleep, || {
+            broker.find_order(&order.symbol, id)
+        });
+        let status = match found {
+            Ok(Some(status)) => status,
+            Ok(None) if order.submitted => {
+                // It stays without a known end, which needs a manual review.
+                unclear.push(format!(
+                    "{symbol}: the broker accepted order {id} and lists it no more"
+                ));
+                continue;
+            }
+            Ok(None) => {
+                let before = recovered_state
+                    .positions
+                    .iter()
+                    .find(|position| position.symbol == order.symbol)
+                    .map_or(0, |position| position.quantity);
+                match quantity_at_broker(broker, &order.symbol) {
+                    Ok(now) if now == before => {
+                        tracing::info!("{symbol}: unknown to the broker, position unchanged");
+                        append(
+                            Checkpoint::OrderFailed,
+                            serde_json::json!({
+                                "symbol": symbol,
+                                "client_order_id": id,
+                                "reason": "not_found_at_broker",
+                                "reconciled": true,
+                            }),
+                        )?;
+                    }
+                    Ok(now) => unclear.push(format!(
+                        "{symbol}: the broker does not know order {id}, but the position \
+                         went from {before} to {now}"
+                    )),
+                    Err(error) => unclear.push(format!("{symbol}: {error}")),
                 }
-                Ok(None) => {
-                    // Order not found at broker - append OrderFailed event
-                    tracing::info!("Order not found at broker, appending OrderFailed event",);
-                    let mut audit = AuditLog::open_in(audit_log_path, workdir)?;
-                    audit.log_checkpoint(
-                        Checkpoint::OrderFailed,
-                        next_sequence,
-                        serde_json::json!({
-                            "symbol": symbol.as_str(),
-                            "reason": "not_found_at_broker",
-                            "reconciled": true,
-                        }),
-                    )?;
-                    next_sequence += 1;
-                    reconciled_count += 1;
-                }
-                Err(e) => {
-                    // Broker query failed - log error and continue
-                    tracing::error!(
-                        "Failed to reconcile intent for {} (client_order_id: {:?}): {}",
-                        symbol.as_str(),
-                        order.client_order_id,
-                        e
-                    );
-                    failed_count += 1;
+                continue;
+            }
+            Err(error) => {
+                unclear.push(format!(
+                    "{symbol}: order {id} could not be looked up: {error}"
+                ));
+                continue;
+            }
+        };
+
+        tracing::info!(
+            "{symbol}: found as order {} ({:?})",
+            status.id.0,
+            status.status
+        );
+        // IBKR reports a refused order and an order that it holds as inactive in
+        // the same way. The second one is in the list of open orders.
+        let ended = if status.status == OrderState::Rejected {
+            match retry_query(&mut std::thread::sleep, || broker.open_orders()) {
+                Ok(open) => open.iter().all(|other| other.id != status.id),
+                Err(error) => {
+                    unclear.push(format!("{symbol}: {error}"));
+                    continue;
                 }
             }
+        } else {
+            !status.is_live()
+        };
+        if !order.submitted {
+            append(
+                Checkpoint::OrderSubmitted,
+                serde_json::json!({
+                    "symbol": symbol,
+                    "client_order_id": id,
+                    "ibkr_id": status.id.0,
+                    "reconciled": true,
+                }),
+            )?;
+        }
+        if ended {
+            append(
+                Checkpoint::OrderFilled,
+                serde_json::json!({
+                    "symbol": symbol,
+                    "client_order_id": id,
+                    "ibkr_id": status.id.0,
+                    "filled": status.filled_quantity,
+                    "avg_price": status.avg_fill_price_cents as f64 / 100.0,
+                    "status": format!("{:?}", status.status),
+                    "reconciled": true,
+                }),
+            )?;
         }
     }
 
     tracing::info!(
         "Broker reconciliation complete: {} reconciled, {} failed",
-        reconciled_count,
-        failed_count
+        total - unclear.len(),
+        unclear.len()
     );
-
-    if failed_count > 0 {
-        Err(Error::Recovery(format!(
-            "Failed to reconcile {} incomplete intents",
-            failed_count
-        )))
-    } else {
+    if unclear.is_empty() {
         Ok(())
+    } else {
+        Err(Error::Recovery(format!(
+            "Failed to reconcile {} incomplete intents: {}",
+            unclear.len(),
+            unclear.join("; ")
+        )))
+    }
+}
+
+#[cfg(feature = "write_ahead_logging")]
+fn quantity_at_broker(broker: &dyn Broker, symbol: &Symbol) -> Result<i64> {
+    let positions = broker
+        .positions()
+        .map_err(|error| broker_unreadable("positions", &error))?;
+    Ok(positions
+        .iter()
+        .find(|position| position.symbol == *symbol)
+        .map_or(0, |position| position.quantity))
+}
+
+impl RecoveredOrder {
+    /// True when the order was about to be sent and its end is not known.
+    pub fn is_incomplete(&self) -> bool {
+        self.client_order_id.is_some() && !self.submitted && !self.failed
+    }
+
+    /// True when the order was sent, or about to be sent, and the log does not
+    /// show how it ended.
+    pub fn has_unknown_end(&self) -> bool {
+        (self.submitted || self.is_incomplete()) && !self.filled && !self.failed
     }
 }
 
@@ -493,6 +643,8 @@ impl RecoveredState {
             sequence_number: 0,
             timestamp: chrono::Utc::now(),
             positions: Vec::new(),
+            positions_known: false,
+            unclear_orders: false,
             orders: Vec::new(),
             equity_cents: 0,
             run_completed: false,
@@ -533,39 +685,40 @@ impl RecoveredState {
         }
     }
 
+    /// True when a cancel failed or has no result.
+    #[cfg(feature = "write_ahead_logging")]
+    fn has_open_cancel(&self) -> bool {
+        self.cancel_failed
+            || self.last_cancel_intent_sequence.is_some_and(|intent| {
+                self.last_cancel_result_sequence
+                    .is_none_or(|result| result < intent)
+            })
+    }
+
     /// Determine the recovery action based on the reconstructed state.
     pub fn determine_recovery_action(&self) -> RecoveryAction {
-        // If run completed successfully, safe to restart
-        if self.run_completed {
-            return RecoveryAction::Restart;
-        }
-
         // Check for incomplete cancel intent (CancelIntent without CancelResult) before
         // the orders-empty shortcut. A cancellation may be initiated by an operator
         // or future kill-switch path even when the reconstructed order list is empty;
         // the broker-side cancellation state is still safety-critical.
         #[cfg(feature = "write_ahead_logging")]
-        if self.cancel_failed {
-            return RecoveryAction::ManualReview;
-        }
-        #[cfg(feature = "write_ahead_logging")]
-        if self.last_cancel_intent_sequence.is_some_and(|intent| {
-            self.last_cancel_result_sequence
-                .is_none_or(|result| result < intent)
-        }) {
+        if self.has_open_cancel() {
             return RecoveryAction::ManualReview;
         }
 
-        // If crashed before any orders were submitted, safe to restart
-        if self.orders.is_empty() {
+        if self.unclear_orders {
+            return RecoveryAction::ManualReview;
+        }
+
+        // Safe to restart when the run completed and left no order without a known
+        // end, or when it stopped before it had any orders.
+        let completed = self.run_completed && !self.orders.iter().any(|o| o.has_unknown_end());
+        if completed || self.orders.is_empty() {
             return RecoveryAction::Restart;
         }
 
         // Check for incomplete intents (OrderIntent without OrderSubmitted or OrderFailed)
-        let has_incomplete_intents = self
-            .orders
-            .iter()
-            .any(|o| o.client_order_id.is_some() && !o.submitted && !o.failed);
+        let has_incomplete_intents = self.orders.iter().any(RecoveredOrder::is_incomplete);
 
         if has_incomplete_intents {
             // Incomplete intents require broker reconciliation
@@ -578,40 +731,9 @@ impl RecoveredState {
             return RecoveryAction::ManualReview;
         }
 
-        // Check for incomplete positions intent (PositionsIntent without PositionsResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self.last_positions_intent_sequence.is_some_and(|intent| {
-            self.last_positions_result_sequence
-                .is_none_or(|result| result < intent)
-        }) {
-            // Incomplete positions fetch - safe to restart since positions are read-only
-            return RecoveryAction::Restart;
-        }
-
-        // Check for incomplete quotes intent (QuotesIntent without QuotesResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self.last_quotes_intent_sequence.is_some_and(|intent| {
-            self.last_quotes_result_sequence
-                .is_none_or(|result| result < intent)
-        }) {
-            // Incomplete quotes fetch - safe to restart since quotes are read-only
-            return RecoveryAction::Restart;
-        }
-
-        // Check for incomplete account summary intent (AccountSummaryIntent without AccountSummaryResult)
-        #[cfg(feature = "write_ahead_logging")]
-        if self
-            .last_account_summary_intent_sequence
-            .is_some_and(|intent| {
-                self.last_account_summary_result_sequence
-                    .is_none_or(|result| result < intent)
-            })
-        {
-            // Incomplete account summary fetch - safe to restart since account summary is read-only
-            return RecoveryAction::Restart;
-        }
-
-        // If crashed after order submission but before fills, need manual review
+        // If crashed after order submission but before fills, need manual review.
+        // This holds also when the run stopped in a read-only request (positions,
+        // quotes, account summary): the request is harmless, the order is not.
         let has_unfilled_orders = self.orders.iter().any(|o| o.submitted && !o.filled);
         if has_unfilled_orders {
             return RecoveryAction::ManualReview;
@@ -628,24 +750,152 @@ impl Default for RecoveredState {
     }
 }
 
+/// Orders of earlier runs without a known end. A new run settles them only when
+/// it has seen that the broker does not show them as open any more.
+#[derive(Default)]
+struct EarlierOrders {
+    orders: Vec<RecoveredOrder>,
+    /// The positions in their symbols from before they were sent.
+    positions: Vec<CurrentPosition>,
+    /// The log names an order that `orders` cannot show.
+    unclear_orders: bool,
+    /// A cancel failed or was not answered. Its order can be any open order.
+    #[cfg(feature = "write_ahead_logging")]
+    open_cancel: bool,
+}
+
+impl EarlierOrders {
+    /// Take over what the run in `state` left without a known end.
+    fn carry_over(&mut self, state: RecoveredState) {
+        #[cfg(feature = "write_ahead_logging")]
+        {
+            self.open_cancel |= state.has_open_cancel();
+        }
+        self.unclear_orders |= state.unclear_orders;
+        let open: Vec<RecoveredOrder> = state
+            .orders
+            .into_iter()
+            .filter(RecoveredOrder::has_unknown_end)
+            .collect();
+        self.positions.extend(
+            state
+                .positions
+                .into_iter()
+                .filter(|position| open.iter().any(|order| order.symbol == position.symbol)),
+        );
+        self.orders.extend(open);
+    }
+
+    fn merge_into(self, state: &mut RecoveredState) {
+        self.orders.iter().for_each(|order| {
+            state.positions.retain(|p| p.symbol != order.symbol);
+        });
+        state.positions.extend(
+            self.positions
+                .into_iter()
+                .filter(|p| self.orders.iter().any(|order| order.symbol == p.symbol)),
+        );
+        // The last run can be complete, but the log as a whole is not.
+        state.run_completed &= !self.orders.iter().any(RecoveredOrder::has_unknown_end);
+        if self.unclear_orders {
+            state.unclear_orders = true;
+            state.run_completed = false;
+        }
+        #[cfg(feature = "write_ahead_logging")]
+        if self.open_cancel {
+            state.cancel_failed = true;
+            state.run_completed = false;
+        }
+        state.orders.splice(0..0, self.orders);
+    }
+}
+
 /// Reconstruct state from audit log.
 ///
 /// This function reads the audit log and reconstructs the state at the
 /// time of the last checkpoint. It returns the reconstructed state and
 /// the recommended recovery action.
+///
+/// The state is that of the last run and of its account. Orders of earlier runs
+/// without a known end are part of it, until a later run finds that the broker
+/// does not show them as open any more.
 pub fn reconstruct_state(
     audit_log_path: &std::path::Path,
 ) -> Result<(RecoveredState, RecoveryAction)> {
+    reconstruct_state_for(audit_log_path, None)
+}
+
+/// Reconstruct the state of one account. Without `account`: of the account of
+/// the last run. Events of runs for other accounts are left out.
+fn reconstruct_state_for(
+    audit_log_path: &std::path::Path,
+    account: Option<&str>,
+) -> Result<(RecoveredState, RecoveryAction)> {
     let events = crate::audit::parse_audit_events(audit_log_path)?;
+    let account_of = |event: &crate::audit::AuditEvent| {
+        let account = event.data.get("account").and_then(|a| a.as_str());
+        account.map(str::to_string)
+    };
+    let is_start = |event: &crate::audit::AuditEvent| {
+        Checkpoint::from_event_name(&event.event) == Some(Checkpoint::RunStarted)
+    };
+    let account = account.map(str::to_string).or_else(|| {
+        let start = events.iter().rev().find(|event| is_start(event));
+        start.and_then(account_of)
+    });
+
+    let mut run_account = None;
+    let mut earlier = EarlierOrders::default();
     let mut state = RecoveredState::new();
+    #[cfg_attr(not(feature = "write_ahead_logging"), allow(unused_mut))]
+    let mut open_cancels = std::collections::HashSet::<u64>::new();
 
     for event in events {
-        match Checkpoint::from_event_name(&event.event) {
+        if is_start(&event) {
+            run_account = account_of(&event);
+        }
+        // A log without accounts belongs to every account.
+        let owner = account_of(&event).or_else(|| run_account.clone());
+        if owner.is_some() && account.is_some() && owner != account {
+            continue;
+        }
+        if event.event == crate::audit::OPEN_ORDERS_CHECKED_EVENT {
+            let none_open = event.data["symbols"].as_array().is_some_and(Vec::is_empty);
+            if owner == account && event.data["count"] == 0 && none_open {
+                earlier.unclear_orders = false;
+                #[cfg(feature = "write_ahead_logging")]
+                {
+                    earlier.open_cancel = false;
+                }
+            }
+            earlier.orders.retain(|order| {
+                !crate::audit::open_orders_check_settles(
+                    &event.data,
+                    account.as_deref(),
+                    order.symbol.as_str(),
+                )
+            });
+        }
+        let text = |key: &str| event.data.get(key).and_then(|value| value.as_str());
+
+        // A build without write-ahead logging writes its own event before it
+        // sends an order. It has the fields of `order_intent`.
+        let checkpoint = if event.event == crate::audit::ORDER_SENDING_EVENT {
+            Some(Checkpoint::OrderIntent)
+        } else {
+            Checkpoint::from_event_name(&event.event)
+        };
+        match checkpoint {
             Some(Checkpoint::RunStarted) => {
-                state.checkpoint = Checkpoint::RunStarted;
-                state.sequence_number = event.sequence_number.unwrap_or(0);
-                state.timestamp = event.ts;
-                state.run_completed = false;
+                // A run reads the real positions when it starts. Of an earlier
+                // run, only orders without a known end still matter.
+                let started = RecoveredState {
+                    sequence_number: event.sequence_number.unwrap_or(0),
+                    timestamp: event.ts,
+                    ..RecoveredState::new()
+                };
+                earlier.carry_over(std::mem::replace(&mut state, started));
+                open_cancels.clear();
             }
             #[cfg(feature = "write_ahead_logging")]
             Some(Checkpoint::PositionsIntent) => {
@@ -660,24 +910,12 @@ pub fn reconstruct_state(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(positions_array) = event.data.get("positions")
-                    && let Some(positions) = positions_array.as_array()
-                {
+                if let Some(positions) = event.data["positions"].as_array() {
                     state.positions = positions
                         .iter()
-                        .filter_map(|p| {
-                            let symbol = p.get("symbol")?.as_str()?;
-                            let qty = p.get("qty")?.as_i64()?;
-                            let avg_cost_f64 = p.get("avg_cost")?.as_f64()?;
-                            let avg_cost_cents =
-                                f64_cents_checked(avg_cost_f64, "avg_cost").ok()?;
-                            Symbol::try_new(symbol).map(|sym| CurrentPosition {
-                                symbol: sym,
-                                quantity: qty,
-                                avg_cost_cents,
-                            })
-                        })
-                        .collect();
+                        .map(logged_position)
+                        .collect::<Result<_>>()?;
+                    state.positions_known = true;
                 }
 
                 if let Some(equity) = event.data.get("equity")
@@ -698,24 +936,12 @@ pub fn reconstruct_state(
                 state.last_positions_result_sequence = event.sequence_number;
 
                 // Extract positions from PositionsResult (same format as PositionsFetched)
-                if let Some(positions_array) = event.data.get("positions")
-                    && let Some(positions) = positions_array.as_array()
-                {
+                if let Some(positions) = event.data["positions"].as_array() {
                     state.positions = positions
                         .iter()
-                        .filter_map(|p| {
-                            let symbol = p.get("symbol")?.as_str()?;
-                            let qty = p.get("qty")?.as_i64()?;
-                            let avg_cost_f64 = p.get("avg_cost")?.as_f64()?;
-                            let avg_cost_cents =
-                                f64_cents_checked(avg_cost_f64, "avg_cost").ok()?;
-                            Symbol::try_new(symbol).map(|sym| CurrentPosition {
-                                symbol: sym,
-                                quantity: qty,
-                                avg_cost_cents,
-                            })
-                        })
-                        .collect();
+                        .map(logged_position)
+                        .collect::<Result<_>>()?;
+                    state.positions_known = true;
                 }
 
                 if let Some(equity) = event.data.get("equity")
@@ -735,29 +961,30 @@ pub fn reconstruct_state(
                 if let Some(orders_array) = event.data.get("orders")
                     && let Some(orders) = orders_array.as_array()
                 {
+                    // A second plan does not settle the orders of the first one.
+                    state.unclear_orders |= state.orders.iter().any(|o| o.has_unknown_end());
                     state.orders = orders
                         .iter()
                         .map(|o| {
                             let symbol = o.get("symbol").and_then(|s| s.as_str()).unwrap_or("");
                             let action = o.get("action").and_then(|a| a.as_str()).unwrap_or("");
                             let shares = o.get("shares").and_then(|s| s.as_i64()).unwrap_or(0);
-                            let limit =
-                                o.get("limit").and_then(|l| l.as_f64()).unwrap_or(0.0) as i64;
-                            RecoveredOrder {
+                            let limit = o.get("limit").and_then(|l| l.as_f64()).unwrap_or(0.0);
+                            Ok(RecoveredOrder {
                                 symbol: Symbol::try_new(symbol)
                                     .unwrap_or(Symbol::try_new("UNKNOWN").unwrap()),
                                 action: action.to_string(),
                                 shares,
-                                limit_price_cents: limit,
+                                limit_price_cents: audit_dollars_to_cents(limit)?,
                                 ibkr_id: 0,
                                 client_order_id: None,
                                 submitted: false,
                                 filled: false,
                                 failed: false,
                                 failure_reason: None,
-                            }
+                            })
                         })
-                        .collect();
+                        .collect::<Result<_>>()?;
                 }
             }
             Some(Checkpoint::RiskCheckPassed) => {
@@ -770,42 +997,28 @@ pub fn reconstruct_state(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                // Extract order details from OrderIntent event
-                if let Some(symbol) = event.data.get("symbol").and_then(|s| s.as_str())
-                    && let Some(action) = event.data.get("action").and_then(|a| a.as_str())
-                    && let Some(shares) = event.data.get("shares").and_then(|s| s.as_i64())
-                    && let Some(limit) = event.data.get("limit").and_then(|l| l.as_f64())
-                {
-                    let client_order_id = event
-                        .data
-                        .get("client_order_id")
-                        .and_then(|id| id.as_str())
-                        .map(|s| s.to_string());
-
-                    // Check if order already exists (from DiffComputed)
-                    if let Some(order) = state
-                        .orders
-                        .iter_mut()
-                        .find(|o| o.symbol.as_str() == symbol)
-                    {
-                        // Update existing order with intent details
-                        order.client_order_id = client_order_id;
-                    } else {
-                        // Create new order from intent
-                        state.orders.push(RecoveredOrder {
-                            symbol: Symbol::try_new(symbol)
-                                .unwrap_or(Symbol::try_new("UNKNOWN").unwrap()),
-                            action: action.to_string(),
-                            shares,
-                            limit_price_cents: limit as i64,
-                            ibkr_id: 0,
-                            client_order_id,
-                            submitted: false,
-                            filled: false,
-                            failed: false,
-                            failure_reason: None,
-                        });
-                    }
+                // Without a client order id, nothing can tell later if it was sent.
+                let announced = announced_order(&event.data)
+                    .filter(|announced| announced.client_order_id.is_some());
+                let Some(announced) = announced else {
+                    state.unclear_orders = true;
+                    continue;
+                };
+                // The order from DiffComputed. A change from long to short
+                // has two orders in one symbol, with different actions.
+                let planned = |o: &RecoveredOrder| {
+                    o.symbol == announced.symbol
+                        && (o.client_order_id.is_none()
+                            || o.client_order_id == announced.client_order_id)
+                };
+                let orders = &state.orders;
+                let index = orders
+                    .iter()
+                    .position(|o| planned(o) && o.action == announced.action)
+                    .or_else(|| orders.iter().position(planned));
+                match index {
+                    Some(index) => state.orders[index].client_order_id = announced.client_order_id,
+                    None => state.orders.push(announced),
                 }
             }
             Some(Checkpoint::OrderFailed) => {
@@ -813,19 +1026,15 @@ pub fn reconstruct_state(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                // Extract failure details and mark order as failed
-                let failure_reason = event
-                    .data
-                    .get("reason")
-                    .and_then(|r| r.as_str())
-                    .map(|s| s.to_string());
-
-                if let Some(symbol) = event.data.get("symbol").and_then(|s| s.as_str())
-                    && let Some(order) = state
-                        .orders
-                        .iter_mut()
-                        .find(|o| o.symbol.as_str() == symbol)
-                {
+                let failure_reason = text("reason")
+                    .or_else(|| text("error_message"))
+                    .map(str::to_string);
+                if let Some(order) = answered_order(
+                    &mut earlier.orders,
+                    &mut state.orders,
+                    text("client_order_id"),
+                    text("symbol"),
+                ) {
                     order.failed = true;
                     order.failure_reason = failure_reason;
                 }
@@ -835,15 +1044,29 @@ pub fn reconstruct_state(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64())
-                    && let Some(symbol) = event.data.get("symbol").and_then(|s| s.as_str())
-                    && let Some(order) = state
-                        .orders
-                        .iter_mut()
-                        .find(|o| o.symbol.as_str() == symbol)
-                {
-                    order.ibkr_id = ibkr_id as i32;
-                    order.submitted = true;
+                let ibkr_id = event.data["ibkr_id"]
+                    .as_i64()
+                    .and_then(|id| i32::try_from(id).ok());
+                let order = answered_order(
+                    &mut earlier.orders,
+                    &mut state.orders,
+                    text("client_order_id"),
+                    text("symbol"),
+                );
+                match (ibkr_id, order) {
+                    (Some(ibkr_id), Some(order)) => {
+                        order.ibkr_id = ibkr_id;
+                        order.submitted = true;
+                    }
+                    // The log did not announce it, or the event cannot be read.
+                    (ibkr_id, _) => match announced_order(&event.data).zip(ibkr_id) {
+                        Some((order, ibkr_id)) => state.orders.push(RecoveredOrder {
+                            ibkr_id,
+                            submitted: true,
+                            ..order
+                        }),
+                        None => state.unclear_orders = true,
+                    },
                 }
             }
             Some(Checkpoint::OrderFilled) => {
@@ -851,13 +1074,24 @@ pub fn reconstruct_state(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64())
-                    && let Some(order) = state
+                if let Some(ibkr_id) = event.data.get("ibkr_id").and_then(|id| id.as_i64()) {
+                    // IBKR gives id 0 to an order that it finds only in the
+                    // executions, and ids can start again. The client order id
+                    // names the order; without it, the newest one is meant.
+                    let id = text("client_order_id");
+                    let filled = |order: &RecoveredOrder| match id {
+                        Some(_) => order.client_order_id.as_deref() == id,
+                        None => order.submitted && i64::from(order.ibkr_id) == ibkr_id,
+                    };
+                    if let Some(order) = earlier
                         .orders
                         .iter_mut()
-                        .find(|o| o.ibkr_id as i64 == ibkr_id)
-                {
-                    order.filled = true;
+                        .chain(&mut state.orders)
+                        .rev()
+                        .find(|order| filled(order))
+                    {
+                        order.filled = true;
+                    }
                 }
             }
             #[cfg(feature = "write_ahead_logging")]
@@ -910,8 +1144,8 @@ pub fn reconstruct_state(
                 state.timestamp = event.ts;
                 state.cancel_intent_logged = true;
                 state.last_cancel_intent_sequence = event.sequence_number;
-                // Cancel intent metadata (order_id, cancellation_reason) could be stored here
-                // but is not currently tracked in RecoveredState
+                open_cancels.insert(event.data["order_id"].as_u64().unwrap_or(0));
+                state.cancel_failed = true;
             }
             #[cfg(feature = "write_ahead_logging")]
             Some(Checkpoint::CancelResult) => {
@@ -920,11 +1154,14 @@ pub fn reconstruct_state(
                 state.timestamp = event.ts;
                 state.cancel_result_logged = true;
                 state.last_cancel_result_sequence = event.sequence_number;
-                state.cancel_failed |= event
-                    .data
-                    .get("success")
-                    .and_then(|success| success.as_bool())
-                    .is_some_and(|success| !success);
+                // Only a success for the same order settles its cancellation.
+                let order_id = event.data["order_id"].as_u64().unwrap_or(0);
+                if event.data["success"] == true {
+                    open_cancels.remove(&order_id);
+                } else {
+                    open_cancels.insert(order_id);
+                }
+                state.cancel_failed = !open_cancels.is_empty();
                 // Cancel result could update order status in RecoveredState
                 // but is not currently implemented as cancel is not used in the main flow
             }
@@ -938,8 +1175,193 @@ pub fn reconstruct_state(
         }
     }
 
+    earlier.merge_into(&mut state);
     let recovery_action = state.determine_recovery_action();
     Ok((state, recovery_action))
+}
+
+/// A position that cannot be read must not look like "no position".
+fn logged_position(value: &serde_json::Value) -> Result<CurrentPosition> {
+    let position = || {
+        Some(CurrentPosition {
+            symbol: Symbol::try_new(value["symbol"].as_str()?)?,
+            quantity: value["qty"].as_i64()?,
+            avg_cost_cents: f64_cents_checked(value["avg_cost"].as_f64()?, "avg_cost").ok()?,
+        })
+    };
+    position().ok_or_else(|| {
+        Error::AuditValidation(format!(
+            "a position in the audit log cannot be read: {value}"
+        ))
+    })
+}
+
+/// An order from its announcement (`order_intent`, `order_sending`) or from an
+/// `order_submitted` event without one. `None` when a field cannot be read. Only
+/// the client order id can be missing: an older `order_submitted` has none.
+fn announced_order(value: &serde_json::Value) -> Option<RecoveredOrder> {
+    Some(RecoveredOrder {
+        symbol: Symbol::try_new(value["symbol"].as_str()?)?,
+        action: value["action"].as_str()?.to_string(),
+        shares: value["shares"].as_i64()?,
+        limit_price_cents: f64_cents_checked(value["limit"].as_f64()?, "limit").ok()?,
+        ibkr_id: 0,
+        client_order_id: value["client_order_id"].as_str().map(str::to_string),
+        submitted: false,
+        filled: false,
+        failed: false,
+        failure_reason: None,
+    })
+}
+
+/// The order that an `order_submitted` or `order_failed` event belongs to.
+///
+/// Recovery names the order by its client order id. A run does not: it sends one
+/// order at a time, so the event belongs to the order that it announced last.
+fn answered_order<'a>(
+    earlier: &'a mut [RecoveredOrder],
+    current: &'a mut [RecoveredOrder],
+    client_order_id: Option<&str>,
+    symbol: Option<&str>,
+) -> Option<&'a mut RecoveredOrder> {
+    if let Some(id) = client_order_id
+        && earlier
+            .iter()
+            .chain(&*current)
+            .any(|order| order.client_order_id.as_deref() == Some(id))
+    {
+        // Two runs for one target use the same id. The last order is meant.
+        return earlier
+            .iter_mut()
+            .chain(current)
+            .rev()
+            .find(|order| order.client_order_id.as_deref() == Some(id));
+    }
+    let in_symbol =
+        |order: &RecoveredOrder| symbol.is_none_or(|symbol| order.symbol.as_str() == symbol);
+    let index = current
+        .iter()
+        .position(|order| in_symbol(order) && order.is_incomplete())
+        // A log without announcements.
+        .or_else(|| {
+            let mut orders = current.iter();
+            symbol.and_then(|_| orders.position(|o| in_symbol(o) && !o.submitted && !o.failed))
+        })
+        .or_else(|| symbol.and_then(|_| current.iter().position(in_symbol)))?;
+    current.get_mut(index)
+}
+
+/// Compare the broker with `state` and print what differs. `None`: nothing.
+fn report_broker_state(
+    broker: &dyn Broker,
+    state: &RecoveredState,
+) -> Result<Option<DiscrepancyReport>> {
+    match compare_broker_state(broker, state) {
+        Ok(report) => {
+            if report.has_critical_issues {
+                println!("Discrepancies found between broker and reconstructed state:");
+                for discrepancy in &report.discrepancies {
+                    match discrepancy {
+                        Discrepancy::OrphanOrder {
+                            broker_order_id,
+                            symbol,
+                            status,
+                        } => {
+                            println!(
+                                "  - Orphan order: ID {} (symbol: {}, status: {})",
+                                broker_order_id, symbol, status
+                            );
+                        }
+                        Discrepancy::MissingOrder {
+                            symbol,
+                            expected_status,
+                        } => {
+                            println!(
+                                "  - Missing order: {} (expected: {})",
+                                symbol, expected_status
+                            );
+                        }
+                        Discrepancy::OrderStatusMismatch {
+                            symbol,
+                            broker_status,
+                            expected_status,
+                        } => {
+                            println!(
+                                "  - Order status mismatch for {}: broker={}, expected={}",
+                                symbol, broker_status, expected_status
+                            );
+                        }
+                        Discrepancy::PositionMismatch {
+                            symbol,
+                            broker_qty,
+                            expected_qty,
+                        } => {
+                            println!(
+                                "  - Position mismatch for {}: broker={}, expected={}",
+                                symbol, broker_qty, expected_qty
+                            );
+                        }
+                        Discrepancy::IncompleteIntent {
+                            symbol,
+                            client_order_id,
+                        } => {
+                            println!(
+                                "  - Incomplete order intent: {} (client_order_id: {:?})",
+                                symbol, client_order_id
+                            );
+                        }
+                        #[cfg(feature = "write_ahead_logging")]
+                        Discrepancy::IncompletePositionsIntent {
+                            target_spec_reference,
+                        } => {
+                            println!(
+                                "  - Incomplete positions intent (target_spec_reference: {:?})",
+                                target_spec_reference
+                            );
+                        }
+                        #[cfg(feature = "write_ahead_logging")]
+                        Discrepancy::IncompleteQuotesIntent {
+                            target_spec_reference,
+                        } => {
+                            println!(
+                                "  - Incomplete quotes intent (target_spec_reference: {:?})",
+                                target_spec_reference
+                            );
+                        }
+                        #[cfg(feature = "write_ahead_logging")]
+                        Discrepancy::IncompleteAccountSummaryIntent {
+                            target_spec_reference,
+                        } => {
+                            println!(
+                                "  - Incomplete account summary intent (target_spec_reference: {:?})",
+                                target_spec_reference
+                            );
+                        }
+                        #[cfg(feature = "write_ahead_logging")]
+                        Discrepancy::IncompleteCancelIntent {
+                            order_id,
+                            cancellation_reason,
+                        } => {
+                            println!(
+                                "  - Incomplete cancel intent (order_id: {:?}, cancellation_reason: {:?})",
+                                order_id, cancellation_reason
+                            );
+                        }
+                    }
+                }
+                println!("\nWARNING: Broker state does not match reconstructed state.");
+                Ok(Some(report))
+            } else {
+                println!("Broker state matches reconstructed state.");
+                Ok(None)
+            }
+        }
+        Err(e) => {
+            println!("Failed to compare broker state: {}", e);
+            println!("The audit log alone cannot tell which orders are live.");
+            Err(e)
+        }
+    }
 }
 
 /// Run recovery from crash using audit log.
@@ -962,7 +1384,8 @@ pub fn run_recover(
         audit_log_path.display()
     );
 
-    let (recovered_state, recovery_action) = reconstruct_state(&audit_log_path)?;
+    let account = Some(config.account.id.as_str());
+    let (recovered_state, mut recovery_action) = reconstruct_state_for(&audit_log_path, account)?;
 
     println!("\n=== Recovered State ===");
     println!("Checkpoint: {:?}", recovered_state.checkpoint);
@@ -999,118 +1422,11 @@ pub fn run_recover(
     println!("Equity: ${}", recovered_state.equity_cents as f64 / 100.0);
     println!("Run Completed: {}", recovered_state.run_completed);
 
-    println!("\n=== Recovery Action ===");
-    println!("{:?}", recovery_action);
-
     // Compare broker state if broker is available
-    let discrepancy_report = if let Some(broker) = broker {
+    #[cfg_attr(not(feature = "write_ahead_logging"), allow(unused_mut))]
+    let mut discrepancy_report = if let Some(broker) = broker {
         println!("\n=== Broker State Comparison ===");
-        match compare_broker_state(broker, &recovered_state) {
-            Ok(report) => {
-                if report.has_critical_issues {
-                    println!("Discrepancies found between broker and reconstructed state:");
-                    for discrepancy in &report.discrepancies {
-                        match discrepancy {
-                            Discrepancy::OrphanOrder {
-                                broker_order_id,
-                                symbol,
-                                status,
-                            } => {
-                                println!(
-                                    "  - Orphan order: ID {} (symbol: {}, status: {})",
-                                    broker_order_id, symbol, status
-                                );
-                            }
-                            Discrepancy::MissingOrder {
-                                symbol,
-                                expected_status,
-                            } => {
-                                println!(
-                                    "  - Missing order: {} (expected: {})",
-                                    symbol, expected_status
-                                );
-                            }
-                            Discrepancy::OrderStatusMismatch {
-                                symbol,
-                                broker_status,
-                                expected_status,
-                            } => {
-                                println!(
-                                    "  - Order status mismatch for {}: broker={}, expected={}",
-                                    symbol, broker_status, expected_status
-                                );
-                            }
-                            Discrepancy::PositionMismatch {
-                                symbol,
-                                broker_qty,
-                                expected_qty,
-                            } => {
-                                println!(
-                                    "  - Position mismatch for {}: broker={}, expected={}",
-                                    symbol, broker_qty, expected_qty
-                                );
-                            }
-                            Discrepancy::IncompleteIntent {
-                                symbol,
-                                client_order_id,
-                            } => {
-                                println!(
-                                    "  - Incomplete order intent: {} (client_order_id: {:?})",
-                                    symbol, client_order_id
-                                );
-                            }
-                            #[cfg(feature = "write_ahead_logging")]
-                            Discrepancy::IncompletePositionsIntent {
-                                target_spec_reference,
-                            } => {
-                                println!(
-                                    "  - Incomplete positions intent (target_spec_reference: {:?})",
-                                    target_spec_reference
-                                );
-                            }
-                            #[cfg(feature = "write_ahead_logging")]
-                            Discrepancy::IncompleteQuotesIntent {
-                                target_spec_reference,
-                            } => {
-                                println!(
-                                    "  - Incomplete quotes intent (target_spec_reference: {:?})",
-                                    target_spec_reference
-                                );
-                            }
-                            #[cfg(feature = "write_ahead_logging")]
-                            Discrepancy::IncompleteAccountSummaryIntent {
-                                target_spec_reference,
-                            } => {
-                                println!(
-                                    "  - Incomplete account summary intent (target_spec_reference: {:?})",
-                                    target_spec_reference
-                                );
-                            }
-                            #[cfg(feature = "write_ahead_logging")]
-                            Discrepancy::IncompleteCancelIntent {
-                                order_id,
-                                cancellation_reason,
-                            } => {
-                                println!(
-                                    "  - Incomplete cancel intent (order_id: {:?}, cancellation_reason: {:?})",
-                                    order_id, cancellation_reason
-                                );
-                            }
-                        }
-                    }
-                    println!("\nWARNING: Broker state does not match reconstructed state.");
-                    Some(report)
-                } else {
-                    println!("Broker state matches reconstructed state.");
-                    None
-                }
-            }
-            Err(e) => {
-                println!("Failed to compare broker state: {}", e);
-                println!("Proceeding with recovery based on audit log only.");
-                None
-            }
-        }
+        report_broker_state(broker, &recovered_state)?
     } else {
         println!("\n=== Broker State Verification ===");
         println!("No broker connection available - skipping state comparison.");
@@ -1118,47 +1434,66 @@ pub fn run_recover(
         None
     };
 
-    // Attempt broker reconciliation for incomplete intents if feature is enabled
+    // Attempt broker reconciliation for incomplete intents if feature is enabled.
+    // A dry run prints the plan and does not append audit events.
     #[cfg(feature = "write_ahead_logging")]
-    if let Some(broker) = broker {
+    if !dry_run && let Some(broker) = broker {
         // Check if there are incomplete intents to reconcile
-        let has_incomplete_intents = recovered_state
+        if recovered_state
             .orders
             .iter()
-            .any(|o| o.client_order_id.is_some() && !o.submitted && !o.failed);
-
-        if has_incomplete_intents {
+            .any(|order| order.client_order_id.is_some() && order.has_unknown_end())
+        {
             println!("\n=== Broker Reconciliation ===");
             println!("Incomplete order intents detected - attempting broker reconciliation...");
-            match reconcile_incomplete_intents(broker, &recovered_state, &audit_log_path) {
-                Ok(()) => {
-                    println!("Broker reconciliation completed successfully.");
-                    println!("Audit log has been updated with reconciliation results.");
-                    // Reconstruct state again to get updated state
-                    let (updated_state, _) = reconstruct_state(&audit_log_path)?;
-                    println!("\n=== Updated Recovered State ===");
-                    println!("Checkpoint: {:?}", updated_state.checkpoint);
-                    println!("Orders: {}", updated_state.orders.len());
-                    for order in &updated_state.orders {
-                        println!(
-                            "  - {}: {} {} @ ${:.2} (submitted: {}, filled: {}, failed: {})",
-                            order.symbol.as_str(),
-                            order.action,
-                            order.shares,
-                            order.limit_price_cents as f64 / 100.0,
-                            order.submitted,
-                            order.filled,
-                            order.failed
-                        );
-                    }
-                }
-                Err(e) => {
-                    println!("Broker reconciliation failed: {}", e);
-                    println!("Manual review required to resolve incomplete intents.");
-                }
+            if let Err(error) = reconcile_orders(broker, &recovered_state, &audit_log_path, account)
+            {
+                println!("Broker reconciliation failed: {error}");
+                println!("Manual review required to resolve incomplete intents.");
+                return Err(error);
             }
+            println!("Broker reconciliation completed successfully.");
+            println!("Audit log has been updated with reconciliation results.");
+            // The appended events change the state, and with it the action.
+            let (updated_state, updated_action) = reconstruct_state_for(&audit_log_path, account)?;
+            recovery_action = updated_action;
+            println!("\n=== Updated Recovered State ===");
+            println!("Checkpoint: {:?}", updated_state.checkpoint);
+            println!("Orders: {}", updated_state.orders.len());
+            for order in &updated_state.orders {
+                println!(
+                    "  - {}: {} {} @ ${:.2} (submitted: {}, filled: {}, failed: {})",
+                    order.symbol.as_str(),
+                    order.action,
+                    order.shares,
+                    order.limit_price_cents as f64 / 100.0,
+                    order.submitted,
+                    order.filled,
+                    order.failed
+                );
+            }
+            // An order that is settled now was unknown to the first comparison.
+            println!("\n=== Updated Broker State Comparison ===");
+            discrepancy_report = report_broker_state(broker, &updated_state)?;
         }
     }
+
+    // An order without a known end cannot be settled without the broker. An
+    // order that is live at the broker blocks the next run in any case.
+    let live_order_at_broker = discrepancy_report.as_ref().is_some_and(|report| {
+        report
+            .discrepancies
+            .iter()
+            .any(|discrepancy| matches!(discrepancy, Discrepancy::OrphanOrder { .. }))
+    });
+    if (recovery_action == RecoveryAction::Resume && broker.is_none())
+        || (recovery_action == RecoveryAction::Restart && live_order_at_broker)
+    {
+        recovery_action = RecoveryAction::ManualReview;
+    }
+
+    println!("\n=== Recovery Action ===");
+    println!("{:?}", recovery_action);
 
     println!("\n=== Recovery Guidance ===");
     match recovery_action {
@@ -1225,6 +1560,187 @@ mod tests {
         assert_eq!(state.checkpoint, Checkpoint::RunStarted);
         assert_eq!(state.sequence_number, 0);
         assert_eq!(action, RecoveryAction::Restart);
+    }
+
+    #[test]
+    fn reconstruct_diff_limit_converts_dollars_to_cents() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("limit_audit.jsonl");
+        let workdir = dir.path();
+        {
+            let mut log = AuditLog::open_in(&path, workdir).unwrap();
+            log.log_checkpoint(
+                Checkpoint::DiffComputed,
+                1,
+                serde_json::json!({
+                    "orders": [{
+                        "symbol": "AAPL",
+                        "action": "Buy",
+                        "shares": 50,
+                        "limit": 160.25,
+                        "description": "open"
+                    }]
+                }),
+            )
+            .unwrap();
+        }
+        let (state, _) = reconstruct_state(&path).unwrap();
+        assert_eq!(state.orders.len(), 1);
+        assert_eq!(state.orders[0].limit_price_cents, 16_025);
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_matches_quantity() {
+        use nanobook_broker::Broker;
+        use nanobook_broker::mock::MockBroker;
+        use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
+
+        let mut broker = MockBroker::builder().build();
+        broker.connect().unwrap();
+        broker.set_open_order_statuses(vec![BrokerOrderStatus {
+            id: OrderId(1),
+            symbol: Some(Symbol::new("AAPL")),
+            status: OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 50,
+            avg_fill_price_cents: 16_000,
+            client_order_id: None,
+        }]);
+
+        let matched = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
+        let other = reconcile_order_intent(&broker, &Symbol::new("MSFT"), 25).unwrap();
+        assert_eq!(matched, Some(1));
+        assert_eq!(other, None);
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_matches_partial_original_quantity() {
+        use nanobook_broker::Broker;
+        use nanobook_broker::mock::MockBroker;
+        use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
+
+        let mut broker = MockBroker::builder().build();
+        broker.connect().unwrap();
+        // 50-share order, 25 filled, 25 still open.
+        broker.set_open_order_statuses(vec![BrokerOrderStatus {
+            id: OrderId(4),
+            symbol: Some(Symbol::new("AAPL")),
+            status: OrderState::PartiallyFilled,
+            filled_quantity: 25,
+            remaining_quantity: 25,
+            avg_fill_price_cents: 16_000,
+            client_order_id: None,
+        }]);
+
+        let matched = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
+        assert_eq!(matched, Some(4));
+        let remainder_only = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 25).unwrap();
+        assert_eq!(remainder_only, None);
+
+        // 20 shares filled and 30 left is a 50-share order, not a 30-share order.
+        broker.set_open_order_statuses(vec![BrokerOrderStatus {
+            id: OrderId(8),
+            symbol: Some(Symbol::new("AAPL")),
+            status: OrderState::PartiallyFilled,
+            filled_quantity: 20,
+            remaining_quantity: 30,
+            avg_fill_price_cents: 16_000,
+            client_order_id: None,
+        }]);
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 30).unwrap(),
+            None
+        );
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap(),
+            Some(8)
+        );
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_ignores_an_order_of_another_symbol() {
+        use nanobook_broker::Broker;
+        use nanobook_broker::mock::MockBroker;
+        use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
+
+        let row = |id: u64, symbol: Option<&str>| BrokerOrderStatus {
+            id: OrderId(id),
+            symbol: symbol.map(Symbol::new),
+            status: OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 50,
+            avg_fill_price_cents: 0,
+            client_order_id: None,
+        };
+        let mut broker = MockBroker::builder().build();
+        broker.connect().unwrap();
+
+        // An open MSFT order of 50 shares is not the AAPL intent of 50 shares.
+        // The old match by quantity alone returned Some(1).
+        broker.set_open_order_statuses(vec![row(1, Some("MSFT"))]);
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap(),
+            None
+        );
+
+        // An order whose symbol the broker could not give never matches.
+        broker.set_open_order_statuses(vec![row(2, None)]);
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap(),
+            None
+        );
+
+        // The AAPL order is picked out from among orders of the same size.
+        broker.set_open_order_statuses(vec![row(1, Some("MSFT")), row(3, Some("AAPL"))]);
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap(),
+            Some(3)
+        );
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_rejects_two_orders_of_the_same_quantity() {
+        use nanobook_broker::Broker;
+        use nanobook_broker::mock::MockBroker;
+        use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
+
+        let mut broker = MockBroker::builder().build();
+        broker.connect().unwrap();
+        broker.set_open_order_statuses(vec![
+            BrokerOrderStatus {
+                id: OrderId(4),
+                symbol: Some(Symbol::new("AAPL")),
+                status: OrderState::Submitted,
+                filled_quantity: 0,
+                remaining_quantity: 50,
+                avg_fill_price_cents: 0,
+                client_order_id: None,
+            },
+            BrokerOrderStatus {
+                id: OrderId(5),
+                symbol: Some(Symbol::new("AAPL")),
+                status: OrderState::Submitted,
+                filled_quantity: 0,
+                remaining_quantity: 50,
+                avg_fill_price_cents: 0,
+                client_order_id: None,
+            },
+        ]);
+
+        let err = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap_err();
+        match err {
+            Error::Recovery(message) => {
+                assert!(
+                    message.contains("More than one open order matches quantity 50"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Recovery, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1442,6 +1958,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -1516,6 +2034,8 @@ mod tests {
         broker.submit_order(&order).unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -1566,6 +2086,13 @@ mod tests {
         let report = compare_broker_state(&broker, &state).unwrap();
         assert!(report.has_critical_issues);
         assert!(!report.discrepancies.is_empty());
+        // The orphan is reported with the symbol the broker gave it.
+        assert!(
+            report
+                .discrepancies
+                .iter()
+                .any(|d| matches!(d, Discrepancy::OrphanOrder { symbol, .. } if symbol == "AAPL"))
+        );
     }
 
     #[test]
@@ -1579,6 +2106,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
             timestamp: chrono::Utc::now(),
@@ -1786,6 +2315,8 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
             timestamp: chrono::Utc::now(),
@@ -1859,26 +2390,24 @@ mod tests {
     #[cfg(feature = "write_ahead_logging")]
     #[test]
     fn reconcile_order_intent_found() {
-        use nanobook_broker::mock::{FillMode, MockBroker};
-        use nanobook_broker::{BrokerOrder, BrokerOrderType, BrokerSide};
+        use nanobook_broker::Broker;
+        use nanobook_broker::mock::MockBroker;
+        use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
 
         let mut broker = MockBroker::builder()
-            .fill_mode(FillMode::ImmediatePartial(0.5))
             .with_position(Symbol::new("AAPL"), 100, 150_00)
             .build();
         broker.connect().unwrap();
-
-        // Submit an order
-        let order = BrokerOrder {
-            symbol: Symbol::new("AAPL"),
-            side: BrokerSide::Buy,
-            quantity: 50,
-            order_type: BrokerOrderType::Market,
+        broker.set_open_order_statuses(vec![BrokerOrderStatus {
+            id: OrderId(1),
+            symbol: Some(Symbol::new("AAPL")),
+            status: OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 50,
+            avg_fill_price_cents: 0,
             client_order_id: None,
-        };
-        broker.submit_order(&order).unwrap();
+        }]);
 
-        // Query for the order
         let result = reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap();
         assert!(result.is_some());
     }
@@ -1903,6 +2432,8 @@ mod tests {
     #[test]
     fn determine_recovery_action_all_resolved() {
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 3,
             timestamp: chrono::Utc::now(),
@@ -1965,6 +2496,8 @@ mod tests {
     #[test]
     fn determine_recovery_action_incomplete_intent() {
         let state = RecoveredState {
+            positions_known: true,
+            unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
             timestamp: chrono::Utc::now(),
@@ -2032,6 +2565,8 @@ mod tests {
         #[cfg(not(feature = "write_ahead_logging"))]
         {
             let state = RecoveredState {
+                positions_known: true,
+                unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
                 timestamp: chrono::Utc::now(),
@@ -2071,6 +2606,8 @@ mod tests {
         #[cfg(feature = "write_ahead_logging")]
         {
             let state = RecoveredState {
+                positions_known: true,
+                unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
                 timestamp: chrono::Utc::now(),
@@ -2312,5 +2849,375 @@ mod tests {
             state.orders[0].client_order_id,
             Some("test_client_order_123".to_string())
         );
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    fn recovered_order(
+        symbol: &str,
+        ibkr_id: i32,
+        client_order_id: Option<&str>,
+        submitted: bool,
+        filled: bool,
+        failed: bool,
+    ) -> RecoveredOrder {
+        RecoveredOrder {
+            symbol: Symbol::new(symbol),
+            action: "Buy".into(),
+            shares: 50,
+            limit_price_cents: 16_000,
+            ibkr_id,
+            client_order_id: client_order_id.map(str::to_string),
+            submitted,
+            filled,
+            failed,
+            failure_reason: None,
+        }
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn determine_recovery_action_sequence_comparisons() {
+        let mut state = RecoveredState::new();
+        state.last_cancel_intent_sequence = Some(5);
+        state.last_cancel_result_sequence = Some(6);
+        assert_eq!(state.determine_recovery_action(), RecoveryAction::Restart);
+        state.last_cancel_intent_sequence = Some(7);
+        state.last_cancel_result_sequence = Some(6);
+        assert_eq!(
+            state.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+
+        let live = recovered_order("AAPL", 1, Some("a"), true, false, false);
+        let mut positions = RecoveredState::new();
+        positions.orders = vec![live.clone()];
+        positions.last_positions_intent_sequence = Some(5);
+        positions.last_positions_result_sequence = Some(6);
+        assert_eq!(
+            positions.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        positions.last_positions_intent_sequence = Some(7);
+        positions.last_positions_result_sequence = Some(6);
+        assert_eq!(
+            positions.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        positions.orders[0].filled = true;
+        assert_eq!(
+            positions.determine_recovery_action(),
+            RecoveryAction::Restart
+        );
+
+        let mut quotes = RecoveredState::new();
+        quotes.orders = vec![live.clone()];
+        quotes.last_quotes_intent_sequence = Some(5);
+        quotes.last_quotes_result_sequence = Some(6);
+        assert_eq!(
+            quotes.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        quotes.last_quotes_intent_sequence = Some(7);
+        quotes.last_quotes_result_sequence = Some(6);
+        assert_eq!(
+            quotes.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        quotes.orders[0].filled = true;
+        assert_eq!(quotes.determine_recovery_action(), RecoveryAction::Restart);
+
+        let mut account = RecoveredState::new();
+        account.orders = vec![live];
+        account.last_account_summary_intent_sequence = Some(5);
+        account.last_account_summary_result_sequence = Some(6);
+        assert_eq!(
+            account.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        account.last_account_summary_intent_sequence = Some(7);
+        account.last_account_summary_result_sequence = Some(6);
+        assert_eq!(
+            account.determine_recovery_action(),
+            RecoveryAction::ManualReview
+        );
+        // Without an order of unknown end, the open request is harmless.
+        account.orders[0].filled = true;
+        assert_eq!(account.determine_recovery_action(), RecoveryAction::Restart);
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn compare_broker_state_orphans_missing_and_incomplete() {
+        use nanobook::Price;
+        use nanobook_broker::mock::{FillMode, MockBroker};
+        use nanobook_broker::types::{BrokerOrder, BrokerOrderType};
+        use nanobook_broker::{Broker, BrokerSide};
+
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(0.5))
+            .build();
+        broker.connect().unwrap();
+        for symbol in ["AAPL", "MSFT"] {
+            broker
+                .submit_order(&BrokerOrder {
+                    symbol: Symbol::new(symbol),
+                    side: BrokerSide::Buy,
+                    quantity: 50,
+                    order_type: BrokerOrderType::Limit(Price(16_000)),
+                    client_order_id: None,
+                })
+                .unwrap();
+        }
+
+        let mut recovered = RecoveredState::new();
+        recovered.orders = vec![
+            recovered_order("AAPL", 1, Some("a"), true, false, false),
+            recovered_order("MSFT", 7, Some("m"), true, false, false),
+            recovered_order("SPY", 9, Some("s"), true, true, false),
+            recovered_order("QQQ", 0, Some("q"), false, false, false),
+            recovered_order("IWM", 0, Some("i"), false, false, true),
+            recovered_order("DIA", 0, None, false, false, false),
+        ];
+        let report = compare_broker_state(&broker, &recovered).unwrap();
+        assert_eq!(report.discrepancies.len(), 3);
+        assert!(matches!(
+            &report.discrepancies[0],
+            Discrepancy::OrphanOrder {
+                broker_order_id: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &report.discrepancies[1],
+            Discrepancy::MissingOrder { symbol, .. } if symbol == "MSFT"
+        ));
+        assert!(matches!(
+            &report.discrepancies[2],
+            Discrepancy::IncompleteIntent { symbol, .. } if symbol == "QQQ"
+        ));
+        assert!(report.has_critical_issues);
+
+        let mut empty_broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(0.5))
+            .build();
+        empty_broker.connect().unwrap();
+        let mut flags = RecoveredState::new();
+        flags.positions_intent_logged = true;
+        flags.quotes_intent_logged = true;
+        flags.account_summary_intent_logged = true;
+        flags.cancel_intent_logged = true;
+        let report = compare_broker_state(&empty_broker, &flags).unwrap();
+        assert_eq!(report.discrepancies.len(), 4);
+        assert!(matches!(
+            report.discrepancies[0],
+            Discrepancy::IncompletePositionsIntent { .. }
+        ));
+        assert!(matches!(
+            report.discrepancies[1],
+            Discrepancy::IncompleteQuotesIntent { .. }
+        ));
+        assert!(matches!(
+            report.discrepancies[2],
+            Discrepancy::IncompleteAccountSummaryIntent { .. }
+        ));
+        assert!(matches!(
+            report.discrepancies[3],
+            Discrepancy::IncompleteCancelIntent { .. }
+        ));
+
+        flags.positions_result_logged = true;
+        flags.quotes_result_logged = true;
+        flags.account_summary_result_logged = true;
+        flags.cancel_result_logged = true;
+        let report = compare_broker_state(&empty_broker, &flags).unwrap();
+        assert!(report.discrepancies.is_empty());
+        assert!(!report.has_critical_issues);
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    struct FailOpenBroker {
+        calls: std::cell::Cell<usize>,
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    impl nanobook_broker::Broker for FailOpenBroker {
+        fn connect(&mut self) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+            Ok(())
+        }
+        fn disconnect(&mut self) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+            Ok(())
+        }
+        fn positions(
+            &self,
+        ) -> std::result::Result<
+            Vec<nanobook_broker::types::Position>,
+            nanobook_broker::error::BrokerError,
+        > {
+            Ok(Vec::new())
+        }
+        fn account(
+            &self,
+        ) -> std::result::Result<nanobook_broker::types::Account, nanobook_broker::error::BrokerError>
+        {
+            Ok(nanobook_broker::types::Account {
+                equity_cents: 0,
+                buying_power_cents: 0,
+                cash_cents: 0,
+                gross_position_value_cents: 0,
+            })
+        }
+        fn submit_order(
+            &self,
+            _order: &nanobook_broker::types::BrokerOrder,
+        ) -> std::result::Result<nanobook_broker::types::OrderId, nanobook_broker::error::BrokerError>
+        {
+            Ok(nanobook_broker::types::OrderId(1))
+        }
+        fn order_status(
+            &self,
+            id: nanobook_broker::types::OrderId,
+        ) -> std::result::Result<
+            nanobook_broker::types::BrokerOrderStatus,
+            nanobook_broker::error::BrokerError,
+        > {
+            Ok(nanobook_broker::types::BrokerOrderStatus {
+                id,
+                symbol: None,
+                status: nanobook_broker::types::OrderState::Submitted,
+                filled_quantity: 0,
+                remaining_quantity: 1,
+                avg_fill_price_cents: 0,
+                client_order_id: None,
+            })
+        }
+        fn open_orders(
+            &self,
+        ) -> std::result::Result<
+            Vec<nanobook_broker::types::BrokerOrderStatus>,
+            nanobook_broker::error::BrokerError,
+        > {
+            self.calls.set(self.calls.get() + 1);
+            Err(nanobook_broker::error::BrokerError::Connection(
+                "open orders unavailable".into(),
+            ))
+        }
+        fn cancel_order(
+            &self,
+            _id: nanobook_broker::types::OrderId,
+        ) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+            Ok(())
+        }
+        fn quote(
+            &self,
+            symbol: &Symbol,
+        ) -> std::result::Result<nanobook_broker::types::Quote, nanobook_broker::error::BrokerError>
+        {
+            Ok(nanobook_broker::types::Quote {
+                symbol: *symbol,
+                bid_cents: 0,
+                ask_cents: 0,
+                last_cents: 0,
+                volume: 0,
+                timestamp: std::time::SystemTime::now(),
+            })
+        }
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_ignores_filled_remaining_zero() {
+        use nanobook::Price;
+        use nanobook_broker::mock::{FillMode, MockBroker};
+        use nanobook_broker::types::{BrokerOrder, BrokerOrderType};
+        use nanobook_broker::{Broker, BrokerSide};
+
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediateFull)
+            .build();
+        broker.connect().unwrap();
+        broker
+            .submit_order(&BrokerOrder {
+                symbol: Symbol::new("AAPL"),
+                side: BrokerSide::Buy,
+                quantity: 50,
+                order_type: BrokerOrderType::Limit(Price(16_000)),
+                client_order_id: None,
+            })
+            .unwrap();
+        assert_eq!(
+            reconcile_order_intent(&broker, &Symbol::new("AAPL"), 50).unwrap(),
+            None
+        );
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_zero_quantity_ignores_zero_remaining() {
+        use nanobook::Price;
+        use nanobook_broker::mock::{FillMode, MockBroker};
+        use nanobook_broker::types::{BrokerOrder, BrokerOrderType};
+        use nanobook_broker::{Broker, BrokerSide};
+
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediateFull)
+            .build();
+        broker.connect().unwrap();
+        broker
+            .submit_order(&BrokerOrder {
+                symbol: Symbol::new("AAPL"),
+                side: BrokerSide::Buy,
+                quantity: 50,
+                order_type: BrokerOrderType::Limit(Price(16_000)),
+                client_order_id: None,
+            })
+            .unwrap();
+        let open = broker.open_orders().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].remaining_quantity, 0);
+
+        let mut sleeps = Vec::new();
+        let matched =
+            reconcile_order_intent_with(&broker, &Symbol::new("AAPL"), 0, &mut |d| sleeps.push(d))
+                .unwrap();
+        assert_eq!(matched, None);
+        assert!(sleeps.is_empty());
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn reconcile_order_intent_retries_five_times() {
+        let broker = FailOpenBroker {
+            calls: std::cell::Cell::new(0),
+        };
+        let mut sleeps = Vec::new();
+        let err =
+            reconcile_order_intent_with(&broker, &Symbol::new("AAPL"), 50, &mut |d| sleeps.push(d))
+                .unwrap_err();
+        match err {
+            Error::Recovery(m) => {
+                assert!(m.starts_with("Broker query failed after 5 attempts"));
+            }
+            other => panic!("expected Recovery, got {other:?}"),
+        }
+        assert_eq!(broker.calls.get(), 5);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(1000),
+                Duration::from_millis(2000),
+                Duration::from_millis(4000),
+                Duration::from_millis(8000),
+            ]
+        );
+    }
+
+    #[test]
+    fn audit_dollars_to_cents_refuses_what_is_not_money() {
+        assert_eq!(audit_dollars_to_cents(160.25).unwrap(), 16_025);
+        assert_eq!(audit_dollars_to_cents(0.0).unwrap(), 0);
+        assert!(audit_dollars_to_cents(1e17).is_err());
+        assert!(audit_dollars_to_cents(-1e17).is_err());
     }
 }

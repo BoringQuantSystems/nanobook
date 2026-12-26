@@ -65,9 +65,52 @@ pub enum BrokerError {
     #[error("reconnect failed after {attempts} attempts: {reason}")]
     ReconnectFailed { attempts: u32, reason: String },
 
+    /// The broker refused the order and filled nothing. The order is not live.
+    #[error("order {} rejected: {reason}", DisplayId(.order_id))]
+    OrderRejected {
+        order_id: Option<u64>,
+        reason: String,
+    },
+
+    /// The final state of a sent order is unknown. **The order may still be
+    /// live or filled.** Never send it again before the broker's state is checked.
+    #[error(
+        "order {} is not confirmed (filled so far: {filled_quantity}) and may still be live: {reason}",
+        DisplayId(.order_id)
+    )]
+    OrderUnconfirmed {
+        order_id: Option<u64>,
+        filled_quantity: u64,
+        reason: String,
+    },
+
     #[error("duplicate order with client_order_id: {client_order_id}")]
     DuplicateOrder { client_order_id: String },
 
     #[error("{0}")]
     Other(String),
+}
+
+impl BrokerError {
+    /// True when the order that caused this error may still be live or filled.
+    ///
+    /// The caller must stop and check the broker. It must not send the order again.
+    pub fn order_may_be_live(&self) -> bool {
+        matches!(
+            self,
+            Self::OrderUnconfirmed { .. } | Self::ConnectionLost { .. }
+        )
+    }
+}
+
+/// An order id, or `(no id)` when the broker never answered with one.
+struct DisplayId<'a>(&'a Option<u64>);
+
+impl std::fmt::Display for DisplayId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(id) => write!(f, "{id}"),
+            None => f.write_str("(no id)"),
+        }
+    }
 }

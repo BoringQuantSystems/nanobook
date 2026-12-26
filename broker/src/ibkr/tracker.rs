@@ -1,0 +1,1169 @@
+//! State of one IBKR order, and the loop that waits for its end.
+//!
+//! [`OrderTracker`] folds broker reports into one state. It is idempotent: a
+//! repeated report changes nothing, so TWS duplicates need no cache.
+//!
+//! [`wait_for_end`] drives one order. Its rules:
+//!
+//! - An order is final only when the broker says so. A text match, an elapsed
+//!   timer or a sent cancel request is never proof.
+//! - The timeout does not need an incoming event.
+//! - A timeout, a stop request or `Inactive` sends a cancel. The loop then
+//!   waits up to [`CANCEL_CONFIRM`] for the final report.
+//! - If the final state stays unknown, the result is
+//!   [`BrokerError::OrderUnconfirmed`] or [`BrokerError::ConnectionLost`]. In
+//!   both cases the order may still be live.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use log::{debug, warn};
+
+use super::orders::OrderOutcome;
+use crate::error::BrokerError;
+use crate::types::OrderState;
+
+/// Longest wait for one event. Limits how late a timeout or a stop request is seen.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Time the broker has to confirm the final state after the first cancel request.
+pub(super) const CANCEL_CONFIRM: Duration = Duration::from_secs(10);
+
+/// Time between two cancel requests for the same order.
+const CANCEL_REPEAT: Duration = Duration::from_secs(3);
+
+/// Time to collect late fills and commissions after the final report.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Share quantities closer than this are equal.
+const QTY_EPS: f64 = 1e-6;
+
+/// One broker report about one order.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum OrderEvent {
+    Status {
+        status: String,
+        filled: f64,
+        avg_price: f64,
+    },
+    Execution {
+        id: String,
+        shares: f64,
+        price: f64,
+    },
+    /// Commission of an execution. It may belong to another order.
+    Commission {
+        execution_id: String,
+        amount: f64,
+    },
+    /// An error or notice that the broker sent for this order id.
+    Notice {
+        code: i32,
+        message: String,
+    },
+}
+
+/// Result of one look at the broker connection.
+pub(super) enum Poll {
+    Event(OrderEvent),
+    Idle,
+    /// The connection is gone, so later reports are not reliable.
+    Lost(String),
+}
+
+/// What [`wait_for_end`] needs from the outside. Tests use a script.
+pub(super) trait OrderWire {
+    /// Wait at most `wait` for the next event.
+    fn poll(&mut self, wait: Duration) -> Poll;
+    /// Send a cancel request. `Ok` means sent, not cancelled.
+    fn cancel(&mut self) -> Result<(), BrokerError>;
+    /// Time since the order was sent.
+    fn elapsed(&self) -> Duration;
+    fn stop_requested(&self) -> bool;
+}
+
+/// How the broker says an order ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OrderEnd {
+    Filled,
+    Cancelled,
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+struct Fill {
+    /// Full execution id, with the correction number after the last period.
+    id: String,
+    shares: f64,
+    price: f64,
+}
+
+/// State of one order, built from broker reports.
+#[derive(Debug, Clone)]
+pub(super) struct OrderTracker {
+    total: f64,
+    status: Option<String>,
+    status_filled: f64,
+    status_avg_price: f64,
+    /// Fills by execution id without the correction number.
+    fills: HashMap<String, Fill>,
+    /// The highest filled quantity of all status reports.
+    status_peak: f64,
+    /// The shares that corrections took away. A status can be this much below
+    /// `status_peak`. A lower one is an old message.
+    corrected_down: f64,
+    commissions: HashMap<String, f64>,
+    rejected: Option<Rejection>,
+    cancel_confirmed: bool,
+    /// The broker does not know this order id.
+    not_found: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Rejection {
+    reason: String,
+    /// Code 201 ends an order. The other codes only refuse an order that the
+    /// broker has not accepted.
+    definitive: bool,
+}
+
+/// Codes that refuse a new order before it is sent to the market: 103
+/// duplicate order id, 109 and 110 price limits and price variation, 200 no
+/// such contract, 203 not allowed for the account, 320 and 321 bad request.
+fn refuses_new_order(code: i32) -> bool {
+    matches!(code, 103 | 109 | 110 | 200 | 203 | 320 | 321)
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "Filled" | "Cancelled" | "ApiCancelled")
+}
+
+/// Split "0000e0d5.1.01" into the execution and its correction number.
+fn split_execution_id(id: &str) -> (&str, u32) {
+    match id.rsplit_once('.') {
+        Some((base, revision)) => match revision.parse() {
+            Ok(n) => (base, n),
+            Err(_) => (id, 0),
+        },
+        None => (id, 0),
+    }
+}
+
+impl OrderTracker {
+    pub(super) fn new(total: f64) -> Self {
+        Self {
+            total,
+            status: None,
+            status_filled: 0.0,
+            status_avg_price: 0.0,
+            fills: HashMap::new(),
+            status_peak: 0.0,
+            corrected_down: 0.0,
+            commissions: HashMap::new(),
+            rejected: None,
+            cancel_confirmed: false,
+            not_found: false,
+        }
+    }
+
+    pub(super) fn apply(&mut self, event: &OrderEvent) {
+        match event {
+            OrderEvent::Status {
+                status,
+                filled,
+                avg_price,
+            } => {
+                // A final status stays. A late "Submitted" cannot revive the order.
+                if !self.status.as_deref().is_some_and(is_terminal_status) {
+                    if status != "Inactive"
+                        && !is_terminal_status(status)
+                        && self.rejected.as_ref().is_some_and(|r| !r.definitive)
+                    {
+                        self.rejected = None;
+                    }
+                    self.status = Some(status.clone());
+                }
+                // The filled quantity is cumulative. It goes down only when the
+                // broker corrects an execution.
+                let lowest = self.status_peak - self.corrected_down;
+                let allowed = *filled >= self.status_filled || *filled + QTY_EPS >= lowest;
+                if filled.is_finite() && allowed {
+                    self.status_filled = *filled;
+                    self.status_peak = self.status_peak.max(*filled);
+                    if avg_price.is_finite() && *avg_price > 0.0 {
+                        self.status_avg_price = *avg_price;
+                    }
+                }
+            }
+            OrderEvent::Execution { id, shares, price } => {
+                let (base, revision) = split_execution_id(id);
+                let newer = self
+                    .fills
+                    .get(base)
+                    .is_none_or(|known| revision >= split_execution_id(&known.id).1);
+                if newer && shares.is_finite() && price.is_finite() {
+                    let status_has_all = self.status_filled + QTY_EPS >= self.executed();
+                    let earlier = self.fills.insert(
+                        base.to_string(),
+                        Fill {
+                            id: id.clone(),
+                            shares: *shares,
+                            price: *price,
+                        },
+                    );
+                    if let Some(earlier) = earlier
+                        && (earlier.shares != *shares || earlier.price != *price)
+                    {
+                        self.corrected_down += (earlier.shares - shares).max(0.0);
+                        // The last status still counts the first version.
+                        if status_has_all {
+                            self.status_filled =
+                                (self.status_filled + shares - earlier.shares).max(0.0);
+                            self.status_peak = self.status_peak.max(self.status_filled);
+                            self.status_avg_price = 0.0;
+                        }
+                    }
+                }
+            }
+            OrderEvent::Commission {
+                execution_id,
+                amount,
+            } => {
+                // TWS sends f64::MAX for "not known yet".
+                if amount.is_finite() && amount.abs() < 1e300 {
+                    self.commissions.insert(execution_id.clone(), *amount);
+                }
+            }
+            OrderEvent::Notice { code, message } => match code {
+                201 => {
+                    self.rejected = Some(Rejection {
+                        reason: message.clone(),
+                        definitive: true,
+                    });
+                }
+                202 => self.cancel_confirmed = true,
+                // "Can't find order" and "order to cancel not found".
+                135 | 10147 => self.not_found = true,
+                code if refuses_new_order(*code) && !self.was_accepted() => {
+                    self.rejected = Some(Rejection {
+                        reason: format!("[{code}] {message}"),
+                        definitive: false,
+                    });
+                }
+                _ => {}
+            },
+        }
+    }
+
+    /// True once the broker reported any state or fill of the order.
+    fn was_accepted(&self) -> bool {
+        self.status.is_some() || !self.fills.is_empty()
+    }
+
+    fn executed(&self) -> f64 {
+        self.fills.values().map(|f| f.shares).sum()
+    }
+
+    /// Filled shares: the larger of the status report and the execution reports.
+    pub(super) fn filled(&self) -> f64 {
+        self.status_filled.max(self.executed())
+    }
+
+    pub(super) fn avg_price(&self) -> f64 {
+        let executed = self.executed();
+        // The execution reports are exact, and a correction reaches them first.
+        // The average of a status counts only when it covers more shares.
+        if self.status_avg_price > 0.0 && self.status_filled > executed + QTY_EPS {
+            return self.status_avg_price;
+        }
+        if executed > 0.0 {
+            return self.fills.values().map(|f| f.shares * f.price).sum::<f64>() / executed;
+        }
+        self.status_avg_price
+    }
+
+    /// True when the execution of this commission belongs to this order.
+    pub(super) fn has_execution(&self, execution_id: &str) -> bool {
+        self.fills.contains_key(split_execution_id(execution_id).0)
+    }
+
+    /// Sum of the commissions of the current fills.
+    pub(super) fn commission(&self) -> f64 {
+        self.fills
+            .values()
+            .filter_map(|f| self.commissions.get(&f.id))
+            .sum()
+    }
+
+    fn is_inactive(&self) -> bool {
+        self.status.as_deref() == Some("Inactive")
+    }
+
+    /// The final state, once the broker has reported one.
+    pub(super) fn end(&self) -> Option<OrderEnd> {
+        if self.total > 0.0 && self.filled() + QTY_EPS >= self.total {
+            return Some(OrderEnd::Filled);
+        }
+        if let Some(rejection) = &self.rejected {
+            return Some(OrderEnd::Rejected(rejection.reason.clone()));
+        }
+        match self.status.as_deref() {
+            Some("Filled") => return Some(OrderEnd::Filled),
+            Some("Cancelled" | "ApiCancelled") => return Some(OrderEnd::Cancelled),
+            _ => {}
+        }
+        if self.cancel_confirmed {
+            return Some(OrderEnd::Cancelled);
+        }
+        if self.not_found && !self.was_accepted() {
+            return Some(OrderEnd::Rejected(
+                "the broker never accepted the order".to_string(),
+            ));
+        }
+        if self.not_found && self.is_inactive() {
+            return Some(OrderEnd::Rejected("the order is inactive".to_string()));
+        }
+        None
+    }
+
+    /// True when every filled share has an execution and a commission report.
+    pub(super) fn is_settled(&self) -> bool {
+        self.executed() + QTY_EPS >= self.status_filled
+            && self
+                .fills
+                .values()
+                .all(|f| self.commissions.contains_key(&f.id))
+    }
+
+    /// True when no fill can be missing: the order filled in full, a final
+    /// status named its fills, or the broker refused it at the start.
+    pub(super) fn shares_are_final(&self) -> bool {
+        match self.end() {
+            None => false,
+            Some(OrderEnd::Filled) => self.filled() + QTY_EPS >= self.total,
+            Some(_) => {
+                self.status.as_deref().is_some_and(is_terminal_status)
+                    || !self.was_accepted() && self.rejected.as_ref().is_some_and(|r| r.definitive)
+            }
+        }
+    }
+
+    /// True when only code 202 says that the order is cancelled. The notice
+    /// names no shares, so a fill can still be on its way.
+    fn is_cancelled_without_status(&self) -> bool {
+        self.end() == Some(OrderEnd::Cancelled)
+            && !self.status.as_deref().is_some_and(is_terminal_status)
+    }
+
+    /// True when a status names more shares than the corrected executions. It
+    /// is an old message, or it counts a new fill whose report is missing.
+    fn contradicts_a_correction(&self) -> bool {
+        self.corrected_down > 0.0 && self.status_filled > self.executed() + QTY_EPS
+    }
+
+    /// State in the broker-neutral form. An order counts as open until its
+    /// shares are final.
+    pub(super) fn state(&self) -> OrderState {
+        let open = match self.end() {
+            Some(OrderEnd::Filled) => self.filled() + QTY_EPS < self.total,
+            _ => self.is_cancelled_without_status(),
+        };
+        match self.end().filter(|_| !open) {
+            Some(OrderEnd::Filled) => OrderState::Filled,
+            Some(OrderEnd::Cancelled) => OrderState::Cancelled,
+            Some(OrderEnd::Rejected(_)) => OrderState::Rejected,
+            None if self.filled() > 0.0 => OrderState::PartiallyFilled,
+            None if self.status.is_some() => OrderState::Submitted,
+            None => OrderState::Pending,
+        }
+    }
+
+    pub(super) fn total(&self) -> f64 {
+        self.total
+    }
+}
+
+/// Final figures of one order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct OrderReport {
+    pub(super) outcome: OrderOutcome,
+    pub(super) filled: f64,
+    pub(super) avg_price: f64,
+    pub(super) commission: f64,
+}
+
+/// Wait until the broker reports the final state of an order.
+///
+/// # Errors
+///
+/// - [`BrokerError::OrderRejected`]: refused with nothing filled. Not live.
+/// - [`BrokerError::ConnectionLost`]: the connection dropped. The order may be live.
+/// - [`BrokerError::OrderUnconfirmed`]: no final report after a cancel. The
+///   order may be live.
+pub(super) fn wait_for_end(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+    timeout: Duration,
+) -> Result<OrderReport, BrokerError> {
+    // Time of the first and of the next cancel request.
+    let mut cancel: Option<(Duration, Duration)> = None;
+
+    loop {
+        if tracker.end().is_some() {
+            settle(wire, tracker, order_id)?;
+            if let Some(end) = tracker.end() {
+                return finish(tracker, end, order_id);
+            }
+            // A live status overruled an early refusal: keep waiting.
+        }
+
+        let now = wire.elapsed();
+        match cancel {
+            Some((first, _)) if now >= first + CANCEL_CONFIRM => {
+                return Err(BrokerError::OrderUnconfirmed {
+                    order_id: u64::try_from(order_id).ok(),
+                    filled_quantity: tracker.filled().round() as u64,
+                    reason: format!(
+                        "no final report within {} s of the cancel request (last status: {})",
+                        CANCEL_CONFIRM.as_secs(),
+                        tracker.status.as_deref().unwrap_or("none")
+                    ),
+                });
+            }
+            Some((first, next)) if now >= next => {
+                request_cancel(wire, order_id);
+                cancel = Some((first, now + CANCEL_REPEAT));
+            }
+            None => {
+                let reason = if wire.stop_requested() {
+                    Some("stop requested")
+                } else if now >= timeout {
+                    Some("timed out")
+                } else if tracker.is_inactive() {
+                    Some("inactive")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    warn!("AUDIT: Cancel attempt for order {order_id}: {reason}");
+                    request_cancel(wire, order_id);
+                    cancel = Some((now, now + CANCEL_REPEAT));
+                }
+            }
+            Some(_) => {}
+        }
+
+        step(wire, tracker, order_id)?;
+    }
+}
+
+/// Read one event.
+fn step(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+) -> Result<(), BrokerError> {
+    match wire.poll(TICK) {
+        Poll::Event(event) => {
+            debug!("Order {order_id}: {event:?}");
+            if let OrderEvent::Notice { code, message } = &event {
+                warn!("Order {order_id} notice {code}: {message}");
+            }
+            tracker.apply(&event);
+            Ok(())
+        }
+        Poll::Idle => Ok(()),
+        Poll::Lost(reason) => {
+            warn!(
+                "AUDIT: Connection lost during order {order_id} execution (filled={}): {reason}",
+                tracker.filled()
+            );
+            Err(BrokerError::ConnectionLost {
+                order_id,
+                filled_quantity: tracker.filled().round() as i64,
+            })
+        }
+    }
+}
+
+fn request_cancel(wire: &mut impl OrderWire, order_id: i32) {
+    if let Err(e) = wire.cancel() {
+        warn!("AUDIT: Cancel request for order {order_id} was not sent: {e}");
+    }
+}
+
+/// Collect the fills and commissions that follow the final report.
+fn settle(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+) -> Result<(), BrokerError> {
+    let start = wire.elapsed();
+    loop {
+        let bare = tracker.is_cancelled_without_status();
+        let wait = if bare { CANCEL_CONFIRM } else { SETTLE };
+        if wire.elapsed() >= start + wait {
+            break;
+        }
+        let done = match tracker.end() {
+            None => return Ok(()),
+            // A refusal is followed by a final status that carries any fills.
+            Some(OrderEnd::Rejected(_)) => {
+                tracker.is_inactive() || tracker.status.as_deref().is_some_and(is_terminal_status)
+            }
+            Some(OrderEnd::Cancelled) => {
+                tracker.status.as_deref().is_some_and(is_terminal_status) && tracker.is_settled()
+            }
+            Some(OrderEnd::Filled) => {
+                tracker.filled() + QTY_EPS >= tracker.total && tracker.is_settled()
+            }
+        };
+        if done {
+            return Ok(());
+        }
+        match step(wire, tracker, order_id) {
+            Ok(()) => {}
+            // The end and the shares are known; only late commissions are missing.
+            Err(BrokerError::ConnectionLost { .. }) if tracker.shares_are_final() => {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if tracker.is_cancelled_without_status() {
+        return Err(BrokerError::OrderUnconfirmed {
+            order_id: u64::try_from(order_id).ok(),
+            filled_quantity: tracker.filled().round() as u64,
+            reason: "a cancel notice came, but no status that names the filled shares".into(),
+        });
+    }
+    Ok(())
+}
+
+fn finish(
+    tracker: &OrderTracker,
+    end: OrderEnd,
+    order_id: i32,
+) -> Result<OrderReport, BrokerError> {
+    let filled = tracker.filled();
+    if tracker.contradicts_a_correction() {
+        return Err(BrokerError::OrderUnconfirmed {
+            order_id: u64::try_from(order_id).ok(),
+            filled_quantity: filled.round() as u64,
+            reason: format!(
+                "the status names {filled} shares, the corrected executions {}",
+                tracker.executed()
+            ),
+        });
+    }
+    let outcome = match end {
+        OrderEnd::Filled if filled + QTY_EPS >= tracker.total => OrderOutcome::Filled,
+        OrderEnd::Filled => {
+            return Err(BrokerError::OrderUnconfirmed {
+                order_id: u64::try_from(order_id).ok(),
+                filled_quantity: filled.round() as u64,
+                reason: format!(
+                    "status Filled, but only {filled} of {} shares are reported",
+                    tracker.total
+                ),
+            });
+        }
+        _ if filled > 0.0 => OrderOutcome::PartialFill,
+        OrderEnd::Cancelled => OrderOutcome::Cancelled,
+        OrderEnd::Rejected(reason) => {
+            return Err(BrokerError::OrderRejected {
+                order_id: u64::try_from(order_id).ok(),
+                reason,
+            });
+        }
+    };
+    Ok(OrderReport {
+        outcome,
+        filled,
+        avg_price: tracker.avg_price(),
+        commission: tracker.commission(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A scripted connection with its own clock. An empty step is a quiet tick.
+    struct Script {
+        events: VecDeque<(Duration, Poll)>,
+        /// Events that follow the first cancel request, relative to it.
+        after_cancel: Vec<(Duration, Poll)>,
+        cancels: Vec<Duration>,
+        cancel_fails: bool,
+        stop_at: Option<Duration>,
+        now: Duration,
+    }
+
+    fn at(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    fn script(events: Vec<(u64, Poll)>) -> Script {
+        Script {
+            events: events.into_iter().map(|(ms, p)| (at(ms), p)).collect(),
+            after_cancel: Vec::new(),
+            cancels: Vec::new(),
+            cancel_fails: false,
+            stop_at: None,
+            now: Duration::ZERO,
+        }
+    }
+
+    impl Script {
+        fn on_cancel(mut self, events: Vec<(u64, Poll)>) -> Self {
+            self.after_cancel = events.into_iter().map(|(ms, p)| (at(ms), p)).collect();
+            self
+        }
+
+        fn run(&mut self, total: f64, timeout_ms: u64) -> Result<OrderReport, BrokerError> {
+            wait_for_end(self, &mut OrderTracker::new(total), 7, at(timeout_ms))
+        }
+    }
+
+    impl OrderWire for Script {
+        fn poll(&mut self, wait: Duration) -> Poll {
+            assert!(self.now < at(120_000), "the loop did not stop");
+            match self.events.front() {
+                Some((due, _)) if *due <= self.now + wait => {
+                    let (due, event) = self.events.pop_front().unwrap();
+                    self.now = self.now.max(due);
+                    event
+                }
+                _ => {
+                    self.now += wait;
+                    Poll::Idle
+                }
+            }
+        }
+
+        fn cancel(&mut self) -> Result<(), BrokerError> {
+            self.cancels.push(self.now);
+            for (delay, event) in self.after_cancel.drain(..) {
+                self.events.push_back((self.now + delay, event));
+            }
+            if self.cancel_fails {
+                return Err(BrokerError::Connection("socket closed".into()));
+            }
+            Ok(())
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.now
+        }
+
+        fn stop_requested(&self) -> bool {
+            self.stop_at.is_some_and(|t| self.now >= t)
+        }
+    }
+
+    fn status(status: &str, filled: f64, avg_price: f64) -> Poll {
+        Poll::Event(OrderEvent::Status {
+            status: status.into(),
+            filled,
+            avg_price,
+        })
+    }
+
+    fn exec(id: &str, shares: f64, price: f64) -> Poll {
+        Poll::Event(OrderEvent::Execution {
+            id: id.into(),
+            shares,
+            price,
+        })
+    }
+
+    fn fee(id: &str, amount: f64) -> Poll {
+        Poll::Event(OrderEvent::Commission {
+            execution_id: id.into(),
+            amount,
+        })
+    }
+
+    fn notice(code: i32, message: &str) -> Poll {
+        Poll::Event(OrderEvent::Notice {
+            code,
+            message: message.into(),
+        })
+    }
+
+    fn unconfirmed(result: Result<OrderReport, BrokerError>) -> u64 {
+        match result {
+            Err(BrokerError::OrderUnconfirmed {
+                order_id: Some(7),
+                filled_quantity,
+                ..
+            }) => filled_quantity,
+            other => panic!("expected OrderUnconfirmed, got {other:?}"),
+        }
+    }
+
+    fn rejected(result: Result<OrderReport, BrokerError>) -> String {
+        match result {
+            Err(BrokerError::OrderRejected { reason, .. }) => reason,
+            other => panic!("expected OrderRejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_full_fill_reports_price_and_the_sum_of_commissions() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, exec("a.1.01", 40.0, 10.0)),
+            (210, fee("a.1.01", 0.35)),
+            (300, status("Submitted", 40.0, 10.0)),
+            (400, exec("b.1.01", 60.0, 11.0)),
+            (410, status("Filled", 100.0, 10.6)),
+            (900, fee("b.1.01", 0.40)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+
+        assert_eq!(report.outcome, OrderOutcome::Filled);
+        assert_eq!(report.filled, 100.0);
+        assert_eq!(report.avg_price, 10.6);
+        assert!((report.commission - 0.75).abs() < 1e-9);
+        assert!(s.cancels.is_empty());
+    }
+
+    #[test]
+    fn a_missing_commission_does_not_hold_the_result_for_long() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 100.0, 10.0)),
+            (100, status("Filled", 100.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
+        assert!(s.now <= at(100) + SETTLE + TICK);
+    }
+
+    #[test]
+    fn a_quiet_order_times_out_without_any_event() {
+        let mut s = script(vec![]).on_cancel(vec![(50, status("Cancelled", 0.0, 0.0))]);
+        assert_eq!(
+            s.run(100.0, 5_000).unwrap().outcome,
+            OrderOutcome::Cancelled
+        );
+        assert_eq!(s.cancels, vec![at(5_000)]);
+    }
+
+    #[test]
+    fn a_quiet_order_with_no_answer_to_the_cancel_is_unconfirmed() {
+        let mut s = script(vec![(100, status("Submitted", 30.0, 10.0))]);
+        assert_eq!(unconfirmed(s.run(100.0, 5_000)), 30);
+        assert_eq!(s.now, at(5_000) + CANCEL_CONFIRM);
+        assert_eq!(s.cancels.len(), 4, "the cancel is repeated");
+    }
+
+    #[test]
+    fn a_cancel_that_cannot_be_sent_is_unconfirmed() {
+        let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))]);
+        s.cancel_fails = true;
+        assert_eq!(unconfirmed(s.run(100.0, 1_000)), 0);
+    }
+
+    #[test]
+    fn fills_that_race_the_cancel_are_counted() {
+        let mut s = script(vec![(100, status("Submitted", 30.0, 10.0))]).on_cancel(vec![
+            (20, status("PendingCancel", 30.0, 10.0)),
+            (40, status("Submitted", 55.0, 10.0)),
+            (60, status("Cancelled", 55.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 1_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!(report.filled, 55.0);
+    }
+
+    #[test]
+    fn a_full_fill_that_beats_the_cancel_is_filled() {
+        let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))]).on_cancel(vec![
+            (
+                20,
+                notice(10148, "order cannot be cancelled, state: Filled"),
+            ),
+            (40, status("Filled", 100.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 1_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::Filled);
+        assert_eq!(report.filled, 100.0);
+    }
+
+    #[test]
+    fn cancel_reject_text_is_never_proof_of_a_fill() {
+        for text in ["order not filled", "already filled", "completed"] {
+            let mut s = script(vec![(100, status("Submitted", 10.0, 10.0))])
+                .on_cancel(vec![(20, notice(161, text))]);
+            assert_eq!(unconfirmed(s.run(100.0, 1_000)), 10, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pending_cancel_is_still_live() {
+        let mut s = script(vec![(100, status("PendingCancel", 0.0, 0.0))]);
+        assert_eq!(unconfirmed(s.run(100.0, 1_000)), 0);
+    }
+
+    #[test]
+    fn cancelled_by_the_broker_ends_the_order() {
+        for text in ["Cancelled", "ApiCancelled"] {
+            let mut s = script(vec![(100, status(text, 0.0, 0.0))]);
+            assert_eq!(
+                s.run(100.0, 30_000).unwrap().outcome,
+                OrderOutcome::Cancelled
+            );
+            assert!(s.cancels.is_empty());
+        }
+    }
+
+    #[test]
+    fn notice_202_without_a_status_is_unconfirmed() {
+        let mut s = script(vec![(100, notice(202, "Order Canceled - reason:"))]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
+        assert!(s.now >= at(100) + CANCEL_CONFIRM);
+    }
+
+    #[test]
+    fn a_fill_long_after_a_bare_cancel_notice_counts() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(202, "Order Canceled")),
+            (6_000, status("Cancelled", 30.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!(report.filled, 30.0);
+    }
+
+    #[test]
+    fn an_order_is_open_until_a_status_follows_the_cancel_notice() {
+        let mut t = OrderTracker::new(100.0);
+        let mut tell = |report: Poll| {
+            if let Poll::Event(event) = report {
+                t.apply(&event);
+            }
+            t.state()
+        };
+        tell(status("Submitted", 0.0, 0.0));
+        let after_the_notice = tell(notice(202, "Order Canceled"));
+        assert_eq!(after_the_notice, OrderState::Submitted);
+        let after_the_status = tell(status("Cancelled", 0.0, 0.0));
+        assert_eq!(after_the_status, OrderState::Cancelled);
+
+        // "Filled" with a part of the shares: the other reports are missing.
+        let mut t = OrderTracker::new(100.0);
+        t.apply(&OrderEvent::Status {
+            status: "Filled".into(),
+            filled: 40.0,
+            avg_price: 10.0,
+        });
+        assert_eq!(t.state(), OrderState::PartiallyFilled);
+    }
+
+    #[test]
+    fn a_rejected_order_ends_at_once_with_the_reason() {
+        let mut s = script(vec![
+            (50, status("PendingSubmit", 0.0, 0.0)),
+            (100, notice(201, "Order rejected - reason: margin")),
+            (120, status("Inactive", 0.0, 0.0)),
+        ]);
+        assert!(rejected(s.run(100.0, 300_000)).contains("margin"));
+        assert!(s.cancels.is_empty());
+        assert!(s.now < at(1_000));
+    }
+
+    #[test]
+    fn a_reject_after_a_partial_fill_keeps_the_fill() {
+        let mut s = script(vec![
+            (50, status("Submitted", 25.0, 10.0)),
+            (100, notice(201, "Order rejected")),
+            (110, status("Cancelled", 25.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 300_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!(report.filled, 25.0);
+    }
+
+    #[test]
+    fn codes_that_refuse_a_new_order_end_it() {
+        for code in [103, 109, 110, 200, 203, 320, 321] {
+            let mut s = script(vec![(100, notice(code, "refused"))]);
+            assert!(rejected(s.run(100.0, 300_000)).contains("refused"));
+            assert!(s.now < at(5_000), "code {code}");
+        }
+    }
+
+    #[test]
+    fn a_live_status_overrules_an_early_refusal() {
+        let mut s = script(vec![
+            (100, notice(110, "price variation")),
+            (200, status("Submitted", 0.0, 0.0)),
+            (300, status("Filled", 100.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
+    }
+
+    #[test]
+    fn a_refusal_code_for_a_live_order_does_not_end_it() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(110, "price variation")),
+            (4_000, status("Filled", 100.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
+    }
+
+    #[test]
+    fn warnings_do_not_end_the_order() {
+        let mut s = script(vec![
+            (100, notice(399, "will not be placed until the open")),
+            (200, notice(404, "locating shares")),
+            (300, status("Filled", 100.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
+    }
+
+    #[test]
+    fn an_inactive_order_is_cancelled_and_then_rejected() {
+        let mut s = script(vec![(100, status("Inactive", 0.0, 0.0))])
+            .on_cancel(vec![(20, notice(10147, "not found"))]);
+        assert!(rejected(s.run(100.0, 300_000)).contains("inactive"));
+        assert_eq!(s.cancels, vec![at(100)]);
+    }
+
+    #[test]
+    fn an_inactive_order_with_no_answer_is_unconfirmed() {
+        let mut s = script(vec![(100, status("Inactive", 0.0, 0.0))]);
+        assert_eq!(unconfirmed(s.run(100.0, 300_000)), 0);
+    }
+
+    #[test]
+    fn an_order_the_broker_never_saw_is_rejected() {
+        let mut s = script(vec![]).on_cancel(vec![(20, notice(10147, "not found"))]);
+        assert!(rejected(s.run(100.0, 1_000)).contains("never accepted"));
+    }
+
+    #[test]
+    fn a_vanished_live_order_is_unconfirmed() {
+        let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))])
+            .on_cancel(vec![(20, notice(10147, "not found"))]);
+        assert_eq!(unconfirmed(s.run(100.0, 1_000)), 0);
+    }
+
+    #[test]
+    fn a_lost_connection_reports_the_fills_so_far() {
+        for filled in [0.0, 40.0] {
+            let mut s = script(vec![
+                (100, status("Submitted", filled, 10.0)),
+                (200, Poll::Lost("1100".into())),
+            ]);
+            match s.run(100.0, 30_000) {
+                Err(BrokerError::ConnectionLost {
+                    order_id: 7,
+                    filled_quantity,
+                }) => assert_eq!(filled_quantity, filled as i64),
+                other => panic!("expected ConnectionLost, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_lost_after_the_end_does_not_hide_the_result() {
+        let mut s = script(vec![
+            (100, status("Filled", 100.0, 10.0)),
+            (200, Poll::Lost("1100".into())),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
+    }
+
+    #[test]
+    fn a_stop_request_cancels_the_order_before_the_timeout() {
+        let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))])
+            .on_cancel(vec![(20, status("Cancelled", 0.0, 0.0))]);
+        s.stop_at = Some(at(700));
+        assert_eq!(
+            s.run(100.0, 300_000).unwrap().outcome,
+            OrderOutcome::Cancelled
+        );
+        assert_eq!(s.cancels, vec![at(700)]);
+    }
+
+    #[test]
+    fn repeated_and_late_reports_change_nothing() {
+        let mut t = OrderTracker::new(100.0);
+        let events = [
+            exec("a.1.01", 40.0, 10.0),
+            exec("a.1.01", 40.0, 10.0),
+            status("Submitted", 40.0, 10.0),
+            status("Submitted", 40.0, 10.0),
+            status("Submitted", 20.0, 9.0),
+            fee("a.1.01", 0.35),
+            fee("a.1.01", 0.35),
+            fee("other.1.01", 9.0),
+            fee("a.1.01", f64::MAX),
+        ];
+        for event in events {
+            let Poll::Event(event) = event else {
+                unreachable!()
+            };
+            t.apply(&event);
+        }
+        assert_eq!(t.filled(), 40.0);
+        assert_eq!(t.avg_price(), 10.0);
+        assert_eq!(t.commission(), 0.35);
+        assert_eq!(t.state(), OrderState::PartiallyFilled);
+    }
+
+    #[test]
+    fn a_corrected_execution_replaces_the_first_one() {
+        let mut t = OrderTracker::new(100.0);
+        for (id, shares) in [("a.1.01", 40.0), ("a.1.02", 35.0), ("a.1.01", 40.0)] {
+            t.apply(&OrderEvent::Execution {
+                id: id.into(),
+                shares,
+                price: 10.0,
+            });
+        }
+        assert_eq!(t.filled(), 35.0);
+    }
+
+    #[test]
+    fn a_correction_also_lowers_what_the_status_reported() {
+        let status = |status: &str, filled: f64| OrderEvent::Status {
+            status: status.into(),
+            filled,
+            avg_price: 10.0,
+        };
+        let execution = |id: &str, shares: f64, price: f64| OrderEvent::Execution {
+            id: id.into(),
+            shares,
+            price,
+        };
+        let mut t = OrderTracker::new(100.0);
+        t.apply(&execution("a.1.01", 40.0, 10.0));
+        t.apply(&status("Submitted", 40.0));
+        t.apply(&execution("a.1.02", 35.0, 11.0));
+        assert_eq!((t.filled(), t.avg_price()), (35.0, 11.0));
+
+        t.apply(&status("Cancelled", 35.0));
+        // The price of the execution counts, not the old one of the status.
+        assert_eq!((t.filled(), t.avg_price()), (35.0, 11.0));
+        assert_eq!(t.end(), Some(OrderEnd::Cancelled));
+        // A repeat of the first version changes nothing.
+        t.apply(&execution("a.1.01", 40.0, 10.0));
+        assert_eq!(t.filled(), 35.0);
+    }
+
+    #[test]
+    fn an_old_status_does_not_bring_back_the_price_before_a_correction() {
+        let tell = |t: &mut OrderTracker, poll: Poll| match poll {
+            Poll::Event(event) => t.apply(&event),
+            _ => unreachable!(),
+        };
+        let mut t = OrderTracker::new(100.0);
+        tell(&mut t, exec("a.1.01", 40.0, 10.0));
+        tell(&mut t, status("Submitted", 40.0, 10.0));
+        tell(&mut t, exec("a.1.02", 40.0, 11.0));
+        tell(&mut t, status("Submitted", 40.0, 10.0));
+        assert_eq!((t.filled(), t.avg_price()), (40.0, 11.0));
+    }
+
+    /// Code 202 names no shares. The final status, which does, is lost here.
+    #[test]
+    fn a_lost_connection_after_a_bare_cancel_notice_is_an_error() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(202, "Order Canceled")),
+            (300, Poll::Lost("socket closed".into())),
+        ]);
+        assert!(matches!(
+            s.run(100.0, 30_000),
+            Err(BrokerError::ConnectionLost { .. })
+        ));
+    }
+
+    /// A status with more shares than the corrected executions is old, or it
+    /// counts a new fill whose report is missing. The two look the same, so the
+    /// order must not end as a certain result.
+    #[test]
+    fn a_status_above_the_corrected_executions_is_unconfirmed() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (100, fee("a.1.01", 1.0)),
+            (200, exec("a.1.02", 35.0, 11.0)),
+            (200, fee("a.1.02", 1.0)),
+            (300, status("Cancelled", 40.0, 10.0)),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 40);
+    }
+
+    #[test]
+    fn after_a_correction_an_old_status_does_not_remove_fills() {
+        let status = |filled: f64| OrderEvent::Status {
+            status: "Submitted".into(),
+            filled,
+            avg_price: 10.0,
+        };
+        let execution = |id: &str, shares: f64| OrderEvent::Execution {
+            id: id.into(),
+            shares,
+            price: 10.0,
+        };
+        let mut t = OrderTracker::new(200.0);
+        // The execution reports of the first 60 shares are missing.
+        t.apply(&execution("a.1.01", 40.0));
+        t.apply(&status(100.0));
+        t.apply(&execution("a.1.02", 35.0));
+        assert_eq!(t.filled(), 95.0);
+
+        // Older than the correction.
+        t.apply(&status(60.0));
+        assert_eq!(t.filled(), 95.0);
+        // Sent before the broker counted the correction, then after it.
+        t.apply(&status(100.0));
+        t.apply(&status(95.0));
+        assert_eq!(t.filled(), 95.0);
+        t.apply(&status(94.0));
+        assert_eq!(t.filled(), 95.0);
+    }
+
+    #[test]
+    fn executions_alone_prove_a_full_fill() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (200, exec("b.1.01", 60.0, 20.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::Filled);
+        assert_eq!(report.avg_price, 16.0);
+    }
+
+    #[test]
+    fn filled_status_with_missing_shares_is_unconfirmed() {
+        let mut s = script(vec![(100, status("Filled", 60.0, 10.0))]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 60);
+    }
+
+    #[test]
+    fn the_state_follows_the_reports() {
+        let mut t = OrderTracker::new(10.0);
+        assert_eq!(t.state(), OrderState::Pending);
+        t.apply(&OrderEvent::Status {
+            status: "PendingCancel".into(),
+            filled: 0.0,
+            avg_price: 0.0,
+        });
+        assert_eq!(t.state(), OrderState::Submitted);
+        t.apply(&OrderEvent::Status {
+            status: "Cancelled".into(),
+            filled: 4.0,
+            avg_price: 5.0,
+        });
+        assert_eq!(t.state(), OrderState::Cancelled);
+        assert_eq!(t.filled(), 4.0);
+    }
+}
