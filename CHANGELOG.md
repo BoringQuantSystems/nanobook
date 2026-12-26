@@ -57,6 +57,7 @@ prices with two decimals.
 - `open_orders` was always empty and `cancel_order` was always refused. Both work now, and
   open orders are read from the endpoint that has them.
 - Numbers that could not be read became 0. They are now errors.
+- The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
   reconnect never gave up, and more than 64 attempts overflowed the delay.
 

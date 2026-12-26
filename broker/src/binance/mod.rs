@@ -1107,7 +1107,7 @@ mod tests {
 
     fn connected_to(base_url: &str) -> BinanceBroker {
         let mut broker = BinanceBroker::new("key", "secret", true);
-        broker.client = Some(BinanceClient::with_base_url("key", "secret", base_url));
+        broker.client = Some(BinanceClient::with_base_url(base_url));
         broker
     }
 

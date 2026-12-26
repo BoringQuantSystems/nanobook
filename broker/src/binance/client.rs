@@ -116,7 +116,8 @@ impl BinanceClient {
         };
 
         Self {
-            client: http_client(Client::builder()),
+            // The key and the signature never leave without encryption.
+            client: http_client(Client::builder().https_only(true)),
             api_key: api_key.to_string(),
             secret_key: secret_key.to_string(),
             base_url: base_url.to_string(),
@@ -124,13 +125,18 @@ impl BinanceClient {
     }
 
     /// Test-only constructor: points the client at `base_url` (a loopback
-    /// test server) and bypasses any proxy set in the environment.
+    /// test server) and bypasses any proxy set in the environment. The secret
+    /// key is a throwaway value.
     #[cfg(test)]
-    pub(super) fn with_base_url(api_key: &str, secret_key: &str, base_url: &str) -> Self {
+    pub(super) fn with_base_url(base_url: &str) -> Self {
+        let throwaway = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         Self {
             client: http_client(Client::builder().no_proxy()),
-            api_key: api_key.to_string(),
-            secret_key: secret_key.to_string(),
+            api_key: "key".to_string(),
+            secret_key: throwaway.to_string(),
             base_url: base_url.to_string(),
         }
     }
@@ -495,9 +501,30 @@ mod tests {
     }
 
     #[test]
+    fn an_address_without_encryption_gets_no_request() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut client = BinanceClient::new("key", "unused", true);
+        client.base_url = format!("http://{}", server.local_addr().unwrap());
+
+        assert!(matches!(
+            client.account_info(),
+            Err(BrokerError::Connection(_))
+        ));
+        assert!(matches!(
+            client.order_request(Method::POST, "symbol=BTCUSDT"),
+            Err(BrokerError::Connection(_))
+        ));
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn cancel_order_validates_the_symbol_before_any_request() {
         // The server is never reached: validation fails first.
-        let client = BinanceClient::with_base_url("key", "secret", &refused_base_url());
+        let client = BinanceClient::with_base_url(&refused_base_url());
 
         invalid_chars_error(client.cancel_order("A&B", 1), "symbol");
     }
@@ -505,7 +532,7 @@ mod tests {
     #[test]
     fn ping_reports_a_connection_error_when_the_server_is_unreachable() {
         // Nothing listens on the port: the TCP connect is refused.
-        let client = BinanceClient::with_base_url("key", "secret", &refused_base_url());
+        let client = BinanceClient::with_base_url(&refused_base_url());
 
         assert!(matches!(client.ping(), Err(BrokerError::Connection(_))));
     }
