@@ -828,6 +828,10 @@ impl BinanceBroker {
     /// `generate_client_order_id()`. If the order already has a `client_order_id`
     /// set, that will be used instead. Duplicate detection is performed before
     /// submission to prevent duplicate orders.
+    ///
+    /// A sequence number that was used before is refused only with an audit log
+    /// ([`with_audit_log_path`](Self::with_audit_log_path)). Without one, only the
+    /// client order id counts, and each call generates a new id.
     pub fn submit_order_with_sequence(
         &self,
         order: &BrokerOrder,

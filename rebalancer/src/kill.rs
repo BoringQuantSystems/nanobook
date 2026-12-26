@@ -223,8 +223,13 @@ fn dangling_order_from(event: &Value) -> Result<DanglingOrder> {
     let ts = event.get("ts").and_then(Value::as_str).unwrap_or("");
     Ok(DanglingOrder {
         symbol: text("symbol"),
-        ibkr_id: i32::try_from(event.get("ibkr_id").and_then(Value::as_i64).unwrap_or(0))
-            .map_err(|_| Error::AuditValidation("an ibkr_id is out of range".into()))?,
+        ibkr_id: match event.get("ibkr_id") {
+            None | Some(Value::Null) => 0,
+            Some(id) => id
+                .as_i64()
+                .and_then(|id| i32::try_from(id).ok())
+                .ok_or_else(|| Error::AuditValidation("an ibkr_id is out of range".into()))?,
+        },
         action: text("action"),
         shares: event.get("shares").and_then(Value::as_i64).unwrap_or(0),
         limit_price_cents: f64_cents_checked(limit_dollars, "limit")
@@ -1837,6 +1842,18 @@ timeout_secs = {timeout_secs}
         let symbols: Vec<&str> = dangling.iter().map(|o| o.symbol.as_str()).collect();
         assert!(symbols.contains(&"AAPL"));
         assert!(symbols.contains(&"MSFT"));
+    }
+
+    #[test]
+    fn an_unreadable_ibkr_id_is_an_error() {
+        for id in ["9223372036854775808", "2147483648", "\"7\"", "1.5"] {
+            let temp_file = NamedTempFile::new().unwrap();
+            let event = format!(
+                r#"{{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"AAPL","action":"Buy","shares":100,"limit":150.00,"ibkr_id":{id}}}"#
+            );
+            std::fs::write(temp_file.path(), event).unwrap();
+            assert!(verify_no_dangling_orders(temp_file.path()).is_err(), "{id}");
+        }
     }
 
     #[test]

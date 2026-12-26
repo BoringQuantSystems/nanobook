@@ -50,8 +50,10 @@ Known limits:
   working directory. Two runs for one account from two directories do not see each
   other, and both can buy. Always start the rebalancer in the same directory.
 - The account can hold US-dollar stocks only. With an option, a bond, a stock in another
-  currency or a symbol of more than 8 characters, every command that reads the positions
-  stops and names that position.
+  currency or a symbol of more than 8 bytes, `run`, `positions` and `reconcile` stop and
+  name that position. `recover` leaves it out, with a warning in the log.
+- With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
+  three seconds apart. It does not see an order that reaches the broker later than that.
 - Whole shares only. A fraction of a share stays in the account, is not in the plan and
   gives a warning in the log.
 

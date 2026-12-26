@@ -25,7 +25,7 @@ struct ScriptedBroker {
     shutdown_on_first: bool,
     outcomes: Vec<ExecOutcome>,
     positions: RefCell<Vec<Position>>,
-    /// Every query fails once an order went out.
+    /// The positions cannot be read once an order went out.
     fails_after_orders: bool,
 }
 

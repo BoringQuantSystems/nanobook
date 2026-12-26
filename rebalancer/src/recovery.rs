@@ -860,7 +860,8 @@ fn reconstruct_state_for(
             continue;
         }
         if event.event == crate::audit::OPEN_ORDERS_CHECKED_EVENT {
-            if owner == account && event.data["count"] == 0 {
+            let none_open = event.data["symbols"].as_array().is_some_and(Vec::is_empty);
+            if owner == account && event.data["count"] == 0 && none_open {
                 earlier.unclear_orders = false;
                 #[cfg(feature = "write_ahead_logging")]
                 {
@@ -996,7 +997,10 @@ fn reconstruct_state_for(
                 state.sequence_number = event.sequence_number.unwrap_or(0);
                 state.timestamp = event.ts;
 
-                let Some(announced) = announced_order(&event.data) else {
+                // Without a client order id, nothing can tell later if it was sent.
+                let announced = announced_order(&event.data)
+                    .filter(|announced| announced.client_order_id.is_some());
+                let Some(announced) = announced else {
                     state.unclear_orders = true;
                     continue;
                 };
@@ -1192,8 +1196,9 @@ fn logged_position(value: &serde_json::Value) -> Result<CurrentPosition> {
     })
 }
 
-/// An order from its announcement (`order_intent`, `order_sending`). `None` when
-/// a field is missing or cannot be read.
+/// An order from its announcement (`order_intent`, `order_sending`) or from an
+/// `order_submitted` event without one. `None` when a field cannot be read. Only
+/// the client order id can be missing: an older `order_submitted` has none.
 fn announced_order(value: &serde_json::Value) -> Option<RecoveredOrder> {
     Some(RecoveredOrder {
         symbol: Symbol::try_new(value["symbol"].as_str()?)?,

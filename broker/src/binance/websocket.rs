@@ -86,7 +86,8 @@ impl BinanceWebSocket {
             client: None,
             events: Vec::new(),
             last_heartbeat: Arc::new(Mutex::new(None)),
-            heartbeat_interval: Duration::from_secs(10),
+            // Binance sends a ping every 20 s, also when no event comes.
+            heartbeat_interval: Duration::from_secs(60),
             max_reconnect_attempts: 5,
             reconnect_attempts: 0,
             #[cfg(test)]
@@ -141,9 +142,14 @@ impl BinanceWebSocket {
     pub async fn subscribe_user_data(&mut self) -> Result<(), Box<dyn Error>> {
         // Check heartbeat before processing
         if !self.check_heartbeat() {
-            self.state = ConnectionState::Disconnected;
+            self.drop_connection();
             return Err("Heartbeat timeout detected".into());
         }
+        let last_sign_of_life = *self
+            .last_heartbeat
+            .lock()
+            .expect("heartbeat mutex poisoned");
+        let deadline = last_sign_of_life.unwrap_or_else(Instant::now) + self.heartbeat_interval;
 
         let client = self
             .client
@@ -156,12 +162,18 @@ impl BinanceWebSocket {
             "id": 1,
         });
         // tokio-tungstenite 0.30 carries text as `Utf8Bytes`, not `String`.
-        client
-            .send(Message::Text(subscription.to_string().into()))
-            .await?;
-
-        // Without a limit, a dead connection would block here for ever.
-        let received = tokio::time::timeout(self.heartbeat_interval, client.next()).await;
+        // Without a limit, a dead connection would block here for ever. Any frame
+        // is a sign of life, also a ping.
+        let received = tokio::time::timeout_at(deadline, async {
+            match client
+                .send(Message::Text(subscription.to_string().into()))
+                .await
+            {
+                Ok(()) => client.next().await,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .await;
         let failure: Box<dyn Error> = match received {
             Ok(Some(Ok(message))) if !message.is_close() => {
                 self.update_heartbeat();
@@ -172,10 +184,14 @@ impl BinanceWebSocket {
             Ok(_) => "The Binance WebSocket stream was closed".into(),
             Err(_) => "Heartbeat timeout detected".into(),
         };
+        self.drop_connection();
+        Err(failure)
+    }
+
+    fn drop_connection(&mut self) {
         self.client = None;
         self.connected.store(false, Ordering::SeqCst);
         self.state = ConnectionState::Disconnected;
-        Err(failure)
     }
 
     /// Close the WebSocket connection and reset connection state.
@@ -565,6 +581,26 @@ mod tests {
         ws.subscribe_user_data().await.unwrap();
         assert_eq!(ws.events(), &[execution_report_event()]);
         assert!(ws.is_connected());
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_with_pings_stays_connected() {
+        let mut ws = connected_to(Some(Message::Ping(Vec::new().into()))).await;
+        assert!(
+            ws.heartbeat_interval > Duration::from_secs(20),
+            "the ping interval"
+        );
+        ws.subscribe_user_data().await.unwrap();
+        assert!(ws.events().is_empty());
+        assert!(ws.is_connected());
+    }
+
+    #[tokio::test]
+    async fn an_old_heartbeat_ends_the_connection() {
+        let mut ws = connected_to(None).await;
+        ws.set_heartbeat_interval(Duration::ZERO);
+        assert!(ws.subscribe_user_data().await.is_err());
+        assert!(!ws.is_connected());
     }
 
     #[tokio::test]

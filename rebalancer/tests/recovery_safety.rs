@@ -7,7 +7,9 @@ use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
 use nanobook_rebalancer::audit::AuditLog;
 use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::error::Error;
-use nanobook_rebalancer::recovery::{RecoveryAction, reconstruct_state, run_recover};
+use nanobook_rebalancer::recovery::{
+    RecoveredOrder, RecoveryAction, reconstruct_state, run_recover,
+};
 use nanobook_rebalancer::target::TargetSpec;
 
 fn config(dir: &std::path::Path) -> Config {
@@ -133,7 +135,13 @@ fn an_order_that_cannot_be_shown_needs_a_manual_review() {
     let unreadable = ("order_sending", serde_json::json!({"symbol": "AAPL"}));
     let unnamed = ("order_submitted", serde_json::json!({"symbol": "AAPL"}));
     let replaced = [plan("AAPL"), ("order_sending", announced()), plan("MSFT")];
-    for order in [&[unreadable][..], &[unnamed], &replaced] {
+    let mut without_id = announced();
+    without_id
+        .as_object_mut()
+        .unwrap()
+        .remove("client_order_id");
+    let without_id = ("order_sending", without_id);
+    for order in [&[unreadable][..], &[unnamed], &[without_id], &replaced] {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let completed = ("run_completed", serde_json::json!({}));
@@ -143,12 +151,13 @@ fn an_order_that_cannot_be_shown_needs_a_manual_review() {
         let action = reconstruct_state(&config.audit_path()).unwrap().1;
         assert_eq!(action, RecoveryAction::ManualReview, "{order:?}");
         // A later run hides it only when the broker shows no open order.
-        for (count, expected) in [
-            (1, RecoveryAction::ManualReview),
-            (0, RecoveryAction::Restart),
+        for (count, symbols, expected) in [
+            (1, &["AAPL"][..], RecoveryAction::ManualReview),
+            // A record that contradicts itself proves nothing.
+            (0, &["AAPL"], RecoveryAction::ManualReview),
+            (0, &[], RecoveryAction::Restart),
         ] {
-            let checked =
-                serde_json::json!({"account": "DU1", "count": count, "symbols": ["AAPL"]});
+            let checked = serde_json::json!({"account": "DU1", "count": count, "symbols": symbols});
             let mut log = log.clone();
             log.extend([
                 start.clone(),
@@ -324,8 +333,12 @@ fn a_fill_does_not_settle_two_orders_with_the_same_client_order_id() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
     let start = ("run_started", serde_json::json!({"account": "DU1"}));
-    let mut filled = announced();
-    filled["ibkr_id"] = 7.into();
+    let mut submitted = announced();
+    submitted["ibkr_id"] = 7.into();
+    let filled = serde_json::json!({
+        "symbol": "AAPL", "ibkr_id": 7, "filled": 50, "avg_price": 160.0,
+        "commission": 1.0, "status": "Filled"
+    });
     write_log(
         &config,
         dir.path(),
@@ -334,13 +347,15 @@ fn a_fill_does_not_settle_two_orders_with_the_same_client_order_id() {
             ("order_sending", announced()),
             start,
             ("order_sending", announced()),
-            ("order_submitted", filled.clone()),
+            ("order_submitted", submitted),
             ("order_filled", filled.clone()),
             ("order_filled", filled),
         ],
     );
     let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
-    assert!(state.orders.iter().any(|order| order.has_unknown_end()));
+    let count = |is: fn(&RecoveredOrder) -> bool| state.orders.iter().filter(|o| is(o)).count();
+    assert_eq!(count(|order| order.filled), 1);
+    assert_eq!(count(RecoveredOrder::has_unknown_end), 1);
     assert_ne!(action, RecoveryAction::Restart);
 }
 

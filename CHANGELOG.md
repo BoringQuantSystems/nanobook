@@ -26,7 +26,9 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 
 Known limits: two runs for one account from two different directories do not see each
 other, so always start the rebalancer in the same directory. A fraction of a share is not
-in the plan. The websocket client for Binance is a building block, not a complete feed.
+in the plan. `kill` does not see an order that reaches the broker more than three seconds
+after the first look. The websocket client for Binance is a building block, not a
+complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
 feature, and does not work on Windows. Binance orders have whole-number quantities, and
@@ -101,7 +103,7 @@ prices with two decimals.
   after a failed `cancel_order_in`.
 - Two threads could send one client order id at the same time. An id that Binance refused
   as a duplicate could be sent again.
-- An asset with a name of more than 8 characters was missing from the positions without a
+- An asset with a name of more than 8 bytes was missing from the positions without a
   notice. It is now an error.
 - The client now refuses an address without encryption (`http://`).
 - The websocket ignored the `testnet` setting and connected to the live stream, its
