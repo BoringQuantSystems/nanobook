@@ -122,7 +122,7 @@ impl NoticeStreams {
         let mut push = |notice: ibapi::messages::Notice| {
             out.push_back(OrderEvent::Notice {
                 code: notice.code,
-                message: mask_accounts(&notice.message),
+                message: redact_ids(&notice.message),
             });
         };
         let mut intact = true;
@@ -680,7 +680,7 @@ impl IbkrClient {
         self.highest_order_id.fetch_max(seen, Ordering::SeqCst);
         if let OrderUpdate::Message(notice) = update {
             if is_connection_lost(notice.code) {
-                let text = mask_accounts(&notice.message);
+                let text = redact_ids(&notice.message);
                 warn!("AUDIT: IBKR notice {}: {text}", notice.code);
                 self.mark_unreliable();
             }
@@ -1134,17 +1134,17 @@ impl OrderWire for LiveWire<'_> {
         let connected = self.client.is_connected();
         let update = match self.client.next_update(self.updates, wait) {
             Ok(update) => update,
-            Err(e) => return Poll::Lost(mask_accounts(&e.to_string())),
+            Err(e) => return Poll::Lost(redact_ids(&e.to_string())),
         };
         let idle = update.is_none();
         if let Some(update) = update {
             if let Err(e) = self.client.note(&update) {
-                return Poll::Lost(mask_accounts(&e.to_string()));
+                return Poll::Lost(redact_ids(&e.to_string()));
             }
             if let OrderUpdate::Message(notice) = &update
                 && is_connection_lost(notice.code)
             {
-                let text = mask_accounts(&notice.message);
+                let text = redact_ids(&notice.message);
                 return Poll::Lost(format!("[{}] {text}", notice.code));
             }
             if let Some((id, event)) = order_event(&update, self.client.client_id)
@@ -1169,7 +1169,7 @@ impl OrderWire for LiveWire<'_> {
             .client
             .inner()?
             .cancel_order(self.order_id, "")
-            .map_err(|e| BrokerError::Connection(mask_accounts(&e.to_string())))?;
+            .map_err(|e| BrokerError::Connection(redact_ids(&e.to_string())))?;
         self.notices.cancels.push(stream);
         Ok(())
     }
@@ -1185,7 +1185,7 @@ impl OrderWire for LiveWire<'_> {
 
 /// Replace every IBKR account number in a broker message, such as `U1234567`
 /// or `DU1234567`. These messages reach the log.
-fn mask_accounts(text: &str) -> String {
+fn redact_ids(text: &str) -> String {
     let is_account = |word: &str| {
         let digits = word.trim_start_matches(|c: char| c.is_ascii_uppercase());
         (1..=3).contains(&(word.len() - digits.len()))
@@ -1749,7 +1749,7 @@ mod tests {
             ("é U12345é", "é <account>é"),
             ("", ""),
         ] {
-            assert_eq!(mask_accounts(text), masked);
+            assert_eq!(redact_ids(text), masked);
         }
     }
 

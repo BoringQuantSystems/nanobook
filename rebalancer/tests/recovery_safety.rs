@@ -250,8 +250,9 @@ fn recovery_can_run_again_until_the_order_is_over() {
 fn an_accepted_order_that_the_broker_lists_no_more_is_named_in_the_error() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(dir.path());
-    let mut accepted = announced();
-    accepted["ibkr_id"] = 9.into();
+    let accepted = serde_json::json!({
+        "symbol": "AAPL", "action": "Buy", "shares": 50, "limit": 160.0, "ibkr_id": 9
+    });
     write_log(
         &config,
         dir.path(),

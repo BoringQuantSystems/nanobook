@@ -233,7 +233,7 @@ fn a_refused_order_is_an_error() {
     match buy_100(&client, LONG) {
         // The text goes to the log, so it must not show the account number.
         Err(BrokerError::OrderRejected { reason, .. }) => {
-            assert!(reason.contains("no funds in <account>"), "{reason}");
+            assert_eq!(reason, "Order rejected - reason: no funds in <account>");
         }
         other => panic!("{other:?}"),
     }
