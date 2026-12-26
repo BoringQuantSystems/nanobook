@@ -179,8 +179,10 @@ fn append_event(path: &Path, event: &AuditEvent) -> std::io::Result<()> {
 ///
 /// Returns an error when the file cannot be read. Do not send the order then.
 pub fn check_audit_log_for_sequence(path: &Path, sequence: u64) -> Result<bool, std::io::Error> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
+    // A crash can cut a line off in the middle of a character. That line counts
+    // as torn. It must not make the other lines unreadable.
+    let content = match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
@@ -221,6 +223,21 @@ mod tests {
         assert!(check_audit_log_for_sequence(&path, 7).unwrap());
         assert!(check_audit_log_for_sequence(&path, 8).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
+    }
+
+    #[test]
+    fn a_line_cut_off_inside_a_character_hides_nothing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        log_order_intent(&path, Symbol::new("BTC"), 7, "cid-7").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"client_order_id\":\"\xc3");
+        std::fs::write(&path, bytes).unwrap();
+
+        assert!(check_audit_log_for_sequence(&path, 7).unwrap());
+        assert!(!check_audit_log_for_sequence(&path, 8).unwrap());
+        log_order_intent(&path, Symbol::new("BTC"), 8, "cid-8").unwrap();
+        assert!(check_audit_log_for_sequence(&path, 8).unwrap());
     }
 
     #[test]

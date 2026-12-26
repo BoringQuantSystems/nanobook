@@ -107,8 +107,11 @@ pub(super) struct OrderTracker {
     status_avg_price: f64,
     /// Fills by execution id without the correction number.
     fills: HashMap<String, Fill>,
-    /// The broker corrected an execution, so the filled quantity can go down.
-    corrected: bool,
+    /// The highest filled quantity of all status reports.
+    status_peak: f64,
+    /// The shares that corrections took away. A status can be this much below
+    /// `status_peak`. A lower one is an old message.
+    corrected_down: f64,
     commissions: HashMap<String, f64>,
     rejected: Option<Rejection>,
     cancel_confirmed: bool,
@@ -154,7 +157,8 @@ impl OrderTracker {
             status_filled: 0.0,
             status_avg_price: 0.0,
             fills: HashMap::new(),
-            corrected: false,
+            status_peak: 0.0,
+            corrected_down: 0.0,
             commissions: HashMap::new(),
             rejected: None,
             cancel_confirmed: false,
@@ -181,8 +185,11 @@ impl OrderTracker {
                 }
                 // The filled quantity is cumulative. It goes down only when the
                 // broker corrects an execution.
-                if filled.is_finite() && (self.corrected || *filled >= self.status_filled) {
+                let lowest = self.status_peak - self.corrected_down;
+                let allowed = *filled >= self.status_filled || *filled + QTY_EPS >= lowest;
+                if filled.is_finite() && allowed {
                     self.status_filled = *filled;
+                    self.status_peak = self.status_peak.max(*filled);
                     if avg_price.is_finite() && *avg_price > 0.0 {
                         self.status_avg_price = *avg_price;
                     }
@@ -207,11 +214,12 @@ impl OrderTracker {
                     if let Some(earlier) = earlier
                         && (earlier.shares != *shares || earlier.price != *price)
                     {
-                        self.corrected = true;
+                        self.corrected_down += (earlier.shares - shares).max(0.0);
                         // The last status still counts the first version.
                         if status_has_all {
                             self.status_filled =
                                 (self.status_filled + shares - earlier.shares).max(0.0);
+                            self.status_peak = self.status_peak.max(self.status_filled);
                             self.status_avg_price = 0.0;
                         }
                     }
@@ -956,6 +964,36 @@ mod tests {
         // A repeat of the first version changes nothing.
         t.apply(&execution("a.1.01", 40.0, 10.0));
         assert_eq!(t.filled(), 35.0);
+    }
+
+    #[test]
+    fn after_a_correction_an_old_status_does_not_remove_fills() {
+        let status = |filled: f64| OrderEvent::Status {
+            status: "Submitted".into(),
+            filled,
+            avg_price: 10.0,
+        };
+        let execution = |id: &str, shares: f64| OrderEvent::Execution {
+            id: id.into(),
+            shares,
+            price: 10.0,
+        };
+        let mut t = OrderTracker::new(200.0);
+        // The execution reports of the first 60 shares are missing.
+        t.apply(&execution("a.1.01", 40.0));
+        t.apply(&status(100.0));
+        t.apply(&execution("a.1.02", 35.0));
+        assert_eq!(t.filled(), 95.0);
+
+        // Older than the correction.
+        t.apply(&status(60.0));
+        assert_eq!(t.filled(), 95.0);
+        // Sent before the broker counted the correction, then after it.
+        t.apply(&status(100.0));
+        t.apply(&status(95.0));
+        assert_eq!(t.filled(), 95.0);
+        t.apply(&status(94.0));
+        assert_eq!(t.filled(), 95.0);
     }
 
     #[test]

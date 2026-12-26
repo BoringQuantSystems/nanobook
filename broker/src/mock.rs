@@ -160,7 +160,12 @@ impl MockBroker {
             FillMode::ImmediateFull => (OrderState::Filled, quantity, 0),
             FillMode::ImmediatePartial(frac) => {
                 let filled = ((quantity as f64 * frac) as u64).min(quantity);
-                (OrderState::PartiallyFilled, filled, quantity - filled)
+                let state = if filled == quantity {
+                    OrderState::Filled
+                } else {
+                    OrderState::PartiallyFilled
+                };
+                (state, filled, quantity - filled)
             }
             FillMode::Reject => (OrderState::Rejected, 0, 0),
         }
@@ -237,6 +242,17 @@ impl Broker for MockBroker {
     fn order_status(&self, id: OrderId) -> Result<BrokerOrderStatus, BrokerError> {
         if !self.connected {
             return Err(BrokerError::NotConnected);
+        }
+
+        let cancelled = self
+            .cancelled_orders
+            .lock()
+            .expect("cancelled_orders mutex poisoned")
+            .iter()
+            .find(|row| row.id == id)
+            .cloned();
+        if let Some(row) = cancelled {
+            return Ok(row);
         }
 
         // An order that this mock never took counts as one of 100 shares.
@@ -580,6 +596,32 @@ mod tests {
 
         let ids: Vec<OrderId> = broker.open_orders().unwrap().iter().map(|o| o.id).collect();
         assert_eq!(ids, vec![OrderId(2)]);
+    }
+
+    #[test]
+    fn order_status_knows_a_cancelled_order() {
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(0.5))
+            .build();
+        broker.connect().unwrap();
+        let id = broker.submit_order(&market_order()).unwrap();
+        broker.cancel_order(id).unwrap();
+        assert_eq!(
+            broker.order_status(id).unwrap().status,
+            OrderState::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_partial_fill_of_everything_is_a_full_fill() {
+        let mut broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(1.0))
+            .build();
+        broker.connect().unwrap();
+        let id = broker.submit_order(&market_order()).unwrap();
+        let status = broker.order_status(id).unwrap();
+        assert_eq!(status.status, OrderState::Filled);
+        assert_eq!(status.remaining_quantity, 0);
     }
 
     #[test]

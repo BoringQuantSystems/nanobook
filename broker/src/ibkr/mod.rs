@@ -75,11 +75,15 @@ impl IbkrBroker {
 
     /// Trade and read only `account`. See [`IbkrClient::with_account`].
     ///
-    /// Also applies to a connection that is already open.
+    /// Closes an open connection when the account changes: its orders and
+    /// positions belong to the earlier account. Call `connect` again.
     #[must_use]
     pub fn with_account(mut self, account: &str) -> Self {
-        self.account = Some(account.to_string());
-        self.client = self.client.map(|client| client.with_account(account));
+        if self.account.as_deref() != Some(account) {
+            self.account = Some(account.to_string());
+            self.client = None;
+            self.connection_state = ConnectionState::Disconnected;
+        }
         self
     }
 
@@ -360,6 +364,19 @@ mod tests {
         assert_eq!(broker.connection_state(), ConnectionState::Disconnected);
         assert!(!broker.is_connected());
         assert!(broker.client().is_none());
+    }
+
+    #[test]
+    fn another_account_needs_a_new_connection() {
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100).with_account("DU1");
+        broker.connection_state = ConnectionState::Connected;
+
+        let broker = broker.with_account("DU1");
+        assert!(broker.is_connected());
+
+        let broker = broker.with_account("DU2");
+        assert_eq!(broker.connection_state(), ConnectionState::Disconnected);
+        assert_eq!(broker.account.as_deref(), Some("DU2"));
     }
 
     fn open(id: u64, status: OrderState) -> BrokerOrderStatus {

@@ -226,12 +226,15 @@ fn a_refused_order_is_an_error() {
     let (client, _) = connect(|gw, req| {
         if req[0] == PLACE {
             let id = req[1].parse().unwrap();
-            gw.error(id, 201, "Order rejected - reason: no funds");
+            gw.error(id, 201, "Order rejected - reason: no funds in U1234567");
             gw.status(id, "Inactive", 0, 100);
         }
     });
     match buy_100(&client, LONG) {
-        Err(BrokerError::OrderRejected { reason, .. }) => assert!(reason.contains("no funds")),
+        // The text goes to the log, so it must not show the account number.
+        Err(BrokerError::OrderRejected { reason, .. }) => {
+            assert!(reason.contains("no funds in <account>"), "{reason}");
+        }
         other => panic!("{other:?}"),
     }
     assert!(client.is_reliable(), "a refusal is not a connection fault");

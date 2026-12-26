@@ -327,7 +327,8 @@ impl BinanceBroker {
     ///
     /// Reads the open orders when this handle never saw the order. An id that
     /// exists in more than one pair is refused: a guess could cancel the wrong
-    /// order.
+    /// order. An id that was seen in one pair counts as an order of that pair;
+    /// [`cancel_order_in`](Self::cancel_order_in) is for ids from elsewhere.
     fn pair_of(&self, id: OrderId) -> Result<String, BrokerError> {
         let mut pairs = self
             .pairs_by_id
@@ -346,13 +347,12 @@ impl BinanceBroker {
                     id.0
                 ))
             })?;
-            pairs.extend(
-                client
-                    .open_orders()?
-                    .into_iter()
-                    .filter(|order| order.order_id == id.0)
-                    .map(|order| order.symbol),
-            );
+            for order in client.open_orders()? {
+                if order.order_id == id.0 {
+                    self.note_pair(id, &order.symbol);
+                    pairs.insert(order.symbol);
+                }
+            }
         }
         if pairs.len() > 1 {
             return Err(BrokerError::Order(format!(
@@ -372,10 +372,12 @@ impl BinanceBroker {
     ///
     /// Binance order ids are unique within a trading pair only. Use this when
     /// [`cancel_order`](Broker::cancel_order) reports that an id exists in more
-    /// than one pair.
+    /// than one pair, and for an id that this handle did not send or list.
     pub fn cancel_order_in(&self, symbol: &Symbol, id: OrderId) -> Result<(), BrokerError> {
-        self.require_client()?
-            .cancel_order(&self.to_binance_symbol(symbol), id.0)
+        let pair = self.to_binance_symbol(symbol);
+        self.require_client()?.cancel_order(&pair, id.0)?;
+        self.note_pair(id, &pair);
+        Ok(())
     }
 
     fn status_from_response(
@@ -724,6 +726,7 @@ impl BinanceBroker {
         // Check for orphan orders (orders on broker but not in cache)
         for broker_order in &open_orders {
             let order_id = OrderId(broker_order.order_id);
+            self.note_pair(order_id, &broker_order.symbol);
             let found = cached_orders
                 .iter()
                 .any(|(id, cached)| same(broker_order, id, cached));
@@ -1832,6 +1835,36 @@ mod tests {
         assert!(
             seen.lock().unwrap()[1].starts_with("DELETE /api/v3/order?symbol=ETHBTC&orderId=9&")
         );
+    }
+
+    /// A cancelled order is not in the open orders any more.
+    #[test]
+    fn the_pair_of_a_cancelled_order_is_remembered() {
+        let row = open_order_json(9, "NEW");
+        let cancelled = || order_json(9, "CANCELED", "0");
+        let status_is_known = |broker: &BinanceBroker| {
+            let status = broker.order_status(OrderId(9)).unwrap();
+            assert_eq!(status.status, OrderState::Cancelled);
+        };
+
+        let listed = open_orders_json(&[row]);
+        let (url, _) = serve(vec![listed.clone(), cancelled(), cancelled()]);
+        let broker = connected_to(&url);
+        broker.cancel_order(OrderId(9)).unwrap();
+        status_is_known(&broker);
+
+        let (url, _) = serve(vec![cancelled(), cancelled()]);
+        let broker = connected_to(&url);
+        broker
+            .cancel_order_in(&Symbol::new("BTC"), OrderId(9))
+            .unwrap();
+        status_is_known(&broker);
+
+        let (url, _) = serve(vec![listed, cancelled(), cancelled()]);
+        let mut broker = connected_to(&url);
+        broker.reconcile_state().unwrap();
+        broker.cancel_order(OrderId(9)).unwrap();
+        status_is_known(&broker);
     }
 
     #[test]

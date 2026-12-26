@@ -122,7 +122,7 @@ impl NoticeStreams {
         let mut push = |notice: ibapi::messages::Notice| {
             out.push_back(OrderEvent::Notice {
                 code: notice.code,
-                message: notice.message,
+                message: mask_accounts(&notice.message),
             });
         };
         let mut intact = true;
@@ -680,7 +680,8 @@ impl IbkrClient {
         self.highest_order_id.fetch_max(seen, Ordering::SeqCst);
         if let OrderUpdate::Message(notice) = update {
             if is_connection_lost(notice.code) {
-                warn!("AUDIT: IBKR notice {}: {}", notice.code, notice.message);
+                let text = mask_accounts(&notice.message);
+                warn!("AUDIT: IBKR notice {}: {text}", notice.code);
                 self.mark_unreliable();
             }
             return Ok(());
@@ -1133,17 +1134,18 @@ impl OrderWire for LiveWire<'_> {
         let connected = self.client.is_connected();
         let update = match self.client.next_update(self.updates, wait) {
             Ok(update) => update,
-            Err(e) => return Poll::Lost(e.to_string()),
+            Err(e) => return Poll::Lost(mask_accounts(&e.to_string())),
         };
         let idle = update.is_none();
         if let Some(update) = update {
             if let Err(e) = self.client.note(&update) {
-                return Poll::Lost(e.to_string());
+                return Poll::Lost(mask_accounts(&e.to_string()));
             }
             if let OrderUpdate::Message(notice) = &update
                 && is_connection_lost(notice.code)
             {
-                return Poll::Lost(format!("[{}] {}", notice.code, notice.message));
+                let text = mask_accounts(&notice.message);
+                return Poll::Lost(format!("[{}] {text}", notice.code));
             }
             if let Some((id, event)) = order_event(&update, self.client.client_id)
                 && id.is_none_or(|id| id == self.order_id)
@@ -1167,7 +1169,7 @@ impl OrderWire for LiveWire<'_> {
             .client
             .inner()?
             .cancel_order(self.order_id, "")
-            .map_err(|e| BrokerError::Connection(e.to_string()))?;
+            .map_err(|e| BrokerError::Connection(mask_accounts(&e.to_string())))?;
         self.notices.cancels.push(stream);
         Ok(())
     }
@@ -1179,6 +1181,27 @@ impl OrderWire for LiveWire<'_> {
     fn stop_requested(&self) -> bool {
         (self.stop)()
     }
+}
+
+/// Replace every IBKR account number in a broker message, such as `U1234567`
+/// or `DU1234567`. These messages reach the log.
+fn mask_accounts(text: &str) -> String {
+    let is_account = |word: &str| {
+        let digits = word.trim_start_matches(|c: char| c.is_ascii_uppercase());
+        (1..=3).contains(&(word.len() - digits.len()))
+            && digits.len() >= 5
+            && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    text.split_inclusive(|c: char| !c.is_ascii_alphanumeric())
+        .map(|part| {
+            let word = part.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            if is_account(word) {
+                format!("<account>{}", &part[word.len()..])
+            } else {
+                part.to_string()
+            }
+        })
+        .collect()
 }
 
 /// True when `ibapi` refused the order itself, so nothing went to the socket.
@@ -1707,6 +1730,27 @@ mod tests {
             currency: "USD".to_string(),
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn broker_messages_do_not_show_account_numbers() {
+        for (text, masked) in [
+            (
+                "Order rejected - account U1234567: no funds",
+                "Order rejected - account <account>: no funds",
+            ),
+            ("DU1234567", "<account>"),
+            ("(DFU123456), F7654321.", "(<account>), <account>."),
+            // Symbols, order numbers, versions and prices stay.
+            (
+                "Can't find order 1234567 for BRK2024, TLS12 at 101.25",
+                "Can't find order 1234567 for BRK2024, TLS12 at 101.25",
+            ),
+            ("é U12345é", "é <account>é"),
+            ("", ""),
+        ] {
+            assert_eq!(mask_accounts(text), masked);
+        }
     }
 
     #[test]
