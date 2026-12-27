@@ -640,13 +640,14 @@ pub(crate) fn run_with(
         let complete = match execution_result {
             Ok(result) => {
                 #[cfg(feature = "write_ahead_logging")]
-                audit::log_order_filled_checkpoint(
+                let logged = audit::log_order_filled_checkpoint(
                     &mut audit,
                     next_checkpoint_sequence(&mut checkpoint_sequence),
                     &result,
-                )?;
+                );
                 #[cfg(not(feature = "write_ahead_logging"))]
-                audit::log_order_filled(&mut audit, &result)?;
+                let logged = audit::log_order_filled(&mut audit, &result);
+                logged.map_err(|e| unlogged_end(&result, &e))?;
 
                 match result.status {
                     OrderOutcome::Filled => {
@@ -1245,12 +1246,17 @@ pub fn cancel_order_with_write_ahead(
         cancelled.is_ok(),
         refusal.as_deref(),
     );
-    if let Some(error) = refusal {
-        return Err(Error::Order(format!(
-            "cancel failed for order {order_id}: {error}"
-        )));
-    }
-    intent.and(outcome)
+    let logged = intent.and(outcome);
+    let Some(refusal) = refusal else {
+        return logged;
+    };
+    let gap = logged.map_or_else(
+        |e| format!(". The audit log does not have all of it: {e}"),
+        |()| String::new(),
+    );
+    Err(Error::Order(format!(
+        "cancel failed for order {order_id}: {refusal}{gap}"
+    )))
 }
 
 /// Cancel an order without write-ahead logging when the feature is disabled.
@@ -1297,6 +1303,15 @@ fn wait_before_retry(delay: Duration, stop: &dyn Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(50).min(delay));
     }
     !stop()
+}
+
+/// The error for an order that is over and whose end is not in the audit log.
+fn unlogged_end(result: &orders::OrderResult, error: &Error) -> Error {
+    Error::Audit(std::io::Error::other(format!(
+        "the order for {} ended as {:?} with {} shares filled, but the audit log does not have \
+         it: {error}. Use `rebalancer recover` when the log can be written again",
+        result.symbol, result.status, result.filled_shares
+    )))
 }
 
 /// Send one order, with an audit record before and after.
@@ -1378,9 +1393,8 @@ pub fn execute_order_with_write_ahead(
                 );
                 #[cfg(not(feature = "write_ahead_logging"))]
                 let logged = audit::log_order_submitted(audit, order, result.order_id);
-                return logged.map(|()| result.clone()).inspect_err(|_| {
-                    error!("The audit log does not have the end of this order: {result:?}");
-                });
+                logged.map_err(|e| unlogged_end(&result, &e))?;
+                return Ok(result);
             }
             Err(BrokerError::Stopped) => break None,
             Err(error) => error,

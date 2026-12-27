@@ -131,6 +131,9 @@ impl<'a> Market<'a> {
             due = due.max(self.last_word_due);
             self.last_word_due = due;
         }
+        // The tracker cannot wait for what comes later than this.
+        let latest = SLOWEST_FINAL_STATUS_MS + SLOWEST_MS as u64;
+        self.has_fault |= self.first_cancel_at.is_some_and(|at| due > at + latest);
         if let Some(later) = repeat {
             self.outbox.push((due + later, event.clone()));
         }

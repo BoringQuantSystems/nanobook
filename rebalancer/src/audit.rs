@@ -209,10 +209,9 @@ pub(crate) fn same_account(one: Option<&str>, other: Option<&str>) -> bool {
 }
 
 /// True for an empty file and for a file whose last line is complete.
-fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
+fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path)?;
     if file.metadata()?.len() == 0 {
         return Ok(true);
     }
@@ -470,9 +469,30 @@ pub fn validate_checkpoints_from_parsed(events: &[AuditEvent]) -> Result<()> {
     Ok(())
 }
 
+/// Append one line. Another program, such as a kill command, can write to the
+/// same file, and can have left half a line on a full disk.
+fn append_line(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    let separator = if ends_with_newline(file)? { "" } else { "\n" };
+    let line = format!("{separator}{text}\n");
+    let written = loop {
+        match write_once(file, line.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            result => break result?,
+        }
+    };
+    // Never write the rest later: a line of the other program can be in between.
+    if written < line.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("only {written} of {} bytes were written", line.len()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(test))]
-fn write_to(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
-    file.write_all(bytes)
+fn write_once(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<usize> {
+    file.write(bytes)
 }
 
 #[cfg(test)]
@@ -485,17 +505,16 @@ thread_local! {
 
 /// Write until the disk of the test is full.
 #[cfg(test)]
-fn write_to(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+fn write_once(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<usize> {
     let Some(free) = FREE_SPACE.get() else {
-        return file.write_all(bytes);
+        return file.write(bytes);
     };
-    let fits = free.min(bytes.len());
-    file.write_all(&bytes[..fits])?;
-    FREE_SPACE.set(Some(free - fits));
-    if fits < bytes.len() {
+    if free == 0 {
         return Err(std::io::ErrorKind::StorageFull.into());
     }
-    Ok(())
+    let written = file.write(&bytes[..free.min(bytes.len())])?;
+    FREE_SPACE.set(Some(free - written));
+    Ok(written)
 }
 
 /// Append-only audit logger.
@@ -530,8 +549,6 @@ fn write_to(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
 pub struct AuditLog {
     path: PathBuf,
     file: std::fs::File,
-    /// A failed write can have left half a line at the end.
-    is_torn: bool,
     clock_skew_detector: ClockSkewDetector,
     /// The account that each new event belongs to.
     pub(crate) account: Option<String>,
@@ -594,23 +611,17 @@ impl AuditLog {
         }
 
         let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
+        opts.create(true).read(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(path)?;
-        // A crash can leave half a line at the end. A new event on the same line
-        // would be lost with it.
-        if !ends_with_newline(path)? {
-            write_to(&mut file, b"\n")?;
-        }
+        let file = opts.open(path)?;
 
         Ok(Self {
             path: path.to_path_buf(),
             file,
-            is_torn: false,
             clock_skew_detector: detector,
             account: None,
         })
@@ -677,11 +688,7 @@ impl AuditLog {
         };
         let json = serde_json::to_string(&entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        // One write for the whole line: a kill command writes to the same file.
-        let separator = if self.is_torn { "\n" } else { "" };
-        self.is_torn = true;
-        write_to(&mut self.file, format!("{separator}{json}\n").as_bytes())?;
-        self.is_torn = false;
+        append_line(&mut self.file, &json)?;
         Ok(())
     }
 
@@ -1766,12 +1773,12 @@ mod tests {
     fn an_event_after_a_failed_write_gets_its_own_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("audit.jsonl");
-        let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+        let [mut runner, mut kill] = [0, 1].map(|_| AuditLog::open_in(&path, dir.path()).unwrap());
         FREE_SPACE.set(Some(20));
-        log.log_simple("kill_requested").unwrap_err();
+        runner.log_simple("order_sending").unwrap_err();
         FREE_SPACE.set(None);
-        log.log_simple("kill_completed").unwrap();
-        log.log_simple("run_started").unwrap();
+        kill.log_simple("kill_completed").unwrap();
+        runner.log_simple("run_started").unwrap();
         let contents = fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = contents.lines().collect();
         assert_eq!(lines.len(), 3, "{contents}");
