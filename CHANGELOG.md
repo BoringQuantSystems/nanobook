@@ -193,7 +193,8 @@ prices with two decimals.
 - you read the exit code of `rebalancer run`: an incomplete run is no longer 0;
 - you use a time of these crates, such as `TargetSpec::timestamp`, `AuditEvent::ts` or
   `CachedOrder::submitted_at`: its type is now `time::OffsetDateTime`. The text of the times
-  in the audit log and in client order ids is the same as before. The `timestamp` in
+  in the audit log of the rebalancer and in client order ids is the same as before. Times in
+  the audit log of `BinanceBroker` now end with `Z` instead of `+00:00`. The `timestamp` in
   `target.json` must now follow RFC 3339, such as `2026-02-08T15:30:00Z`. Looser forms, such
   as `2026-02-08 15:30:00 UTC`, are an error;
 - you call `fetch_account_summary_with_write_ahead`: it is now

@@ -191,7 +191,7 @@ impl PidFileGuard {
 /// While it exists, no rebalancer can start in this directory.
 #[derive(Debug)]
 pub struct RunLock {
-    _lock: File,
+    lock: File,
 }
 
 /// Take the lock on `<path>.lock`. `None` means that a live rebalancer holds it.
@@ -202,7 +202,7 @@ pub struct RunLock {
 pub fn lock_if_free(path: &Path) -> Result<Option<RunLock>> {
     let lock = open_lock_file(path)?;
     match lock.try_lock_exclusive() {
-        Ok(()) => Ok(Some(RunLock { _lock: lock })),
+        Ok(()) => Ok(Some(RunLock { lock })),
         Err(error) if is_contended(&error) => Ok(None),
         Err(error) => Err(Error::Audit(error)),
     }
@@ -253,7 +253,23 @@ impl Drop for PidFileGuard {
                 );
             }
         }
-        self.lock.take();
+        if let Some(lock) = self.lock.take() {
+            release(&lock);
+        }
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        release(&self.lock);
+    }
+}
+
+/// Release the lock now. Closing the file is not enough while a child process
+/// that is just starting holds a copy of it.
+fn release(lock: &File) {
+    if let Err(error) = FileExt::unlock(lock) {
+        tracing::warn!(%error, "failed to release the lock file");
     }
 }
 
@@ -261,6 +277,24 @@ impl Drop for PidFileGuard {
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
+
+    /// A child process that starts at the same moment can hold a copy of the lock
+    /// file for a short time. `try_clone` makes the same kind of copy.
+    #[test]
+    #[cfg(unix)]
+    fn a_dropped_lock_is_free_although_a_copy_of_its_file_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+
+        let guard = PidFileGuard::create(path.clone()).unwrap();
+        let _copy = guard.lock.as_ref().unwrap().try_clone().unwrap();
+        drop(guard);
+        let lock = lock_if_free(&path).unwrap().expect("the lock is free");
+
+        let _copy = lock.lock.try_clone().unwrap();
+        drop(lock);
+        assert!(lock_if_free(&path).unwrap().is_some());
+    }
 
     #[test]
     fn test_write_and_read_pid_file() {
