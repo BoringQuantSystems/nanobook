@@ -208,6 +208,8 @@ pub struct IbkrClient {
     /// Highest order id in any report, from any client. IBKR wants the id of a
     /// new order above all of them.
     highest_order_id: AtomicI32,
+    /// True after the first order of this connection.
+    has_sent: AtomicBool,
     best_quotes: Mutex<HashMap<Symbol, BestQuote>>,
     order_cache: Mutex<HashMap<i32, CachedOrder>>,
     /// Deduplication cache for order-status callbacks to handle TWS duplicates.
@@ -247,6 +249,7 @@ impl IbkrClient {
             unreliable: AtomicBool::new(false),
             sent: Mutex::new(HashMap::new()),
             highest_order_id: AtomicI32::new(0),
+            has_sent: AtomicBool::new(false),
             best_quotes: Mutex::new(HashMap::new()),
             order_cache: Mutex::new(HashMap::new()),
             callback_cache: Mutex::new(HashMap::new()),
@@ -258,9 +261,17 @@ impl IbkrClient {
     /// Every order carries the account id, and positions, balances and open
     /// orders of other accounts are left out. A login with several accounts
     /// must set this.
+    ///
+    /// Closes the connection when the account changes after an order was sent:
+    /// the order belongs to the earlier account. Connect again.
     #[must_use]
     pub fn restricted_to(mut self, account: &str) -> Self {
-        self.account = Some(account.to_string());
+        if self.account.as_deref() != Some(account) {
+            if self.has_sent.load(Ordering::SeqCst) {
+                self.close();
+            }
+            self.account = Some(account.to_string());
+        }
         self
     }
 
@@ -426,6 +437,7 @@ impl IbkrClient {
     ///   **the order may still be live or filled.** Do not send it again. Look
     ///   it up with [`find_order`](Self::find_order) after a reconnect.
     /// - [`BrokerError::OrderRejected`]: refused, nothing filled.
+    /// - [`BrokerError::Stopped`]: `stop` was true before the order went out.
     /// - Any other error: the order was not sent.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_limit_order(
@@ -446,6 +458,10 @@ impl IbkrClient {
         let updates = self.lock_updates()?;
         let updates = updates.as_ref().ok_or_else(not_connected)?;
         self.pump(updates)?;
+        // The wait for the lock and for the reports can take a while.
+        if stop() {
+            return Err(BrokerError::Stopped);
+        }
 
         let mut ib_order =
             orders::build_limit_order(side, shares, limit_price_cents, client_order_id);
@@ -596,6 +612,7 @@ impl IbkrClient {
             self.highest_order_id.load(Ordering::SeqCst),
         )?;
         self.highest_order_id.store(order_id, Ordering::SeqCst);
+        self.has_sent.store(true, Ordering::SeqCst);
         info!(
             "Submitting: {:?} {} {} {} @ {:?} (id={order_id})",
             ib_order.action,

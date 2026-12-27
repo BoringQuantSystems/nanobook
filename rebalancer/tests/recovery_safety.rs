@@ -527,6 +527,104 @@ fn recovery_can_run_again_until_the_order_is_over() {
     }
 }
 
+/// An order is compared with the position from before it was sent, never with
+/// that of an earlier order in the same symbol.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_settled_order_takes_its_position_with_it() {
+    let position = |quantity: i64| {
+        serde_json::json!({
+            "positions": [{"symbol": "AAPL", "qty": quantity, "avg_cost": 150.0}],
+            "equity": 100_000.0
+        })
+    };
+    for now in [0, 100] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let started = || ("run_started", serde_json::json!({"account": "DU1"}));
+        let sending = |action: &str, id: &str| {
+            let order = serde_json::json!({
+                "symbol": "AAPL", "action": action, "shares": 100, "limit": 160.0,
+                "client_order_id": id
+            });
+            ("order_sending", order)
+        };
+        let none_open = serde_json::json!({"account": "DU1", "count": 0, "symbols": []});
+        write_log(
+            &config,
+            dir.path(),
+            &[
+                started(),
+                ("positions_fetched", position(100)),
+                sending("Sell", "nb-1"),
+                // The sale filled. The next run starts without a position.
+                started(),
+                ("open_orders_checked", none_open),
+                (
+                    "positions_fetched",
+                    serde_json::json!({"positions": [], "equity": 100_000.0}),
+                ),
+                sending("Buy", "nb-2"),
+                started(),
+            ],
+        );
+        let mut broker = MockBroker::builder()
+            .with_position(Symbol::new("AAPL"), now, 15_000)
+            .build();
+        broker.connect().unwrap();
+        let result = run_recover(&config, &spec(), false, Some(&broker));
+        let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+        if now == 0 {
+            // The purchase was never sent.
+            assert_eq!(events.last().unwrap().event, "order_failed", "{result:?}");
+        } else {
+            assert!(
+                matches!(&result, Err(Error::Recovery(m)) if m.contains("from 0 to 100")),
+                "{result:?}"
+            );
+            assert_eq!(events.len(), 8, "nothing is added to the log");
+        }
+    }
+}
+
+/// Two runs for one target send the same client order id. The broker's answer
+/// does not say which of the two orders it means.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn one_answer_never_settles_two_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let started = || ("run_started", serde_json::json!({"account": "DU1"}));
+    // An older version did not log the check of the open orders.
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            started(),
+            ("order_intent", announced()),
+            started(),
+            ("order_intent", announced()),
+            (
+                "order_submitted",
+                serde_json::json!({"symbol": "AAPL", "ibkr_id": 9}),
+            ),
+            (
+                "order_filled",
+                serde_json::json!({"ibkr_id": 9, "filled": 50}),
+            ),
+        ],
+    );
+    let broker = connected();
+    broker.set_open_order_statuses(vec![row(OrderState::Filled)]);
+    let result = run_recover(&config, &spec(), false, Some(&broker));
+    assert!(
+        matches!(&result, Err(Error::Recovery(m)) if m.contains("nb-1") && m.contains("two")),
+        "{result:?}"
+    );
+    let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+    assert_eq!(events.len(), 6, "nothing is added to the log");
+}
+
 /// The broker lists only the orders of the current day.
 #[cfg(feature = "write_ahead_logging")]
 #[test]

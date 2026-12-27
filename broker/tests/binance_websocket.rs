@@ -1,10 +1,6 @@
 #![cfg(feature = "binance")]
 
-#[path = "../src/binance/websocket.rs"]
-#[allow(dead_code)]
-mod websocket;
-
-use websocket::{BinanceWebSocket, ConnectionState};
+use nanobook_broker::binance::websocket::{BinanceWebSocket, ConnectionState};
 
 #[test]
 fn test_websocket_construction() {

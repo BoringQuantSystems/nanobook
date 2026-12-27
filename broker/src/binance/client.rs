@@ -108,20 +108,24 @@ pub struct BinanceClient {
 
 impl BinanceClient {
     /// Create a new Binance client.
-    pub fn new(api_key: &str, secret_key: &str, testnet: bool) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// [`BrokerError::Connection`] when encryption cannot be set up.
+    pub fn new(api_key: &str, secret_key: &str, testnet: bool) -> Result<Self, BrokerError> {
         let base_url = if testnet {
             "https://testnet.binance.vision"
         } else {
             "https://api.binance.com"
         };
 
-        Self {
+        Ok(Self {
             // The key and the signature never leave without encryption.
-            client: http_client(Client::builder().https_only(true)),
+            client: http_client(Client::builder().https_only(true))?,
             api_key: api_key.to_string(),
             secret_key: secret_key.to_string(),
             base_url: base_url.to_string(),
-        }
+        })
     }
 
     /// Test-only constructor: points the client at `base_url` (a loopback
@@ -130,7 +134,7 @@ impl BinanceClient {
     #[cfg(test)]
     pub(super) fn with_base_url(base_url: &str) -> Self {
         Self {
-            client: http_client(Client::builder().no_proxy()),
+            client: http_client(Client::builder().no_proxy()).unwrap(),
             api_key: "key".to_string(),
             secret_key: throwaway_key(),
             base_url: base_url.to_string(),
@@ -419,13 +423,12 @@ impl BinanceClient {
 }
 
 /// Redirects are off: a signed order must go to the configured host only.
-fn http_client(builder: reqwest::blocking::ClientBuilder) -> Client {
+fn http_client(builder: reqwest::blocking::ClientBuilder) -> Result<Client, BrokerError> {
     builder
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        // Same behaviour as `Client::new()`: only a broken TLS setup fails here.
-        .expect("the TLS backend could not be initialized")
+        .map_err(|e| BrokerError::Connection(format!("cannot set up the HTTP client: {e}")))
 }
 
 /// Current timestamp in milliseconds.
@@ -434,7 +437,7 @@ fn http_client(builder: reqwest::blocking::ClientBuilder) -> Client {
 /// For a trading system, clock failures should be surfaced rather than silently
 /// using epoch zero, as timestamps are critical for request authentication
 /// and order sequencing.
-fn current_timestamp_ms() -> Result<u64, BrokerError> {
+pub(super) fn current_timestamp_ms() -> Result<u64, BrokerError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -454,15 +457,7 @@ fn throwaway_key() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// `http://127.0.0.1:<port>` of a loopback port that was just released:
-    /// connecting is refused at once (a fixed port could be filtered and hang).
-    fn refused_base_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        url
-    }
+    use crate::test_port::RefusedPort;
 
     fn invalid_chars_error(result: Result<(), BrokerError>, name: &str) {
         match result {
@@ -519,7 +514,7 @@ mod tests {
     fn an_address_without_encryption_gets_no_request() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         server.set_nonblocking(true).unwrap();
-        let mut client = BinanceClient::new("key", &throwaway_key(), true);
+        let mut client = BinanceClient::new("key", &throwaway_key(), true).unwrap();
         client.base_url = format!("http://{}", server.local_addr().unwrap());
 
         assert!(matches!(
@@ -539,15 +534,16 @@ mod tests {
     #[test]
     fn cancel_order_validates_the_symbol_before_any_request() {
         // The server is never reached: validation fails first.
-        let client = BinanceClient::with_base_url(&refused_base_url());
+        let port = RefusedPort::new();
+        let client = BinanceClient::with_base_url(&format!("http://{}", port.addr()));
 
         invalid_chars_error(client.cancel_order("A&B", 1), "symbol");
     }
 
     #[test]
     fn ping_reports_a_connection_error_when_the_server_is_unreachable() {
-        // Nothing listens on the port: the TCP connect is refused.
-        let client = BinanceClient::with_base_url(&refused_base_url());
+        let port = RefusedPort::new();
+        let client = BinanceClient::with_base_url(&format!("http://{}", port.addr()));
 
         assert!(matches!(client.ping(), Err(BrokerError::Connection(_))));
     }

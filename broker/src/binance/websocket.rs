@@ -13,6 +13,8 @@ use tokio::time::{Instant, sleep};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use crate::sync::locked;
+
 /// Current Binance WebSocket connection state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -145,10 +147,7 @@ impl BinanceWebSocket {
             self.drop_connection();
             return Err("Heartbeat timeout detected".into());
         }
-        let last_sign_of_life = *self
-            .last_heartbeat
-            .lock()
-            .expect("heartbeat mutex poisoned");
+        let last_sign_of_life = *locked(&self.last_heartbeat);
         let deadline = last_sign_of_life.unwrap_or_else(Instant::now) + self.heartbeat_interval;
 
         let client = self
@@ -201,10 +200,7 @@ impl BinanceWebSocket {
         }
         self.connected.store(false, Ordering::SeqCst);
         self.state = ConnectionState::Disconnected;
-        *self
-            .last_heartbeat
-            .lock()
-            .expect("heartbeat mutex poisoned") = None;
+        *locked(&self.last_heartbeat) = None;
         self.reconnect_attempts = 0;
     }
 
@@ -254,10 +250,7 @@ impl BinanceWebSocket {
     /// Returns true if the heartbeat is still valid (no timeout),
     /// false if a timeout has occurred.
     pub fn check_heartbeat(&self) -> bool {
-        let last_heartbeat = self
-            .last_heartbeat
-            .lock()
-            .expect("heartbeat mutex poisoned");
+        let last_heartbeat = locked(&self.last_heartbeat);
         if let Some(last) = *last_heartbeat {
             last.elapsed() < self.heartbeat_interval
         } else {
@@ -267,10 +260,7 @@ impl BinanceWebSocket {
 
     /// Update the last heartbeat timestamp to now.
     pub fn update_heartbeat(&self) {
-        *self
-            .last_heartbeat
-            .lock()
-            .expect("heartbeat mutex poisoned") = Some(Instant::now());
+        *locked(&self.last_heartbeat) = Some(Instant::now());
     }
 
     /// Get the current number of reconnect attempts.
@@ -483,14 +473,9 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_gives_up_after_the_attempt_limit() {
-        // A port that was free a moment ago refuses the connection at once.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = crate::test_port::RefusedPort::new();
         let mut ws = BinanceWebSocket::new("key", "secret", true);
-        ws.endpoint_override = Some(format!("ws://127.0.0.1:{port}/ws"));
+        ws.endpoint_override = Some(format!("ws://{}/ws", port.addr()));
         ws.set_max_reconnect_attempts(2);
 
         // Real time (a paused clock jumps ahead while a socket connects):

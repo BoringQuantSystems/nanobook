@@ -9,7 +9,7 @@ pub mod websocket;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use nanobook::Symbol;
@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::Broker;
 use crate::error::BrokerError;
 use crate::parse::parse_f64;
+use crate::sync::locked;
 use crate::types::*;
 pub use audit::{
     check_audit_log_for_sequence, log_idempotency_rejection, log_order_failed, log_order_intent,
@@ -296,42 +297,27 @@ impl BinanceBroker {
 
     /// Last account poll timestamp, exposed for fallback tests and diagnostics.
     pub fn last_account_poll(&self) -> Option<SystemTime> {
-        *self
-            .last_account_poll
-            .lock()
-            .expect("Binance account poll mutex poisoned")
+        *locked(&self.last_account_poll)
     }
 
     /// Last open-orders poll timestamp, exposed for fallback tests and diagnostics.
     pub fn last_orders_poll(&self) -> Option<SystemTime> {
-        *self
-            .last_orders_poll
-            .lock()
-            .expect("Binance order poll mutex poisoned")
+        *locked(&self.last_orders_poll)
     }
 
     /// Set the account poll timestamp for deterministic interval tests.
     pub fn set_last_account_poll(&self, timestamp: Option<SystemTime>) {
-        *self
-            .last_account_poll
-            .lock()
-            .expect("Binance account poll mutex poisoned") = timestamp;
+        *locked(&self.last_account_poll) = timestamp;
     }
 
     /// Set the orders poll timestamp for deterministic interval tests.
     pub fn set_last_orders_poll(&self, timestamp: Option<SystemTime>) {
-        *self
-            .last_orders_poll
-            .lock()
-            .expect("Binance order poll mutex poisoned") = timestamp;
+        *locked(&self.last_orders_poll) = timestamp;
     }
 
     /// Snapshot of positions derived from the most recent REST account poll.
     pub fn cached_positions(&self) -> Vec<Position> {
-        self.position_cache
-            .lock()
-            .expect("Binance position cache mutex poisoned")
-            .clone()
+        locked(&self.position_cache).clone()
     }
 
     /// Convert a nanobook Symbol to a Binance trading pair string.
@@ -347,9 +333,7 @@ impl BinanceBroker {
 
     fn note_pair(&self, id: OrderId, pair: &str) {
         // The map stays usable after a panic in another thread.
-        self.pairs_by_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.pairs_by_id)
             .entry(id)
             .or_default()
             .insert(pair.to_string());
@@ -362,10 +346,7 @@ impl BinanceBroker {
     /// order. An id that was seen in one pair counts as an order of that pair;
     /// [`cancel_order_in`](Self::cancel_order_in) is for ids from elsewhere.
     fn pair_of(&self, id: OrderId) -> Result<String, BrokerError> {
-        let mut pairs = self
-            .pairs_by_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut pairs = locked(&self.pairs_by_id)
             .get(&id)
             .cloned()
             .unwrap_or_default();
@@ -440,9 +421,8 @@ impl BinanceBroker {
         require_whole_fill(status, &response.executed_qty)?;
         self.note_pair(id, &response.symbol);
         let symbol = self.base_symbol_of(&response.symbol);
-        // The cached order can be one of another pair with the same id.
-        if symbol.is_some() && self.get_cached_order(id).map(|order| order.symbol) == symbol {
-            self.update_cached_order_status(id, status);
+        if let Some(symbol) = symbol {
+            locked(&self.order_cache).set_status(id, symbol, status);
         }
         Ok(BrokerOrderStatus {
             id,
@@ -497,10 +477,7 @@ impl BinanceBroker {
         client_order_id: Option<String>,
         submitted_at: OffsetDateTime,
     ) {
-        let mut cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let mut cache = locked(&self.order_cache);
         cache.insert(
             order_id,
             CachedOrder {
@@ -516,28 +493,19 @@ impl BinanceBroker {
     }
 
     pub fn update_cached_order_status(&self, order_id: OrderId, status: OrderState) {
-        let mut cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let mut cache = locked(&self.order_cache);
         if let Some(order) = cache.orders.get_mut(&order_id) {
             order.status = status;
         }
     }
 
     pub fn get_cached_order(&self, order_id: OrderId) -> Option<CachedOrder> {
-        let cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let cache = locked(&self.order_cache);
         cache.orders.get(&order_id).cloned()
     }
 
     pub fn clear_cache(&self) {
-        let mut cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let mut cache = locked(&self.order_cache);
         *cache = BinanceOrderCache::new();
     }
 
@@ -550,10 +518,7 @@ impl BinanceBroker {
 
         let info = self.require_client()?.account_info()?;
         self.update_state_from_account_info(&info)?;
-        *self
-            .last_account_poll
-            .lock()
-            .expect("Binance account poll mutex poisoned") = Some(SystemTime::now());
+        *locked(&self.last_account_poll) = Some(SystemTime::now());
         Ok(())
     }
 
@@ -567,10 +532,7 @@ impl BinanceBroker {
 
         let open_orders = self.require_client()?.open_orders()?;
         self.update_order_cache_from_open_orders(&open_orders)?;
-        *self
-            .last_orders_poll
-            .lock()
-            .expect("Binance order poll mutex poisoned") = Some(SystemTime::now());
+        *locked(&self.last_orders_poll) = Some(SystemTime::now());
         Ok(())
     }
 
@@ -583,10 +545,7 @@ impl BinanceBroker {
         info: &types::AccountInfo,
     ) -> Result<(), BrokerError> {
         let positions = positions_from_balances(info)?;
-        *self
-            .position_cache
-            .lock()
-            .expect("Binance position cache mutex poisoned") = positions;
+        *locked(&self.position_cache) = positions;
         Ok(())
     }
 
@@ -636,10 +595,7 @@ impl BinanceBroker {
                 )));
             }
         }
-        self.order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned")
-            .replace_with(snapshot);
+        locked(&self.order_cache).replace_with(snapshot);
         Ok(())
     }
 
@@ -652,19 +608,13 @@ impl BinanceBroker {
                 self.sent_ids().insert(client_order_id.clone());
             }
         }
-        let mut cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let mut cache = locked(&self.order_cache);
         *cache = loaded;
         Ok(())
     }
 
     pub fn save_cache_to_disk(&self, path: &Path) -> Result<(), BrokerError> {
-        let cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let cache = locked(&self.order_cache);
         cache.save_to_disk(path)
     }
 
@@ -687,9 +637,7 @@ impl BinanceBroker {
 
     /// The set stays usable after a panic in another thread.
     fn sent_ids(&self) -> MutexGuard<'_, HashSet<String>> {
-        self.sent_client_order_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        locked(&self.sent_client_order_ids)
     }
 
     /// Check if a client order ID already exists in the order cache.
@@ -700,10 +648,7 @@ impl BinanceBroker {
         if self.sent_ids().contains(client_order_id) {
             return true;
         }
-        let cache = self
-            .order_cache
-            .lock()
-            .expect("Binance order cache mutex poisoned");
+        let cache = locked(&self.order_cache);
         cache
             .all()
             .any(|(_, order)| order.client_order_id.as_deref() == Some(client_order_id))
@@ -740,10 +685,7 @@ impl BinanceBroker {
 
         // Get cached orders as a cloned vector
         let cached_orders: Vec<(OrderId, CachedOrder)> = {
-            let cache = self
-                .order_cache
-                .lock()
-                .expect("Binance order cache mutex poisoned");
+            let cache = locked(&self.order_cache);
             cache.all().map(|(id, order)| (id, order.clone())).collect()
         };
 
@@ -777,10 +719,11 @@ impl BinanceBroker {
                     .order_status(&self.to_binance_symbol(&cached_order.symbol), order_id.0)
                     .is_ok_and(|order| {
                         let status = order_state_from_binance(&order.status);
-                        self.order_cache
-                            .lock()
-                            .expect("Binance order cache mutex poisoned")
-                            .set_status(*order_id, cached_order.symbol, status);
+                        locked(&self.order_cache).set_status(
+                            *order_id,
+                            cached_order.symbol,
+                            status,
+                        );
                         client::is_final(&order.status)
                     })
             };
@@ -850,10 +793,7 @@ impl BinanceBroker {
 
         // Two threads with one sequence number: the second must see the intent
         // that the first one writes below.
-        let sequence_check = self
-            .sequence_check
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let sequence_check = locked(&self.sequence_check);
 
         // Check for duplicate in audit log if enabled
         if let (Some(audit_path), Some(seq)) = (&self.audit_log_path, sequence_number)
@@ -938,7 +878,7 @@ impl BinanceBroker {
 
 impl Broker for BinanceBroker {
     fn connect(&mut self) -> Result<(), BrokerError> {
-        let client = BinanceClient::new(&self.api_key, &self.secret_key, self.testnet);
+        let client = BinanceClient::new(&self.api_key, &self.secret_key, self.testnet)?;
         client.ping()?;
         self.client = Some(client);
         Ok(())
@@ -1023,6 +963,7 @@ impl Broker for BinanceBroker {
             return Err(BrokerError::DuplicateOrder { client_order_id });
         }
 
+        let sent_at = client::current_timestamp_ms()?;
         let sent = client.submit_order(
             &binance_sym,
             side,
@@ -1041,10 +982,15 @@ impl Broker for BinanceBroker {
         }
         let resp = match sent {
             // Ask for the order. "Not found" is no proof: it can still arrive.
+            // Binance accepts an id again after its order ended, so an older
+            // order is no proof either. Its clock is at most one second behind
+            // ours: it refuses a request from further in the future.
             Err(BrokerError::OrderUnconfirmed { reason, .. }) => {
                 match client.order_by_client_id(&binance_sym, &client_order_id) {
-                    Ok(Some(found)) => found,
-                    Ok(None) | Err(_) => {
+                    Ok(Some(found)) if found.time.is_some_and(|time| time + 1_000 >= sent_at) => {
+                        found
+                    }
+                    Ok(_) | Err(_) => {
                         return Err(BrokerError::OrderUnconfirmed {
                             order_id: None,
                             filled_quantity: 0,
@@ -1601,7 +1547,10 @@ mod tests {
 
     #[test]
     fn an_order_without_an_answer_is_looked_up_not_failed() {
-        let (url, seen) = serve_with(vec![(0, String::new()), (200, order_json(5, "NEW", "0"))]);
+        let created = client::current_timestamp_ms().unwrap();
+        let found = order_json(5, "NEW", "0")
+            .replace(r#""status""#, &format!(r#""time":{created},"status""#));
+        let (url, seen) = serve_with(vec![(0, String::new()), (200, found)]);
         let broker = connected_to(&url);
 
         assert_eq!(broker.submit_order(&buy_one("cid")).unwrap(), OrderId(5));
@@ -1609,6 +1558,40 @@ mod tests {
         let requests = seen.lock().unwrap();
         assert!(requests[0].starts_with("POST /api/v3/order "));
         assert!(requests[1].starts_with("GET /api/v3/order?symbol=BTCUSDT&origClientOrderId=cid&"));
+    }
+
+    /// Binance accepts a client order id again after its order ended. The answer
+    /// to a lookup can then be the earlier order.
+    #[test]
+    fn an_older_order_does_not_confirm_a_new_one() {
+        let without_time = order_json(5, "FILLED", "2.0");
+        let old = without_time.replace(r#""status""#, r#""time":1700000000000,"status""#);
+        for found in [old, without_time] {
+            let (url, _) = serve_with(vec![(0, String::new()), (200, found.clone())]);
+            let broker = connected_to(&url);
+            let error = broker.submit_order(&buy_one("cid")).unwrap_err();
+            assert!(
+                matches!(error, BrokerError::OrderUnconfirmed { order_id: None, .. }),
+                "{found}: {error:?}"
+            );
+            assert!(broker.get_cached_order(OrderId(5)).is_none());
+        }
+    }
+
+    /// A poll that does not list an order keeps it on record until its end is
+    /// known. A lookup that names the end is enough.
+    #[test]
+    fn a_lookup_settles_an_order_that_a_poll_no_longer_listed() {
+        let (url, _) = serve_with(vec![
+            (200, order_json(3, "FILLED", "2.0")),
+            (200, open_orders_json(&[])),
+            (503, String::new()),
+        ]);
+        let mut broker = connected_to(&url);
+        cache(&broker, 3, OrderState::Submitted);
+        broker.update_order_cache_from_open_orders(&[]).unwrap();
+        broker.find_order(&Symbol::new("BTC"), "cid").unwrap();
+        assert_eq!(broker.reconcile_state().unwrap().discrepancies, []);
     }
 
     #[test]
@@ -1671,10 +1654,8 @@ mod tests {
 
     #[test]
     fn an_order_that_never_left_is_a_connection_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        drop(listener);
-        let error = connected_to(&url)
+        let port = crate::test_port::RefusedPort::new();
+        let error = connected_to(&format!("http://{}", port.addr()))
             .submit_order(&buy_one("cid"))
             .unwrap_err();
         assert!(matches!(error, BrokerError::Connection(_)), "{error:?}");

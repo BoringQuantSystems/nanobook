@@ -411,7 +411,8 @@ pub(super) fn wait_for_end(
 
     loop {
         if tracker.end().is_some() {
-            settle(wire, tracker, order_id)?;
+            let cancelled_at = cancel.map(|(first, _)| first);
+            settle(wire, tracker, order_id, cancelled_at)?;
             if let Some(end) = tracker.end() {
                 return finish(tracker, end, order_id);
             }
@@ -493,17 +494,22 @@ fn request_cancel(wire: &mut impl OrderWire, order_id: i32) {
     }
 }
 
-/// Collect the fills and commissions that follow the final report.
+/// Collect the fills and commissions that follow the final report. The time to
+/// wait for a status after a cancel counts from the first cancel request.
 fn settle(
     wire: &mut impl OrderWire,
     tracker: &mut OrderTracker,
     order_id: i32,
+    cancelled_at: Option<Duration>,
 ) -> Result<(), BrokerError> {
     let start = wire.elapsed();
     loop {
-        let bare = tracker.is_cancelled_without_status();
-        let wait = if bare { CANCEL_CONFIRM } else { SETTLE };
-        if wire.elapsed() >= start + wait {
+        let deadline = if tracker.is_cancelled_without_status() {
+            cancelled_at.unwrap_or(start) + CANCEL_CONFIRM
+        } else {
+            start + SETTLE
+        };
+        if wire.elapsed() >= deadline {
             break;
         }
         let done = match tracker.end() {
@@ -825,6 +831,14 @@ mod tests {
         let mut s = script(vec![(100, notice(202, "Order Canceled - reason:"))]);
         assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
         assert!(s.now >= at(100) + CANCEL_CONFIRM);
+    }
+
+    #[test]
+    fn a_late_cancel_notice_does_not_restart_the_wait() {
+        let mut s = script(vec![(100, status("Submitted", 0.0, 0.0))])
+            .on_cancel(vec![(9_900, notice(202, "Order Canceled"))]);
+        assert_eq!(unconfirmed(s.run(100.0, 1_000)), 0);
+        assert!(s.now <= s.cancels[0] + CANCEL_CONFIRM + TICK);
     }
 
     #[test]

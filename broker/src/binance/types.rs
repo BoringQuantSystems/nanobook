@@ -95,6 +95,9 @@ pub struct OrderResponse {
     pub orig_qty: String,
     #[serde(default)]
     pub client_order_id: String,
+    /// When Binance created the order, in milliseconds. Only a lookup has it.
+    #[serde(default)]
+    pub time: Option<u64>,
 }
 
 /// Binance ticker response.

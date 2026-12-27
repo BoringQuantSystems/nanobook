@@ -216,7 +216,11 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
 
     // In cron mode, check idempotency before connecting
     if opts.cron_mode {
-        refuse_completed_window(&mut AuditLog::open(&config.audit_path())?, target)?;
+        refuse_completed_window(
+            &mut AuditLog::open(&config.audit_path())?,
+            target,
+            &config.account.id,
+        )?;
     }
 
     // 1. Connect to IBKR
@@ -243,13 +247,13 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
     )
 }
 
-/// Stop when the audit log shows that this window was completed, also when an
+/// Stop when the audit log shows that this account completed the window, also when an
 /// older version with another window id completed it.
-fn refuse_completed_window(audit: &mut AuditLog, target: &TargetSpec) -> Result<()> {
+fn refuse_completed_window(audit: &mut AuditLog, target: &TargetSpec, account: &str) -> Result<()> {
     let window_id = target.window_id();
-    let mut completed = audit.check_window_already_complete(&window_id)?;
+    let mut completed = audit.window_completed_for(&window_id, Some(account))?;
     if completed.is_none() {
-        completed = audit.check_window_already_complete(&target.legacy_window_id())?;
+        completed = audit.window_completed_for(&target.legacy_window_id(), Some(account))?;
     }
     let Some(sequence_number) = completed else {
         return Ok(());
@@ -300,7 +304,11 @@ pub fn run_with_client(
     if opts.cron_mode {
         let audit_path = resolve_audit_path(config, workdir);
         if audit_path.exists() {
-            refuse_completed_window(&mut AuditLog::open_in(&audit_path, workdir)?, target)?;
+            refuse_completed_window(
+                &mut AuditLog::open_in(&audit_path, workdir)?,
+                target,
+                &config.account.id,
+            )?;
         }
     }
 
@@ -1331,6 +1339,7 @@ pub fn execute_order_with_write_ahead(
                 audit::log_order_submitted(audit, order, result.order_id)?;
                 return Ok(result);
             }
+            Err(BrokerError::Stopped) => break None,
             Err(error) => error,
         };
         if !was_not_sent(&error) || attempt == MAX_ATTEMPTS {

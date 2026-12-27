@@ -34,8 +34,8 @@
 //! ```
 
 use crate::audit::{
-    AuditLog, OPEN_ORDERS_CHECKED_EVENT, ORDER_SENDING_EVENT, log_kill_completed_with_summary,
-    log_kill_requested, open_orders_check_settles,
+    AuditLog, EventAccounts, OPEN_ORDERS_CHECKED_EVENT, ORDER_SENDING_EVENT,
+    log_kill_completed_with_summary, log_kill_requested, open_orders_check_settles, same_account,
 };
 use crate::broker::may_still_fill;
 use crate::config::Config;
@@ -109,7 +109,7 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
         submitted: bool,
     }
     let mut run = 0_usize;
-    let mut account: Option<String> = None;
+    let mut accounts = EventAccounts::default();
     let mut logged: Vec<Logged> = Vec::new();
 
     for (index, line) in contents.lines().enumerate() {
@@ -124,26 +124,26 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
             ))
         })?;
         let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::to_string);
+        let name = event.get("event").and_then(Value::as_str).unwrap_or("");
+        let owner = accounts.owner_of(name, &event);
+        let is_own = |entry: &Logged| same_account(entry.account.as_deref(), owner.as_deref());
         // The order that an answer belongs to. An answer without a client order
         // id belongs to the last order of the same run without one: a run sends
         // one order at a time.
         let answered = |logged: &[Logged]| match text("client_order_id") {
             Some(id) => logged
                 .iter()
-                .rposition(|entry| entry.client_order_id.as_ref() == Some(&id)),
+                .rposition(|entry| is_own(entry) && entry.client_order_id.as_ref() == Some(&id)),
             None => logged
                 .iter()
-                .rposition(|entry| entry.run == run && !entry.submitted),
+                .rposition(|entry| is_own(entry) && entry.run == run && !entry.submitted),
         };
-        match event.get("event").and_then(Value::as_str).unwrap_or("") {
-            "run_started" => {
-                run += 1;
-                account = text("account");
-            }
+        match name {
+            "run_started" => run += 1,
             "order_intent" | ORDER_SENDING_EVENT => logged.push(Logged {
                 order: dangling_order_from(&event)?,
                 run,
-                account: account.clone(),
+                account: owner.clone(),
                 client_order_id: text("client_order_id"),
                 submitted: false,
             }),
@@ -162,7 +162,7 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                     None => logged.push(Logged {
                         order,
                         run,
-                        account: account.clone(),
+                        account: owner.clone(),
                         client_order_id: text("client_order_id"),
                         submitted: true,
                     }),
@@ -175,7 +175,9 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                 let filled = match text("client_order_id") {
                     Some(_) => answered(&logged),
                     None => logged.iter().rposition(|entry| {
-                        entry.submitted && i64::from(entry.order.ibkr_id) == ibkr_id
+                        is_own(entry)
+                            && entry.submitted
+                            && i64::from(entry.order.ibkr_id) == ibkr_id
                     }),
                 };
                 if let Some(index) = filled {
@@ -1552,6 +1554,42 @@ timeout_secs = {timeout_secs}
         let other = check(r#""account":"U2","count":0,"symbols":[]"#);
         assert_eq!(other, ["A", "B", "C"]);
         assert_eq!(check(r#""count":0"#), ["A", "B", "C"]);
+    }
+
+    /// The client order id does not contain the account, and two accounts can
+    /// have the same broker order id.
+    #[test]
+    fn an_answer_for_one_account_never_settles_the_order_of_another() {
+        let run = |account: &str, id: i32| {
+            format!(
+                r#"{{"event":"run_started","ts":"2024-01-01T00:00:00Z","account":"{account}"}}
+{{"event":"order_sending","ts":"2024-01-01T00:00:00Z","symbol":"A","client_order_id":"x"}}
+{{"event":"order_submitted","ts":"2024-01-01T00:00:00Z","symbol":"A","ibkr_id":{id}}}
+"#
+            )
+        };
+        let next_run = r#"{"event":"run_started","ts":"2024-01-02T00:00:00Z","account":"U1"}
+{"event":"open_orders_checked","ts":"2024-01-02T00:00:00Z","account":"U1","count":0,"symbols":[]}"#;
+        for (settled, ids) in [
+            (
+                r#""event":"order_filled","client_order_id":"x","ibkr_id":10"#,
+                (10, 20),
+            ),
+            (r#""event":"order_failed","client_order_id":"x""#, (10, 20)),
+            (r#""event":"order_filled","ibkr_id":10"#, (10, 10)),
+        ] {
+            let log = format!(
+                r#"{}{}{{{settled},"ts":"2024-01-01T00:00:00Z","account":"U1"}}
+{next_run}"#,
+                run("U1", ids.0),
+                run("U2", ids.1),
+            );
+            let file = NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), log).unwrap();
+            let dangling = verify_no_dangling_orders(file.path()).unwrap();
+            assert_eq!(dangling.len(), 1, "{settled}: {dangling:?}");
+            assert_eq!(dangling[0].ibkr_id, ids.1);
+        }
     }
 
     /// The next run can stop before it reads the broker's open orders.

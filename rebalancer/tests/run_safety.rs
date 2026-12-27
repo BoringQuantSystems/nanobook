@@ -10,7 +10,9 @@ use nanobook_broker::error::BrokerError;
 use nanobook_broker::ibkr::orders::{OrderOutcome, OrderResult};
 use nanobook_broker::types::{Account, BrokerOrderStatus, OrderId, OrderState, Position, Quote};
 use nanobook_broker::{BrokerSide, ClientOrderId};
-use nanobook_rebalancer::audit::{AuditLog, log_cron_completed, parse_audit_events};
+use nanobook_rebalancer::audit::{
+    AuditLog, log_cron_completed, log_order_filled, log_run_started, parse_audit_events,
+};
 use nanobook_rebalancer::broker::{BrokerGateway, BrokerResult};
 use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::diff::{Action, RebalanceOrder};
@@ -18,6 +20,7 @@ use nanobook_rebalancer::error::{Error, Result};
 use nanobook_rebalancer::execution::{
     RunOptions, ShutdownFlag, execute_order_with_write_ahead, run_with_client,
 };
+use nanobook_rebalancer::kill::verify_no_dangling_orders;
 use nanobook_rebalancer::target::TargetSpec;
 
 type Answer = std::result::Result<OrderOutcome, BrokerError>;
@@ -624,6 +627,28 @@ fn a_window_that_an_older_version_completed_does_not_run_again() {
     assert!(sim.sent().is_empty());
 }
 
+/// Two accounts can follow one target and share one audit log.
+#[test]
+fn a_window_that_another_account_completed_still_runs() {
+    let mut run = Run::new();
+    run.opts.cron_mode = true;
+    let window = TargetSpec::from_json(&target(BUY_A)).unwrap().window_id();
+    let mut log = AuditLog::open_in(&run.config().audit_path(), run.dir.path()).unwrap();
+    log_run_started(&mut log, "target.json", "another account").unwrap();
+    log_cron_completed(&mut log, 5, &window, 1, 1, 0).unwrap();
+    drop(log);
+
+    let sim = Sim::new();
+    run.go(&sim, &target(BUY_A)).unwrap();
+    assert_eq!(sim.sent().len(), 1);
+
+    let again = run.go(&Sim::new(), &target(BUY_A));
+    assert!(
+        matches!(again, Err(Error::IdempotencyRejection { .. })),
+        "{again:?}"
+    );
+}
+
 /// The request can come after the loop looked and before the order goes out.
 #[test]
 fn an_order_is_not_sent_after_a_shutdown_request() {
@@ -662,4 +687,50 @@ fn an_order_is_not_sent_after_a_shutdown_request() {
     let result = send(&mut log, &sim, &|| !sim.sent().is_empty());
     assert!(matches!(result, Err(Error::Aborted(_))), "{result:?}");
     assert_eq!(sim.sent().len(), 1);
+
+    // Also not when the broker layer sees the request first.
+    let sim = Sim::new();
+    sim.answers
+        .borrow_mut()
+        .push_back(Err(BrokerError::Stopped));
+    let result = send(&mut log, &sim, &|| false);
+    assert!(matches!(result, Err(Error::Aborted(_))), "{result:?}");
+    assert_eq!(run.events().last().unwrap(), "order_failed");
+}
+
+/// The records of two runs can alternate in one log.
+#[test]
+fn every_record_names_the_account_of_its_run() {
+    let run = Run::new();
+    let path = run.config().audit_path();
+    let open = |account: &str| {
+        let mut log = AuditLog::open_in(&path, run.dir.path()).unwrap();
+        log_run_started(&mut log, "target.json", account).unwrap();
+        log
+    };
+    let (mut first, mut second) = (open("U1"), open("U2"));
+    let order = |id: i32, symbol: &str| OrderResult {
+        symbol: Symbol::new(symbol),
+        order_id: id,
+        filled_shares: 10,
+        avg_fill_price: 100.0,
+        commission: 0.0,
+        status: OrderOutcome::Filled,
+    };
+    let sent = |id: i32| serde_json::json!({"symbol": "A", "ibkr_id": id});
+    first.log("order_submitted", sent(7)).unwrap();
+    second.log("order_submitted", sent(7)).unwrap();
+    log_order_filled(&mut first, &order(7, "A")).unwrap();
+
+    let events = parse_audit_events(&path).unwrap();
+    let accounts: Vec<&str> = events
+        .iter()
+        .map(|event| event.data["account"].as_str().unwrap())
+        .collect();
+    assert_eq!(accounts, ["U1", "U2", "U1", "U2", "U1"]);
+    // The fill of U1 leaves the order of U2 open.
+    let open_orders = verify_no_dangling_orders(&path).unwrap();
+    assert_eq!(open_orders.len(), 1, "{open_orders:?}");
+    log_order_filled(&mut second, &order(7, "A")).unwrap();
+    assert!(verify_no_dangling_orders(&path).unwrap().is_empty());
 }

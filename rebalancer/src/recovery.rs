@@ -491,10 +491,8 @@ fn reconcile_orders(
         .ok_or_else(|| Error::Recovery("Invalid audit log path".to_string()))?;
     let mut audit = AuditLog::open_in(audit_log_path, workdir)?;
     let mut next_sequence = crate::audit::max_checkpoint_sequence(audit_log_path)? + 1;
-    let mut append = |checkpoint: Checkpoint, mut data: serde_json::Value| -> Result<()> {
-        if let Some(account) = account {
-            data["account"] = account.into();
-        }
+    audit.account = account.map(str::to_string);
+    let mut append = |checkpoint: Checkpoint, data: serde_json::Value| -> Result<()> {
         audit.log_checkpoint(checkpoint, next_sequence, data)?;
         next_sequence += 1;
         Ok(())
@@ -505,6 +503,13 @@ fn reconcile_orders(
     for order in incomplete {
         let symbol = order.symbol.as_str();
         let id = order.client_order_id.as_deref().unwrap_or_default();
+        let same_id = |other: &&RecoveredOrder| other.client_order_id.as_deref() == Some(id);
+        if recovered_state.orders.iter().filter(same_id).count() > 1 {
+            unclear.push(format!(
+                "{symbol}: two orders have the id {id}, so an answer of the broker can mean either"
+            ));
+            continue;
+        }
         let found = retry_query(&mut std::thread::sleep, || {
             broker.find_order(&order.symbol, id)
         });
@@ -788,6 +793,13 @@ impl EarlierOrders {
         self.orders.extend(open);
     }
 
+    /// A position counts only for the order that was sent after it was read.
+    fn forget_settled_positions(&mut self) {
+        let orders = &self.orders;
+        self.positions
+            .retain(|position| orders.iter().any(|order| order.symbol == position.symbol));
+    }
+
     fn merge_into(self, state: &mut RecoveredState) {
         self.orders.iter().for_each(|order| {
             state.positions.retain(|p| p.symbol != order.symbol);
@@ -834,31 +846,23 @@ fn reconstruct_state_for(
     account: Option<&str>,
 ) -> Result<(RecoveredState, RecoveryAction)> {
     let events = crate::audit::parse_audit_events(audit_log_path)?;
-    let account_of = |event: &crate::audit::AuditEvent| {
-        let account = event.data.get("account").and_then(|a| a.as_str());
-        account.map(str::to_string)
-    };
     let is_start = |event: &crate::audit::AuditEvent| {
         Checkpoint::from_event_name(&event.event) == Some(Checkpoint::RunStarted)
     };
     let account = account.map(str::to_string).or_else(|| {
         let start = events.iter().rev().find(|event| is_start(event));
-        start.and_then(account_of)
+        start.and_then(|event| event.data["account"].as_str().map(str::to_string))
     });
 
-    let mut run_account = None;
+    let mut accounts = crate::audit::EventAccounts::default();
     let mut earlier = EarlierOrders::default();
     let mut state = RecoveredState::new();
     #[cfg_attr(not(feature = "write_ahead_logging"), allow(unused_mut))]
     let mut open_cancels = std::collections::HashSet::<u64>::new();
 
     for event in events {
-        if is_start(&event) {
-            run_account = account_of(&event);
-        }
-        // A log without accounts belongs to every account.
-        let owner = account_of(&event).or_else(|| run_account.clone());
-        if owner.is_some() && account.is_some() && owner != account {
+        let owner = accounts.owner_of(&event.event, &event.data);
+        if !crate::audit::same_account(owner.as_deref(), account.as_deref()) {
             continue;
         }
         if event.event == crate::audit::OPEN_ORDERS_CHECKED_EVENT {
@@ -877,6 +881,7 @@ fn reconstruct_state_for(
                     order.symbol.as_str(),
                 )
             });
+            earlier.forget_settled_positions();
         }
         let text = |key: &str| event.data.get(key).and_then(|value| value.as_str());
 

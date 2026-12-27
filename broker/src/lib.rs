@@ -10,6 +10,9 @@
 
 pub mod error;
 pub mod mock;
+mod sync;
+#[cfg(all(test, feature = "binance"))]
+mod test_port;
 pub mod types;
 
 /// Shared parsing helpers for broker REST responses. Compiled only

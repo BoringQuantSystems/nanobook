@@ -84,6 +84,10 @@ pub enum BrokerError {
         reason: String,
     },
 
+    /// The caller asked to stop before the order went out. It was not sent.
+    #[error("stopped before the order was sent")]
+    Stopped,
+
     #[error("duplicate order with client_order_id: {client_order_id}")]
     DuplicateOrder { client_order_id: String },
 

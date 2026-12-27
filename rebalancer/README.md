@@ -123,8 +123,10 @@ the IB Gateway paper-trading account.
 A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
 when the end of an order is unknown.
 
-`rebalancer kill` exits 3 when no rebalancer runs, the process does not exit in time,
-or an order is open or has no known end.
+`rebalancer kill` exits 3 when the process does not exit in time, or an order is open or
+has no known end. When no rebalancer runs, the default build also exits 3. A build with
+`guaranteed_kill_switch` then still cancels the open orders at the broker, and exits 0 when
+none is left.
 
 ## PID file
 

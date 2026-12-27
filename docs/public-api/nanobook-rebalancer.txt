@@ -662,6 +662,8 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::pid_file::Pid
 pub struct nanobook_rebalancer::pid_file::RunLock
 impl core::fmt::Debug for nanobook_rebalancer::pid_file::RunLock
 pub fn nanobook_rebalancer::pid_file::RunLock::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for nanobook_rebalancer::pid_file::RunLock
+pub fn nanobook_rebalancer::pid_file::RunLock::drop(&mut self)
 impl core::marker::Freeze for nanobook_rebalancer::pid_file::RunLock
 impl core::marker::Send for nanobook_rebalancer::pid_file::RunLock
 impl core::marker::Sync for nanobook_rebalancer::pid_file::RunLock

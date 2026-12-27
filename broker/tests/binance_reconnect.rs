@@ -1,12 +1,8 @@
 #![cfg(feature = "binance")]
 
-#[path = "../src/binance/websocket.rs"]
-#[allow(dead_code)]
-mod websocket;
-
+use nanobook_broker::binance::websocket::{BinanceWebSocket, ConnectionState};
 use std::time::Duration;
 use tokio::time::sleep;
-use websocket::{BinanceWebSocket, ConnectionState};
 
 #[tokio::test]
 async fn test_heartbeat_timeout_detection() {

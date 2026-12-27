@@ -79,6 +79,12 @@ prices with two decimals.
   names them.
 - `find_order` mixed the fills of two finished orders with the same client order id. That
   is now an error.
+- An order could still go out when the stop request came while the call waited for the
+  connection. It now returns the new error `Stopped`, and nothing is sent.
+- A cancel notice that came late could double the wait for the end of the order to 20
+  seconds. The 10 seconds now count from the first cancel request.
+- `IbkrClient::restricted_to` kept the orders of the earlier account within reach. It now
+  closes the connection when the account changes after an order was sent.
 - Orders without a quantity, or with a price of zero or less, went to the broker. Both
   adapters now refuse them.
 
@@ -87,6 +93,7 @@ prices with two decimals.
 - After an unclear answer (timeout, server error, codes -1006 and -1007) an order counted
   as failed, so a caller could send it again. The adapter now looks it up, and returns
   `OrderUnconfirmed` when the exchange cannot tell.
+  An older order with the same client order id does not count as the answer.
 - `open_orders` was always empty and `cancel_order` was always refused. Both work now, and
   open orders are read from the endpoint that has them.
 - Numbers that could not be read became 0. They are now errors. So is the end of an order
@@ -96,6 +103,7 @@ prices with two decimals.
   `reconcile_state` checks both orders.
 - `reconcile_state` did not check an order that a poll of the open orders no longer
   listed. It now asks Binance how that order ended.
+  An end that `find_order` or `order_status` found settles such an order too.
 - An order that Binance refused as a duplicate gave its sequence number free, so the next
   attempt could go out with a new id. The number now stays taken.
 - After a restart, `cancel_order` could cancel the order of another pair with the same id,
@@ -106,6 +114,9 @@ prices with two decimals.
 - An asset with a name of more than 8 bytes was missing from the positions without a
   notice. It is now an error.
 - The client now refuses an address without encryption (`http://`).
+- A failed setup of the encryption, or a panic in another thread, ended the program. The
+  first is now an error of `connect`. After the second, the adapter keeps what it knows
+  about the orders.
 - The websocket ignored the `testnet` setting and connected to the live stream, its
   reconnect never gave up, and more than 64 attempts overflowed the delay. A closed stream
   looked like success, and a silent one blocked for ever. Both are now errors.
@@ -151,6 +162,13 @@ prices with two decimals.
   the account, although an earlier order had no known end. That is now a manual review.
 - A fill without a usable order id could settle another order in `recover` and `kill`. It
   now settles only the order that it names, or the newest one with that id.
+- When two accounts shared one audit log and one target, the answer for an order of one
+  account could settle the order of the other in `kill`, and `--cron-mode` skipped the
+  window for the second account. Every record in the log now names its account, and each
+  account counts only its own orders and windows.
+- `recover` could compare an order with the position from before an earlier order that was
+  already settled. It also used one answer of the broker for two orders with the same id.
+  That is now a manual review.
 - `recover` ignored an order that it could not read in the log, an order that the log did
   not announce, and a cancel request without an answer when a later one had its answer.
   Each of them now needs a manual review. A position that only the broker has is reported.
@@ -179,8 +197,10 @@ prices with two decimals.
 
 - you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
   new last argument `stop`;
-- you match on `BrokerError`: `OrderRejected` and `OrderUnconfirmed` are new. The rebalancer
-  has the new `Error::OrderUnconfirmed`;
+- you match on `BrokerError`: `OrderRejected`, `OrderUnconfirmed` and `Stopped` are new. The
+  rebalancer has the new `Error::OrderUnconfirmed`;
+- you call `BinanceClient::new`: it returns a `Result`. You build an `OrderResponse` of
+  Binance: it has the new field `time`;
 - you build a `RecoveredState`: it has the new fields `positions_known` and
   `unclear_orders`;
 - you build a `BrokerOrderStatus`: it has the new fields `symbol` and `client_order_id`;

@@ -282,6 +282,44 @@ fn a_stop_request_cancels_the_order() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// The request can come while the call waits for the connection.
+#[test]
+fn an_order_is_not_sent_after_a_stop_request() {
+    let (client, log) = connect(|_, _| {});
+    let error = client
+        .execute_limit_order(aapl(), BrokerSide::Sell, 100, 5_050, None, LONG, &|| true)
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::Stopped), "{error:?}");
+    assert!(!error.order_may_be_live());
+    assert_eq!(count(&log, PLACE), 0);
+}
+
+/// The connection knows the orders of the earlier account.
+#[test]
+fn another_account_needs_a_new_connection_after_an_order() {
+    let order = |client: &IbkrClient| {
+        client.submit_order(&BrokerOrder {
+            symbol: aapl(),
+            side: BrokerSide::Buy,
+            quantity: 100,
+            order_type: BrokerOrderType::Limit(nanobook::Price(5_050)),
+            client_order_id: None,
+        })
+    };
+    let (client, log) = connect(|_, _| {});
+    let client = client.restricted_to("DU2").restricted_to("DU1");
+    order(&client).unwrap();
+    let client = client.restricted_to("DU1");
+    assert!(client.is_reliable(), "the account did not change");
+
+    let client = client.restricted_to("DU2");
+    assert!(!client.is_reliable());
+    assert!(client.order_status(FIRST_ID).is_err());
+    assert!(client.cancel_order(FIRST_ID).is_err());
+    assert!(order(&client).is_err());
+    assert_eq!(count(&log, CANCEL), 0);
+}
+
 #[test]
 fn a_cancel_without_an_answer_is_unconfirmed() {
     let (client, log) = connect(|gw, req| {

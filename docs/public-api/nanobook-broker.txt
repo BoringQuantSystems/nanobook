@@ -35,7 +35,7 @@ impl nanobook_broker::binance::client::BinanceClient
 pub fn nanobook_broker::binance::client::BinanceClient::account_info(&self) -> core::result::Result<nanobook_broker::binance::types::AccountInfo, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::book_ticker(&self, &str) -> core::result::Result<nanobook_broker::binance::types::BookTicker, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::cancel_order(&self, &str, u64) -> core::result::Result<(), nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::binance::client::BinanceClient::new(&str, &str, bool) -> Self
+pub fn nanobook_broker::binance::client::BinanceClient::new(&str, &str, bool) -> core::result::Result<Self, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::binance::types::OrderInfo>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::order_by_client_id(&self, &str, &str) -> core::result::Result<core::option::Option<nanobook_broker::binance::types::OrderResponse>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::order_status(&self, &str, u64) -> core::result::Result<nanobook_broker::binance::types::OrderResponse, nanobook_broker::error::BrokerError>
@@ -168,6 +168,7 @@ pub nanobook_broker::binance::types::OrderResponse::order_id: u64
 pub nanobook_broker::binance::types::OrderResponse::orig_qty: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::status: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::symbol: alloc::string::String
+pub nanobook_broker::binance::types::OrderResponse::time: core::option::Option<u64>
 impl core::fmt::Debug for nanobook_broker::binance::types::OrderResponse
 pub fn nanobook_broker::binance::types::OrderResponse::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'de> serde_core::de::Deserialize<'de> for nanobook_broker::binance::types::OrderResponse
@@ -487,6 +488,7 @@ pub nanobook_broker::error::BrokerError::RateLimit
 pub nanobook_broker::error::BrokerError::ReconnectFailed
 pub nanobook_broker::error::BrokerError::ReconnectFailed::attempts: u32
 pub nanobook_broker::error::BrokerError::ReconnectFailed::reason: alloc::string::String
+pub nanobook_broker::error::BrokerError::Stopped
 pub nanobook_broker::error::BrokerError::ValueOutOfRange
 pub nanobook_broker::error::BrokerError::ValueOutOfRange::field: &'static str
 pub nanobook_broker::error::BrokerError::ValueOutOfRange::value: f64
@@ -1098,6 +1100,7 @@ pub nanobook_broker::BrokerError::RateLimit
 pub nanobook_broker::BrokerError::ReconnectFailed
 pub nanobook_broker::BrokerError::ReconnectFailed::attempts: u32
 pub nanobook_broker::BrokerError::ReconnectFailed::reason: alloc::string::String
+pub nanobook_broker::BrokerError::Stopped
 pub nanobook_broker::BrokerError::ValueOutOfRange
 pub nanobook_broker::BrokerError::ValueOutOfRange::field: &'static str
 pub nanobook_broker::BrokerError::ValueOutOfRange::value: f64

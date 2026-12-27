@@ -182,6 +182,32 @@ pub fn parse_audit_events_from_str(contents: &str) -> Result<Vec<AuditEvent>> {
     Ok(events)
 }
 
+/// Tells which account each event of a log belongs to.
+///
+/// An event names its account. In a log of an older version only the start of a
+/// run does, and the events after it belong to the same account.
+#[derive(Default)]
+pub(crate) struct EventAccounts {
+    run: Option<String>,
+}
+
+impl EventAccounts {
+    /// Account of the next event. Call this for every event, in order.
+    pub(crate) fn owner_of(&mut self, event: &str, data: &serde_json::Value) -> Option<String> {
+        let named = data["account"].as_str().map(str::to_string);
+        if event == Checkpoint::RunStarted.as_event_name() {
+            self.run.clone_from(&named);
+        }
+        named.or_else(|| self.run.clone())
+    }
+}
+
+/// True unless both accounts are known and different. What names no account can
+/// belong to every account.
+pub(crate) fn same_account(one: Option<&str>, other: Option<&str>) -> bool {
+    one.zip(other).is_none_or(|(one, other)| one == other)
+}
+
 /// True for an empty file and for a file whose last line is complete.
 fn ends_with_newline(path: &Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
@@ -477,6 +503,8 @@ pub struct AuditLog {
     path: PathBuf,
     writer: BufWriter<std::fs::File>,
     clock_skew_detector: ClockSkewDetector,
+    /// The account that each new event belongs to.
+    pub(crate) account: Option<String>,
 }
 
 impl AuditLog {
@@ -553,6 +581,7 @@ impl AuditLog {
             path: path.to_path_buf(),
             writer: BufWriter::new(file),
             clock_skew_detector: detector,
+            account: None,
         })
     }
 
@@ -568,6 +597,19 @@ impl AuditLog {
         sequence_number: Option<u64>,
         window_id: Option<String>,
         data: serde_json::Value,
+    ) -> Result<()> {
+        self.append(event, None, sequence_number, window_id, data)
+    }
+
+    /// Write one line. After a run started, each line names the account of the
+    /// run: two accounts can share a log, and their orders can have equal ids.
+    fn append(
+        &mut self,
+        event: &'static str,
+        checkpoint: Option<String>,
+        sequence_number: Option<u64>,
+        window_id: Option<String>,
+        mut data: serde_json::Value,
     ) -> Result<()> {
         let ts = OffsetDateTime::now_utc();
 
@@ -589,12 +631,17 @@ impl AuditLog {
             }
         }
 
+        if let (Some(account), Some(fields)) = (&self.account, data.as_object_mut()) {
+            fields
+                .entry("account")
+                .or_insert_with(|| account.as_str().into());
+        }
         let entry = AuditEvent {
             event: event.to_string(),
             ts,
             sequence_number,
             window_id,
-            checkpoint: None,
+            checkpoint,
             data,
         };
         let json = serde_json::to_string(&entry)
@@ -624,38 +671,13 @@ impl AuditLog {
         sequence_number: u64,
         data: serde_json::Value,
     ) -> Result<()> {
-        let ts = OffsetDateTime::now_utc();
-
-        // Check for clock skew before logging
-        match self.clock_skew_detector.check(ts) {
-            SkewResult::Ok => {}
-            SkewResult::BackwardJump { duration } => {
-                warn!(
-                    "Clock skew detected: backward jump of {} seconds",
-                    duration.whole_seconds()
-                );
-            }
-            SkewResult::ForwardJump { duration, rate } => {
-                warn!(
-                    "Clock skew detected: forward jump of {} seconds (rate: {:.2}x)",
-                    duration.whole_seconds(),
-                    rate
-                );
-            }
-        }
-
-        let entry = AuditEvent {
-            event: checkpoint.as_event_name().to_string(),
-            ts,
-            sequence_number: Some(sequence_number),
-            window_id: None,
-            checkpoint: Some(format!("{:?}", checkpoint)),
+        self.append(
+            checkpoint.as_event_name(),
+            Some(format!("{checkpoint:?}")),
+            Some(sequence_number),
+            None,
             data,
-        };
-        let json = serde_json::to_string(&entry)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writeln!(self.writer, "{json}")?;
-        self.writer.flush()?;
+        )?;
 
         // Fsync to ensure checkpoint is durable
         self.writer.get_ref().sync_all()?;
@@ -690,12 +712,27 @@ impl AuditLog {
     /// Only `cron_completed` events are considered. Other events like `cron_start`
     /// or `run_started` do not mark a window as complete. This ensures that
     /// incomplete or failed runs do not block subsequent attempts.
+    ///
+    /// This counts the windows of every account in the log.
     pub fn check_window_already_complete(&mut self, window_id: &str) -> Result<Option<u64>> {
+        self.window_completed_for(window_id, None)
+    }
+
+    /// [`check_window_already_complete`](Self::check_window_already_complete) for
+    /// one account.
+    pub(crate) fn window_completed_for(
+        &mut self,
+        window_id: &str,
+        account: Option<&str>,
+    ) -> Result<Option<u64>> {
         self.writer.flush()?;
 
         let mut last_sequence: Option<u64> = None;
+        let mut accounts = EventAccounts::default();
         for event in parse_audit_events(&self.path)? {
+            let owner = accounts.owner_of(&event.event, &event.data);
             if event.event == "cron_completed"
+                && same_account(owner.as_deref(), account)
                 && event.window_id.as_deref() == Some(window_id)
                 && let Some(seq) = event.sequence_number
             {
@@ -781,6 +818,7 @@ fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
 
 /// Convenience: log a run start event.
 pub fn log_run_started(audit: &mut AuditLog, target_file: &str, account_id: &str) -> Result<()> {
+    audit.account = Some(account_id.to_string());
     audit.log(
         "run_started",
         serde_json::json!({
@@ -797,6 +835,7 @@ pub fn log_run_started_checkpoint(
     target_file: &str,
     account_id: &str,
 ) -> Result<()> {
+    audit.account = Some(account_id.to_string());
     audit.log_checkpoint(
         Checkpoint::RunStarted,
         sequence_number,

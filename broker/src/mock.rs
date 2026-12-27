@@ -20,6 +20,7 @@ use nanobook::Symbol;
 
 use crate::Broker;
 use crate::error::BrokerError;
+use crate::sync::locked;
 use crate::types::*;
 
 /// How the mock broker handles submitted orders.
@@ -138,10 +139,7 @@ impl MockBroker {
 
     /// Get all orders that were submitted (for assertion in tests).
     pub fn submitted_orders(&self) -> Vec<RecordedOrder> {
-        self.submitted_orders
-            .lock()
-            .expect("submitted_orders mutex poisoned")
-            .clone()
+        locked(&self.submitted_orders).clone()
     }
 
     /// Make `open_orders` return `orders`.
@@ -149,17 +147,18 @@ impl MockBroker {
     /// Without this, each row has the quantity of its order and the state of
     /// `FillMode`. Call this for other quantities.
     pub fn set_open_order_statuses(&self, orders: Vec<BrokerOrderStatus>) {
-        *self
-            .open_order_statuses
-            .lock()
-            .expect("open_order_statuses mutex poisoned") = Some(orders);
+        *locked(&self.open_order_statuses) = Some(orders);
     }
 
     fn fill_status(&self, quantity: u64) -> (OrderState, u64, u64) {
         match &self.fill_mode {
             FillMode::ImmediateFull => (OrderState::Filled, quantity, 0),
             FillMode::ImmediatePartial(frac) => {
-                let filled = ((quantity as f64 * frac) as u64).min(quantity);
+                let filled = if *frac >= 1.0 {
+                    quantity
+                } else {
+                    ((quantity as f64 * frac) as u64).min(quantity)
+                };
                 let state = if filled == quantity {
                     OrderState::Filled
                 } else {
@@ -220,20 +219,14 @@ impl Broker for MockBroker {
             order_type: format!("{:?}", order.order_type),
             client_order_id: order.client_order_id.clone(),
         };
-        self.submitted_orders
-            .lock()
-            .expect("submitted_orders mutex poisoned")
-            .push(record.clone());
+        locked(&self.submitted_orders).push(record.clone());
 
         match &self.fill_mode {
             FillMode::Reject => Err(BrokerError::Order("mock: order rejected".into())),
             _ => {
                 let id = OrderId(self.next_order_id.fetch_add(1, Ordering::Relaxed));
                 // Add to open orders list
-                self.open_orders
-                    .lock()
-                    .expect("open_orders mutex poisoned")
-                    .push((id, record));
+                locked(&self.open_orders).push((id, record));
                 Ok(id)
             }
         }
@@ -244,10 +237,7 @@ impl Broker for MockBroker {
             return Err(BrokerError::NotConnected);
         }
 
-        let cancelled = self
-            .cancelled_orders
-            .lock()
-            .expect("cancelled_orders mutex poisoned")
+        let cancelled = locked(&self.cancelled_orders)
             .iter()
             .find(|row| row.id == id)
             .cloned();
@@ -256,10 +246,7 @@ impl Broker for MockBroker {
         }
 
         // An order that this mock never took counts as one of 100 shares.
-        let quantity = self
-            .open_orders
-            .lock()
-            .expect("open_orders mutex poisoned")
+        let quantity = locked(&self.open_orders)
             .iter()
             .find(|(open, _)| *open == id)
             .map_or(100, |(_, order)| order.quantity);
@@ -281,16 +268,11 @@ impl Broker for MockBroker {
             return Err(BrokerError::NotConnected);
         }
 
-        if let Some(orders) = self
-            .open_order_statuses
-            .lock()
-            .expect("open_order_statuses mutex poisoned")
-            .clone()
-        {
+        if let Some(orders) = locked(&self.open_order_statuses).clone() {
             return Ok(orders);
         }
 
-        let open_ids = self.open_orders.lock().expect("open_orders mutex poisoned");
+        let open_ids = locked(&self.open_orders);
 
         Ok(open_ids
             .iter()
@@ -321,23 +303,12 @@ impl Broker for MockBroker {
             if order.is_live() {
                 order.status = OrderState::Cancelled;
             }
-            self.cancelled_orders
-                .lock()
-                .expect("cancelled_orders mutex poisoned")
-                .push(order);
+            locked(&self.cancelled_orders).push(order);
         }
         // Remove from open orders list
-        self.open_orders
-            .lock()
-            .expect("open_orders mutex poisoned")
-            .retain(|(oid, _)| *oid != id);
+        locked(&self.open_orders).retain(|(oid, _)| *oid != id);
         // Rows set by `set_open_order_statuses` are open orders too.
-        if let Some(rows) = self
-            .open_order_statuses
-            .lock()
-            .expect("open_order_statuses mutex poisoned")
-            .as_mut()
-        {
+        if let Some(rows) = locked(&self.open_order_statuses).as_mut() {
             rows.retain(|row| row.id != id);
         }
         Ok(())
@@ -350,13 +321,7 @@ impl Broker for MockBroker {
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
         let mut orders = self.open_orders()?;
-        orders.extend(
-            self.cancelled_orders
-                .lock()
-                .expect("cancelled_orders mutex poisoned")
-                .iter()
-                .cloned(),
-        );
+        orders.extend(locked(&self.cancelled_orders).iter().cloned());
         Ok(orders.into_iter().find(|order| {
             order.symbol == Some(*symbol)
                 && order.client_order_id.as_deref() == Some(client_order_id)
@@ -434,6 +399,17 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].symbol, aapl());
         assert_eq!(recorded[0].quantity, 50);
+    }
+
+    #[test]
+    fn a_full_fill_is_exact_for_every_quantity() {
+        let broker = MockBroker::builder()
+            .fill_mode(FillMode::ImmediatePartial(1.0))
+            .build();
+        // An `f64` cannot hold this number.
+        let quantity = (1 << 53) + 1;
+        let filled = (OrderState::Filled, quantity, 0);
+        assert_eq!(broker.fill_status(quantity), filled);
     }
 
     #[test]
