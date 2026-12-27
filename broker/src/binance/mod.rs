@@ -956,7 +956,6 @@ impl Broker for BinanceBroker {
             Some(cid) => cid.as_str().to_string(),
             None => self.generate_client_order_id(0),
         };
-        let sent_at = client::current_timestamp_ms()?;
         // Take the id before the send, so that two threads cannot both send it.
         if self.check_duplicate_client_order_id(&client_order_id)
             || !self.sent_ids().insert(client_order_id.clone())
@@ -964,6 +963,11 @@ impl Broker for BinanceBroker {
             return Err(BrokerError::DuplicateOrder { client_order_id });
         }
 
+        // Binance accepts an id again after its order ended. The clock of the
+        // exchange tells such an older order apart if this one gets no answer.
+        let before_send = client.server_time_ms().inspect_err(|_| {
+            self.sent_ids().remove(&client_order_id);
+        })?;
         let sent = client.submit_order(
             &binance_sym,
             side,
@@ -982,14 +986,10 @@ impl Broker for BinanceBroker {
         }
         let resp = match sent {
             // Ask for the order. "Not found" is no proof: it can still arrive.
-            // Binance accepts an id again after its order ended, so an order
-            // from before the send is no proof either. When our clock is ahead
-            // of the exchange, our own order can look older and stays
-            // unconfirmed. When it is behind, an order of another program from
-            // that short time is not told apart.
+            // An order from before the send is no proof either.
             Err(BrokerError::OrderUnconfirmed { reason, .. }) => {
                 match client.order_by_client_id(&binance_sym, &client_order_id) {
-                    Ok(Some(found)) if found.time.is_some_and(|time| time >= sent_at) => found,
+                    Ok(Some(found)) if found.time.is_some_and(|time| time > before_send) => found,
                     Ok(_) | Err(_) => {
                         return Err(BrokerError::OrderUnconfirmed {
                             order_id: None,
@@ -1138,17 +1138,37 @@ mod tests {
     /// Like `serve`, with a status per answer. Status 0 closes the connection
     /// after the request, without an answer.
     fn serve_with(answers: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let time = format!(r#"{{"serverTime":{EXCHANGE_TIME}}}"#);
+        serve_exchange((200, time), answers)
+    }
+
+    /// What the clock of the test exchange shows. It is far from the clock of
+    /// this computer, so a test that mixes the two fails.
+    const EXCHANGE_TIME: u64 = 1_750_000_000_000;
+
+    /// Like `serve_with`. Requests for the time get `time`, use up none of
+    /// `answers`, and are not among the requests seen.
+    fn serve_exchange(
+        time: (u16, String),
+        answers: Vec<(u16, String)>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         thread::spawn(move || {
-            for (status, body) in answers {
+            let mut answers = answers.into_iter().peekable();
+            while answers.peek().is_some() {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
                 let request = read_request(&mut stream);
-                log.lock().unwrap().push(request);
+                let (status, body) = if request.starts_with("GET /api/v3/time ") {
+                    time.clone()
+                } else {
+                    log.lock().unwrap().push(request);
+                    answers.next().unwrap()
+                };
                 if status == 0 {
                     continue;
                 }
@@ -1552,8 +1572,8 @@ mod tests {
 
     #[test]
     fn an_order_without_an_answer_is_looked_up_not_failed() {
-        // The exchange creates the order after the request went out.
-        let created = client::current_timestamp_ms().unwrap() + 1_000;
+        // By the clock of the exchange, which is far behind ours.
+        let created = EXCHANGE_TIME + 1;
         let found = order_json(5, "NEW", "0")
             .replace(r#""status""#, &format!(r#""time":{created},"status""#));
         let (url, seen) = serve_with(vec![(0, String::new()), (200, found)]);
@@ -1571,10 +1591,12 @@ mod tests {
     #[test]
     fn an_older_order_does_not_confirm_a_new_one() {
         let without_time = order_json(5, "FILLED", "2.0");
-        let old = without_time.replace(r#""status""#, r#""time":1700000000000,"status""#);
-        let just_before = client::current_timestamp_ms().unwrap() - 500;
-        let just_before = old.replace("1700000000000", &just_before.to_string());
-        for found in [old, just_before, without_time] {
+        let created_at =
+            |time: u64| without_time.replace(r#""status""#, &format!(r#""time":{time},"status""#));
+        let old = created_at(1_700_000_000_000);
+        let just_before = created_at(EXCHANGE_TIME - 1);
+        let same_millisecond = created_at(EXCHANGE_TIME);
+        for found in [old, just_before, same_millisecond, without_time.clone()] {
             let (url, _) = serve_with(vec![(0, String::new()), (200, found.clone())]);
             let broker = connected_to(&url);
             let error = broker.submit_order(&buy_one("cid")).unwrap_err();
@@ -1583,6 +1605,25 @@ mod tests {
                 "{found}: {error:?}"
             );
             assert!(broker.get_cached_order(OrderId(5)).is_none());
+        }
+    }
+
+    #[test]
+    fn an_order_is_not_sent_without_the_time_of_the_exchange() {
+        for (time, is_limit) in [
+            ((500, String::new()), false),
+            ((200, "not json".to_string()), false),
+            ((429, String::new()), true),
+        ] {
+            let (url, seen) = serve_exchange(time, vec![(200, order_json(5, "NEW", "0"))]);
+            let broker = connected_to(&url);
+            let error = broker.submit_order(&buy_one("cid")).unwrap_err();
+            assert!(!error.order_may_be_live(), "{error:?}");
+            assert_eq!(matches!(error, BrokerError::RateLimit), is_limit);
+            assert!(seen.lock().unwrap().is_empty());
+            // The id is free for the next attempt.
+            assert!(!broker.check_duplicate_client_order_id("cid"));
+            assert!(broker.sent_ids().is_empty());
         }
     }
 
@@ -2178,6 +2219,14 @@ mod tests {
         let (second_is_done, wait_for_second) = std::sync::mpsc::channel::<()>();
         thread::scope(|scope| {
             scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                assert!(read_request(&mut stream).starts_with("GET /api/v3/time "));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 X\r\nContent-Length: 16\r\nConnection: close\r\n\r\n\
+                     {{\"serverTime\":1}}"
+                );
+                drop(stream);
                 let (mut stream, _) = listener.accept().unwrap();
                 read_request(&mut stream);
                 first_is_out.send(()).unwrap();

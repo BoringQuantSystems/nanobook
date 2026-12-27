@@ -93,7 +93,9 @@ prices with two decimals.
 - After an unclear answer (timeout, server error, codes -1006 and -1007) an order counted
   as failed, so a caller could send it again. The adapter now looks it up, and returns
   `OrderUnconfirmed` when the exchange cannot tell.
-  An older order with the same client order id does not count as the answer.
+  An older order with the same client order id does not count as the answer. To tell them
+  apart, `submit_order` first asks the exchange for its time. This is one more request for
+  each order. Without the time, the order is not sent.
 - `open_orders` was always empty and `cancel_order` was always refused. Both work now, and
   open orders are read from the endpoint that has them.
 - Numbers that could not be read became 0. They are now errors. So is the end of an order

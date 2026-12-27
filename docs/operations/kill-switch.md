@@ -41,7 +41,8 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Wait for the configured timeout.
    - If the process does not exit in time, stop it with SIGKILL. A hung runner could send more orders, and the gateway accepts a client id only once.
    - The lock on `rebalancer.pid.lock` decides if a runner is alive. A stale PID file never causes a signal to another process.
-   - On Linux 5.3 or later, both signals go through a handle of the process, so they cannot reach a program that got the same process number later. On macOS, `kill` checks the lock and the PID file again right before SIGKILL. A very short gap stays there.
+   - On Linux, both signals go through a handle of the process, so they cannot reach a program that got the same process number later. When Linux has handles but cannot give one, for example because too many files are open, `kill` sends nothing and fails with an error.
+   - macOS, Linux before 5.3 and a sandbox that forbids the call have no such handle. There, `kill` checks the lock and the PID file again right before each signal. A very short gap stays.
    - When a scheduler starts the next runner during the kill, stop that one too. After five runners in a row, `kill` fails and does not ask the broker: stop the scheduler first.
 
 2. **Forceful broker-cancel phase**

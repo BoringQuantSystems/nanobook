@@ -456,15 +456,17 @@ enum RunnerExit {
 /// Wait until the rebalancer is gone, and take its lock. While the caller has
 /// the lock, no other rebalancer starts.
 ///
-/// A process that ended stays visible until its parent collects it, so a free
-/// lock counts as well as a process that no longer exists.
+/// A process that ended stays visible until its parent collects it, and its id
+/// can go to another program. So a free lock counts as well as a process that no
+/// longer exists, and so does the name of another rebalancer in the PID file.
 fn wait_for_runner_exit(pid_path: &Path, pid: u32, timeout: Duration) -> Result<RunnerExit> {
     let started = std::time::Instant::now();
     loop {
         if let Some(lock) = pid_file::lock_if_free(pid_path)? {
             return Ok(RunnerExit::Gone(Some(lock)));
         }
-        if wait_for_process_exit(pid, Duration::ZERO)? {
+        let has_successor = read_pid_file(pid_path).is_ok_and(|named| named != pid);
+        if has_successor || wait_for_process_exit(pid, Duration::ZERO)? {
             // The process can have ended after the first look at the lock.
             return Ok(RunnerExit::Gone(pid_file::lock_if_free(pid_path)?));
         }
@@ -491,15 +493,19 @@ pub fn send_sigterm(pid: u32) -> Result<()> {
 #[cfg(feature = "guaranteed_kill_switch")]
 const FORCE_STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// End a runner that does not react to SIGTERM.
-#[cfg(feature = "guaranteed_kill_switch")]
-fn force_stop(pid_path: &Path, runner: &Process) -> Result<()> {
-    // The runner can have ended a moment ago, and its id can belong to another
-    // program by now.
+/// Send a signal to the runner with `send`, and to no other process.
+///
+/// The runner can have ended a moment ago, and its id can belong to another
+/// program by now. Then nothing is sent: the wait for the exit finds out.
+fn signal_runner(
+    pid_path: &Path,
+    runner: &Process,
+    send: impl FnOnce(&Process) -> Result<()>,
+) -> Result<()> {
     if !runner.is_pinned() && !is_runner(pid_path, runner.pid())? {
         return Ok(());
     }
-    runner.kill()
+    send(runner)
 }
 
 /// Run the kill switch: stop the rebalancer, then look for orders that are left.
@@ -667,12 +673,12 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
             &mut audit,
             runner.pid(),
             timeout,
-            |_| runner.terminate(),
+            |_| signal_runner(pid_path, runner, Process::terminate),
             |pid, timeout| match wait_for_runner_exit(pid_path, pid, timeout)? {
                 RunnerExit::Alive => Ok(None),
                 RunnerExit::Gone(lock) => Ok(Some(lock)),
             },
-            |_| force_stop(pid_path, runner),
+            |_| signal_runner(pid_path, runner, Process::kill),
         )?;
         forced |= stopped.forced;
         Ok(stopped.lock)
@@ -865,7 +871,7 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
 
     // Steps 1 to 4: Find the live rebalancer, send SIGTERM, wait for its exit
     let stopped = stop_all_runners(pid_path, |runner| {
-        runner.terminate()?;
+        signal_runner(pid_path, runner, Process::terminate)?;
         match wait_for_runner_exit(pid_path, runner.pid(), timeout)? {
             RunnerExit::Gone(lock) => Ok(lock),
             RunnerExit::Alive => Err(Error::Aborted(format!(
@@ -2220,6 +2226,8 @@ timeout_secs = {timeout_secs}
             .unwrap();
         let pid = child.id();
         let runner = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
+        // The child is the runner.
+        std::fs::write(&pid_path, pid.to_string()).unwrap();
         let look = || wait_for_runner_exit(&pid_path, pid, Duration::ZERO).unwrap();
         assert!(matches!(look(), RunnerExit::Alive));
 
@@ -2230,8 +2238,9 @@ timeout_secs = {timeout_secs}
         assert!(pid_file::PidFileGuard::create(pid_path.clone()).is_err());
         drop(lock);
 
-        // Another rebalancer was faster.
+        // Another rebalancer was faster. The old process id is still in use.
         let _successor = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
+        assert!(matches!(look(), RunnerExit::Gone(None)));
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(matches!(look(), RunnerExit::Gone(None)));
@@ -2256,16 +2265,18 @@ timeout_secs = {timeout_secs}
 
         // The runner ended and left its file.
         std::fs::write(&pid_path, process.pid().to_string()).unwrap();
-        force_stop(&pid_path, &process).unwrap();
+        signal_runner(&pid_path, &process, Process::terminate).unwrap();
+        signal_runner(&pid_path, &process, Process::kill).unwrap();
         assert!(is_alive());
         // The next runner holds the lock and names itself.
         let runner = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
-        force_stop(&pid_path, &process).unwrap();
+        signal_runner(&pid_path, &process, Process::terminate).unwrap();
+        signal_runner(&pid_path, &process, Process::kill).unwrap();
         assert!(is_alive());
 
         // This process is the runner.
         std::fs::write(&pid_path, process.pid().to_string()).unwrap();
-        force_stop(&pid_path, &process).unwrap();
+        signal_runner(&pid_path, &process, Process::kill).unwrap();
         assert!(!other.wait().unwrap().success());
         drop(runner);
     }

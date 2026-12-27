@@ -153,6 +153,32 @@ impl BinanceClient {
         Ok(())
     }
 
+    /// Time of the exchange in milliseconds (GET /api/v3/time).
+    ///
+    /// Orders carry times of this clock. The clock of this computer can differ,
+    /// so only this one tells if an order is older than a moment.
+    pub(super) fn server_time_ms(&self) -> Result<u64, BrokerError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ServerTime {
+            server_time: u64,
+        }
+
+        let url = format!("{}/api/v3/time", self.base_url);
+        let resp =
+            self.client.get(&url).send().map_err(|e| {
+                BrokerError::Connection(format!("time failed: {}", e.without_url()))
+            })?;
+        // 418: banned for the request rate.
+        if matches!(resp.status().as_u16(), 418 | 429) {
+            return Err(BrokerError::RateLimit);
+        }
+        check_response(resp, "time", BrokerError::Connection)?
+            .json::<ServerTime>()
+            .map(|time| time.server_time)
+            .map_err(|e| BrokerError::Connection(format!("failed to parse time: {e}")))
+    }
+
     /// Get account information (GET /api/v3/account).
     pub fn account_info(&self) -> Result<AccountInfo, BrokerError> {
         let timestamp = current_timestamp_ms()?;

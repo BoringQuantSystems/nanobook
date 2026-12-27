@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 /// A process id is no identity: when a process ends, the system can give its id
 /// to another program. On Linux this holds a handle that stays with the process,
 /// so a signal reaches that process or nobody. Other systems, and Linux before
-/// 5.3, have no such handle. There [`is_pinned`](Self::is_pinned) is false, and
+/// 5.3 or in a sandbox that forbids it, have no such handle. There [`is_pinned`](Self::is_pinned) is false, and
 /// the caller must check right before a signal that the id still names the same
 /// process.
 #[derive(Debug)]
@@ -21,12 +21,23 @@ fn does_not_exist(pid: u32) -> Error {
     Error::Aborted(format!("Process {pid} does not exist"))
 }
 
+/// True when this system has no handles at all: a kernel before 5.3, or a
+/// sandbox that refuses the call. Any other failure, such as too many open
+/// files, is one of this moment. It must not give up the handle in silence.
+#[cfg(target_os = "linux")]
+fn has_no_handles(error: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+
+    matches!(error, Errno::NOSYS | Errno::PERM)
+}
+
 impl Process {
     /// Find the process that has the id `pid` now.
     ///
     /// # Errors
     ///
-    /// Returns an error when no process has this id.
+    /// Returns an error when no process has this id, and when the system has
+    /// handles but cannot give one now.
     #[cfg(target_os = "linux")]
     pub(crate) fn open(pid: u32) -> Result<Self> {
         use rustix::io::Errno;
@@ -42,8 +53,11 @@ impl Process {
                 handle: Some(handle),
             }),
             Err(Errno::SRCH) => Err(does_not_exist(pid)),
-            // This system has no handles, or does not allow them here.
-            Err(_) => Self::unpinned(pid),
+            Err(error) if has_no_handles(error) => Self::unpinned(pid),
+            Err(error) => Err(Error::Aborted(format!(
+                "Cannot open process {pid} to signal it safely: {error}. \
+                 Nothing was sent to it. Try again, or stop it by hand"
+            ))),
         }
     }
 
@@ -77,7 +91,6 @@ impl Process {
     }
 
     /// True when a signal cannot reach another process.
-    #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
     pub(crate) fn is_pinned(&self) -> bool {
         #[cfg(target_os = "linux")]
         return self.handle.is_some();
@@ -183,6 +196,17 @@ mod tests {
         assert!(error.to_string().contains("does not exist"), "{error}");
         #[cfg(feature = "guaranteed_kill_switch")]
         other.kill().unwrap();
+    }
+
+    #[test]
+    fn only_a_system_without_handles_goes_by_the_id() {
+        use rustix::io::Errno;
+
+        assert!(has_no_handles(Errno::NOSYS));
+        assert!(has_no_handles(Errno::PERM));
+        for error in [Errno::MFILE, Errno::NFILE, Errno::NOMEM, Errno::NODEV] {
+            assert!(!has_no_handles(error), "{error}");
+        }
     }
 
     #[test]

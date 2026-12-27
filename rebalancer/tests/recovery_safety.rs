@@ -563,8 +563,8 @@ impl Broker for OtherClient {
     fn all_open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
         self.0.all_open_orders()
     }
-    fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
-        self.0.cancel_order(id)
+    fn cancel_order(&self, _: OrderId) -> Result<(), BrokerError> {
+        Err(BrokerError::Order("the order of another client id".into()))
     }
     fn find_order(
         &self,
@@ -612,7 +612,8 @@ fn a_held_order_of_another_client_id_gets_no_end() {
 
     // The broker removes it. An order of another program that has the same
     // number, but another client order id, says nothing about it.
-    broker.cancel_order(OrderId(9)).unwrap();
+    assert!(broker.cancel_order(OrderId(9)).is_err());
+    broker.0.cancel_order(OrderId(9)).unwrap();
     let mut other = row(OrderState::Submitted);
     other.client_order_id = Some("someone-else".into());
     broker.0.set_open_order_statuses(vec![other]);
