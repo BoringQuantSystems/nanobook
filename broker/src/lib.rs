@@ -10,7 +10,7 @@
 
 pub mod error;
 pub mod mock;
-#[cfg(all(test, feature = "ibkr"))]
+#[cfg(all(test, any(feature = "binance", feature = "ibkr")))]
 mod random_tape;
 mod sync;
 #[cfg(all(test, feature = "binance"))]
