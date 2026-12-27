@@ -44,6 +44,19 @@ These parts depend on the real one and are not proved:
 - prices when the market is closed or a share is halted: which prices the real gateway
   then sends is an assumption.
 
+Tests with random events cover the order handling of both adapters, `run`, `recover` and
+the second phase of `kill`. They do not cover:
+
+- the first phase of `kill`: the signal, the PID file, the lock files and a program that
+  starts another rebalancer. It has fixed tests only, in `src/kill.rs`, `src/process.rs`
+  and `src/pid_file.rs`;
+- a `kill` during a live run, and a `kill` with a full disk;
+- several processes that write one log at the same time;
+- reading the target and the configuration, and the risk limits. They have fixed tests
+  only, for example `tests/config_unknown_field.rs` and `risk/tests/check_order_tests.rs`.
+
+The README of the broker crate names the parts of the adapters.
+
 Known limits:
 
 - **One directory for each account.** The lock against a second run is a file in the

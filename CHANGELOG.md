@@ -24,6 +24,13 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 - a long run: all order sizes come from the prices at its start;
 - the prices that a real gateway sends for a halted share or a closed market.
 
+Tests with random events cover the order handling of both adapters, `run`, `recover` and the
+second phase of `kill`. They do not cover the first phase of `kill` (the signal, the PID file
+and the lock files), a `kill` during a live run or with a full disk, several processes on one
+log, Binance sells, market orders, balances, quotes and its websocket, connecting to IBKR and
+its account values, positions and quotes, the risk limits, the target and configuration
+files, or the Python bindings. The READMEs of the crates name the tests that those parts have.
+
 Known limits: two runs for one account from two different directories do not see each
 other, so always start the rebalancer in the same directory. A fraction of a share is not
 in the plan. `recover` and `run` wait three seconds for an order that an earlier program
@@ -243,6 +250,8 @@ prices with two decimals.
   positions after that, so a fill in between is in both.
 - A successful `kill` did not tell that orders of other programs were still open in the
   account. It cannot cancel them, but it now counts them in the log and gives a warning.
+- With client id 0, `kill` failed when an order from TWS was open. IBKR does not let the API
+  cancel it, so `kill` now counts it as one of others.
 - On Windows, a part of `kill` took a live process for one that had ended.
 - The record of an order now reaches the disk before the order goes out, also in a build
   without `write_ahead_logging`.

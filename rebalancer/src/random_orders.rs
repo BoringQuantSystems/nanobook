@@ -130,6 +130,8 @@ struct World {
     is_torn: bool,
     /// The first broken rule.
     broken: Option<String>,
+    /// Orders of other clients in the last list that could show them.
+    others_shown: usize,
     sent: usize,
     crashes: usize,
     story: String,
@@ -283,6 +285,14 @@ impl Link<'_> {
         let ids: Vec<_> = list.iter().map(|order| order.id.0).collect();
         world.tell(&format!("  open: {ids:?}"));
         list
+    }
+
+    fn note_others(&self) {
+        let mut world = self.world.borrow_mut();
+        let is_of_others = |order: &&TrueOrder| {
+            order.account == self.account && order.client != self.client && order.is_open()
+        };
+        world.others_shown = world.orders.iter().filter(is_of_others).count();
     }
 
     fn held(&self) -> Vec<Position> {
@@ -507,11 +517,13 @@ impl Broker for Link<'_> {
 
     fn all_open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
         self.call("read all open orders")?;
+        self.note_others();
         Ok(self.list(|_| true))
     }
 
     fn open_orders_of_others(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
         self.call("read the open orders of others")?;
+        self.note_others();
         Ok(self.list(|order| order.client != self.client))
     }
 
@@ -817,16 +829,6 @@ audit_file = "audit.jsonl"
             "== kill for {} as client {}",
             link.account, link.client
         ));
-        let is_of_others = |order: &&TrueOrder| {
-            !order.is_over() && order.account == link.account && order.client != link.client
-        };
-        let others = self
-            .world
-            .borrow()
-            .orders
-            .iter()
-            .filter(is_of_others)
-            .count();
         // No wait is long enough for each order that is on its way. One that
         // comes later than the wait is missed, but only while no list shows it.
         let mut late = None;
@@ -867,9 +869,10 @@ audit_file = "audit.jsonl"
         self.require_none_live("kill says that its orders are gone", |order| {
             order.account == link.account && order.client == link.client
         });
+        let shown = self.world.borrow().others_shown;
         self.world.borrow_mut().require(
-            report.orders_of_others.is_none_or(|count| count <= others),
-            format!("kill counts no order of its own among the {others} of others"),
+            report.orders_of_others.is_none_or(|count| count == shown),
+            format!("kill counts the {shown} orders of others that the broker showed"),
         );
         if report.orders_of_others == Some(0) {
             self.require_none_live("kill says that no order is open", |order| {

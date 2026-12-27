@@ -117,6 +117,16 @@ pub struct IbkrOpenOrder {
     pub status: BrokerOrderStatus,
 }
 
+impl IbkrOpenOrder {
+    /// True when `client_id` can cancel this order.
+    ///
+    /// An order from TWS has the client id 0 too, but no order id of the API
+    /// until client 0 binds it. IBKR reports 0 and refuses to cancel it.
+    fn is_addressable_by(&self, client_id: i32) -> bool {
+        self.client_id == client_id && self.status.id.0 != 0
+    }
+}
+
 /// An order that this client sent, with the streams that carry its notices.
 struct SentOrder {
     symbol: Symbol,
@@ -1060,19 +1070,20 @@ impl IbkrClient {
 
     /// Fetch the open orders of the account that other API clients or TWS sent.
     ///
-    /// Only their sender can cancel them.
+    /// Only their sender can cancel them. For client 0, an order from TWS is one
+    /// of them too as long as it has no order id of the API.
     pub fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
         let (_, others) = self.open_orders_by_sender()?;
         Ok(others)
     }
 
-    /// The open orders of this client id and those of others, from one answer.
+    /// The open orders that this client can cancel and those of others, from one answer.
     fn open_orders_by_sender(
         &self,
     ) -> Result<(Vec<BrokerOrderStatus>, Vec<BrokerOrderStatus>), BrokerError> {
         let (mut own, mut others) = (Vec::new(), Vec::new());
         for order in self.all_open_orders()? {
-            if order.client_id == self.client_id {
+            if order.is_addressable_by(self.client_id) {
                 own.push(order.status);
             } else {
                 others.push(order.status);
@@ -1112,7 +1123,7 @@ impl IbkrClient {
         let open = book.into_open_orders(self.account.as_deref())?;
         let own = open
             .iter()
-            .filter(|order| order.client_id == self.client_id);
+            .filter(|order| order.is_addressable_by(self.client_id));
         self.lock_listed()?
             .extend(own.filter_map(|order| i32::try_from(order.status.id.0 as i64).ok()));
         Ok(open)

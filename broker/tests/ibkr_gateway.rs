@@ -565,6 +565,8 @@ fn the_broker_adapter_lists_the_orders_of_other_clients_separately() {
         if req[0] == ALL_OPEN_ORDERS {
             gw.open_order(CLIENT_ID, 50, "DU1", "mine", "Submitted");
             gw.open_order(3, 51, "DU1", "other", "Inactive");
+            // Entered in TWS, as client 0 sees it: its own client id, no order id.
+            gw.open_order(CLIENT_ID, 0, "DU1", "by-hand", "Submitted");
             gw.send("53|1|");
         }
     });
@@ -576,11 +578,14 @@ fn the_broker_adapter_lists_the_orders_of_other_clients_separately() {
     };
     let own = Broker::open_orders(&broker).unwrap();
     assert_eq!(ids(own), [Some("mine".to_string())]);
-    let others = broker.open_orders_of_others().unwrap();
-    assert_eq!(ids(others), [Some("other".to_string())]);
+    let mut others = ids(broker.open_orders_of_others().unwrap());
+    others.sort();
+    let by_hand = Some("by-hand".to_string());
+    assert_eq!(others, [by_hand.clone(), Some("other".to_string())]);
     let mut all = ids(broker.all_open_orders().unwrap());
     all.sort();
-    assert_eq!(all, [Some("mine".to_string()), Some("other".to_string())]);
+    let (mine, other) = (Some("mine".to_string()), Some("other".to_string()));
+    assert_eq!(all, [by_hand, mine, other]);
 }
 
 #[test]
