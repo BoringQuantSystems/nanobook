@@ -319,6 +319,11 @@ impl Broker for MockBroker {
         self.open_orders()
     }
 
+    /// Always empty: the mock has one user.
+    fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        Ok(Vec::new())
+    }
+
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
         if !self.connected {
             return Err(BrokerError::NotConnected);

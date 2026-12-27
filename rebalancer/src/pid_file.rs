@@ -33,6 +33,9 @@
 //! A start takes the lock and names itself in the PID file under a second lock,
 //! `<pid file>.start.lock`. `--kill` looks at both under that same lock. So it
 //! never takes the name that a crash left behind for the name of a new runner.
+//!
+//! `--kill` takes the lock of the rebalancer that is gone and holds it until it
+//! is done. `<pid file>.kill.lock` lets one `--kill` work at a time.
 
 use crate::error::{Error, Result};
 use fs2::FileExt;
@@ -164,6 +167,10 @@ pub fn lock_path(pid_path: &Path) -> PathBuf {
     with_suffix(pid_path, ".lock")
 }
 
+fn kill_lock_path(pid_path: &Path) -> PathBuf {
+    with_suffix(pid_path, ".kill.lock")
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -196,6 +203,25 @@ fn lock_start(path: &Path) -> Result<HeldLock> {
     }
 }
 
+/// Take the lock that lets one `--kill` at a time work on the rebalancer of `path`.
+///
+/// A kill takes the lock of the rebalancer that it stopped, so that no other
+/// one starts. It does not name itself in the PID file. Without this lock, a
+/// second kill would take the name in there, which can be from before a crash,
+/// for the name of a live rebalancer.
+pub(crate) fn lock_kill(path: &Path) -> Result<HeldLock> {
+    let lock = open_to_lock(&kill_lock_path(path))?;
+    match lock.try_lock_exclusive() {
+        Ok(()) => Ok(HeldLock { lock }),
+        Err(error) if is_contended(&error) => Err(Error::Aborted(
+            "Another kill command works in this directory. This one did nothing. Wait for the \
+             result of the other one, or stop it and run the kill again"
+                .into(),
+        )),
+        Err(error) => Err(Error::Audit(error)),
+    }
+}
+
 /// Write a PID file, hold the lock on its `.lock` file, and remove the PID file on drop.
 #[derive(Debug)]
 pub struct PidFileGuard {
@@ -212,6 +238,8 @@ impl PidFileGuard {
     /// empty lock file stays on disk.
     pub fn create(path: PathBuf) -> Result<Self> {
         let _start = lock_start(&path)?;
+        // A kill must not need a new file: the disk can be full by then.
+        drop(open_to_lock(&kill_lock_path(&path))?);
         let lock = open_to_lock(&lock_path(&path))?;
         if let Err(error) = lock.try_lock_exclusive() {
             return Err(lock_error(error, &path));
@@ -238,7 +266,8 @@ pub(crate) struct HeldLock {
 pub(crate) enum RunState {
     /// No rebalancer runs. While the lock exists, none can start.
     Free(HeldLock),
-    /// A live rebalancer has the lock.
+    /// A live rebalancer has the lock. It cannot be another `--kill`: the
+    /// caller holds the lock of [`lock_kill`].
     Held {
         /// The process that the rebalancer named in the PID file. An error when
         /// it cannot be read: the rebalancer removes the file just before it
@@ -247,7 +276,7 @@ pub(crate) enum RunState {
     },
 }
 
-/// Take the run lock, or read which rebalancer has it.
+/// Take the run lock, or read which rebalancer has it. Call [`lock_kill`] first.
 ///
 /// The operating system releases the lock when its process ends, also after a
 /// crash. The lock therefore tells whether the process in the PID file is still

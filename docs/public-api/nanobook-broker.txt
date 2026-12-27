@@ -391,6 +391,7 @@ pub fn nanobook_broker::binance::BinanceBroker::connect(&mut self) -> core::resu
 pub fn nanobook_broker::binance::BinanceBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -552,6 +553,7 @@ pub fn nanobook_broker::ibkr::client::IbkrClient::is_duplicate_callback(&self, i
 pub fn nanobook_broker::ibkr::client::IbkrClient::is_reliable(&self) -> bool
 pub fn nanobook_broker::ibkr::client::IbkrClient::mid_price(&self, &nanobook::types::Symbol) -> core::result::Result<i64, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::order_status(&self, i32) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::prices(&self, &[nanobook::types::Symbol]) -> core::result::Result<alloc::vec::Vec<(nanobook::types::Symbol, i64)>, nanobook_broker::error::BrokerError>
@@ -775,6 +777,7 @@ pub fn nanobook_broker::ibkr::IbkrBroker::connect(&mut self) -> core::result::Re
 pub fn nanobook_broker::ibkr::IbkrBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -815,6 +818,7 @@ pub fn nanobook_broker::mock::MockBroker::connect(&mut self) -> core::result::Re
 pub fn nanobook_broker::mock::MockBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -1348,6 +1352,7 @@ pub fn nanobook_broker::Broker::connect(&mut self) -> core::result::Result<(), n
 pub fn nanobook_broker::Broker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::Broker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -1360,6 +1365,7 @@ pub fn nanobook_broker::binance::BinanceBroker::connect(&mut self) -> core::resu
 pub fn nanobook_broker::binance::BinanceBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -1372,6 +1378,7 @@ pub fn nanobook_broker::ibkr::IbkrBroker::connect(&mut self) -> core::result::Re
 pub fn nanobook_broker::ibkr::IbkrBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -1384,6 +1391,7 @@ pub fn nanobook_broker::mock::MockBroker::connect(&mut self) -> core::result::Re
 pub fn nanobook_broker::mock::MockBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>

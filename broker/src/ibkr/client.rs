@@ -1048,18 +1048,37 @@ impl IbkrClient {
     /// These are the orders that [`cancel_order`](Self::cancel_order) can
     /// address. [`all_open_orders`](Self::all_open_orders) also lists the others.
     pub fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
-        let client_id = self.client_id;
-        let (own, others): (Vec<_>, Vec<_>) = self
-            .all_open_orders()?
-            .into_iter()
-            .partition(|order| order.client_id == client_id);
+        let (own, others) = self.open_orders_by_sender()?;
         if !others.is_empty() {
             warn!(
                 "{} open orders belong to other API clients or to TWS and are left out",
                 others.len()
             );
         }
-        Ok(own.into_iter().map(|order| order.status).collect())
+        Ok(own)
+    }
+
+    /// Fetch the open orders of the account that other API clients or TWS sent.
+    ///
+    /// Only their sender can cancel them.
+    pub fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        let (_, others) = self.open_orders_by_sender()?;
+        Ok(others)
+    }
+
+    /// The open orders of this client id and those of others, from one answer.
+    fn open_orders_by_sender(
+        &self,
+    ) -> Result<(Vec<BrokerOrderStatus>, Vec<BrokerOrderStatus>), BrokerError> {
+        let (mut own, mut others) = (Vec::new(), Vec::new());
+        for order in self.all_open_orders()? {
+            if order.client_id == self.client_id {
+                own.push(order.status);
+            } else {
+                others.push(order.status);
+            }
+        }
+        Ok((own, others))
     }
 
     /// Fetch every open order of the account, from all API clients and TWS.

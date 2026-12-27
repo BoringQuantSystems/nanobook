@@ -510,6 +510,11 @@ impl Broker for Link<'_> {
         Ok(self.list(|_| true))
     }
 
+    fn open_orders_of_others(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
+        self.call("read the open orders of others")?;
+        Ok(self.list(|order| order.client != self.client))
+    }
+
     fn cancel_order(&self, id: OrderId) -> BrokerResult<()> {
         self.call(&format!("cancel {}", id.0))?;
         let mut world = self.world.borrow_mut();
@@ -812,6 +817,16 @@ audit_file = "audit.jsonl"
             "== kill for {} as client {}",
             link.account, link.client
         ));
+        let is_of_others = |order: &&TrueOrder| {
+            !order.is_over() && order.account == link.account && order.client != link.client
+        };
+        let others = self
+            .world
+            .borrow()
+            .orders
+            .iter()
+            .filter(is_of_others)
+            .count();
         // No wait is long enough for each order that is on its way. One that
         // comes later than the wait is missed, but only while no list shows it.
         let mut late = None;
@@ -852,6 +867,10 @@ audit_file = "audit.jsonl"
         self.require_none_live("kill says that its orders are gone", |order| {
             order.account == link.account && order.client == link.client
         });
+        self.world.borrow_mut().require(
+            report.orders_of_others.is_none_or(|count| count <= others),
+            format!("kill counts no order of its own among the {others} of others"),
+        );
         if report.orders_of_others == Some(0) {
             self.require_none_live("kill says that no order is open", |order| {
                 order.account == link.account

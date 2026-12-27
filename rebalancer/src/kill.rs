@@ -612,18 +612,19 @@ fn signal_runner(
 /// - `guaranteed_kill_switch`: it stops a rebalancer that hangs by force. Then
 ///   it cancels the open orders at the broker and checks that none is left. It
 ///   does this also after a clean exit and when no rebalancer runs.
+///
+/// It is an error when another kill works in this directory.
 pub fn run_kill(config: &Config) -> Result<()> {
     run_kill_with_timeout(config, None)
 }
 
-#[cfg(feature = "guaranteed_kill_switch")]
 pub fn run_kill_with_timeout(config: &Config, cli_timeout_secs: Option<u64>) -> Result<()> {
-    run_two_phase_kill(config, kill_timeout_from_sources(config, cli_timeout_secs))
-}
-
-#[cfg(not(feature = "guaranteed_kill_switch"))]
-pub fn run_kill_with_timeout(config: &Config, cli_timeout_secs: Option<u64>) -> Result<()> {
-    run_graceful_kill(config, kill_timeout_from_sources(config, cli_timeout_secs))
+    let _only_kill = pid_file::lock_kill(Path::new(pid_file::DEFAULT_PID_FILE))?;
+    let timeout = kill_timeout_from_sources(config, cli_timeout_secs);
+    #[cfg(feature = "guaranteed_kill_switch")]
+    return run_two_phase_kill(config, timeout);
+    #[cfg(not(feature = "guaranteed_kill_switch"))]
+    return run_graceful_kill(config, timeout);
 }
 
 /// The rebalancer that a kill command found.
@@ -855,10 +856,9 @@ pub(crate) fn cancel_and_look_again(
     sleep(crate::recovery::LATE_ORDER_WAIT);
     let mut report = first;
     for _ in 0..MAX_LOOKS {
-        // The list of the account does not tell which orders are ours. So it
-        // comes first: the look after it finds ours and cancels them. When there
-        // are none, every live order in the list is of others.
-        let of_account = broker.all_open_orders();
+        // To read this list, an adapter can read ours too, and one of ours can
+        // arrive just then. So the look that cancels ours comes after it.
+        let of_others = broker.open_orders_of_others();
         let look = forceful_cancel_with(broker, &mut *backoff);
         let has_found_none = look.succeeded() && look.attempts == 1;
         report.add(look);
@@ -866,7 +866,7 @@ pub(crate) fn cancel_and_look_again(
             break;
         }
         if has_found_none {
-            match of_account {
+            match of_others {
                 Ok(orders) => {
                     let live = orders.iter().filter(|order| order.is_live()).count();
                     report.orders_of_others = Some(live);
@@ -1145,7 +1145,7 @@ mod tests {
         /// Open orders that this connection cannot cancel. `None`: unreadable.
         of_others: RefCell<Option<Vec<BrokerOrderStatus>>>,
         /// Orders of this connection that arrive one by one, each right before
-        /// the list of the account is read.
+        /// the list of the others is read.
         arriving: RefCell<Vec<u64>>,
     }
 
@@ -1236,14 +1236,15 @@ mod tests {
             Ok(self.orders.borrow().clone())
         }
 
-        fn all_open_orders(&self) -> std::result::Result<Vec<BrokerOrderStatus>, BrokerError> {
+        fn open_orders_of_others(
+            &self,
+        ) -> std::result::Result<Vec<BrokerOrderStatus>, BrokerError> {
             if let Some(id) = self.arriving.borrow_mut().pop() {
                 let order = Self::with_orders(&[id]).orders.into_inner();
                 self.orders.borrow_mut().extend(order);
             }
             let others = self.of_others.borrow().clone();
-            let others = others.ok_or_else(|| BrokerError::Connection("no list".into()))?;
-            Ok([self.orders.borrow().clone(), others].concat())
+            others.ok_or_else(|| BrokerError::Connection("no list".into()))
         }
 
         fn cancel_order(&self, id: OrderId) -> std::result::Result<(), BrokerError> {
@@ -1830,6 +1831,65 @@ timeout_secs = {timeout_secs}
         assert!(error.to_string().contains("stale"), "{error}");
     }
 
+    /// The first kill holds the lock of the rebalancer, and the PID file is from
+    /// before a crash: it names a program that has the same PID now.
+    #[test]
+    #[cfg(unix)]
+    fn a_second_kill_never_signals_the_process_that_a_stale_pid_file_names() {
+        let _lock = match process_state_lock().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+        // This "gateway" of the test never answers, so the first kill works on.
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = test_config_with_kill_timeout(1);
+        config.connection.host = "127.0.0.1".into();
+        config.connection.port = gateway.local_addr().unwrap().port();
+        config.logging.dir = dir.path().join("logs").display().to_string();
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        std::fs::write(pid_file::DEFAULT_PID_FILE, child.id().to_string()).unwrap();
+
+        #[cfg(feature = "guaranteed_kill_switch")]
+        let (first, connection) = {
+            let config = config.clone();
+            let first = thread::spawn(move || run_kill(&config));
+            (first, gateway.accept().unwrap())
+        };
+        // The kill without a broker is done at once. So the test takes its locks.
+        #[cfg(not(feature = "guaranteed_kill_switch"))]
+        let first = {
+            let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
+            let only_kill = pid_file::lock_kill(pid_path).unwrap();
+            let found = find_runner(pid_path).unwrap();
+            assert!(matches!(found, Runner::Gone { .. }));
+            (only_kill, found)
+        };
+        let second = run_kill(&config);
+
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        #[cfg(feature = "guaranteed_kill_switch")]
+        {
+            drop((connection, gateway));
+            first.join().unwrap().unwrap_err();
+        }
+        #[cfg(not(feature = "guaranteed_kill_switch"))]
+        drop((first, gateway));
+        assert!(still_running, "an unrelated process was stopped");
+        let error = second.unwrap_err().to_string();
+        assert!(error.contains("Another kill command works"), "{error}");
+        // It works again when the first one is done.
+        let error = run_kill(&config).unwrap_err().to_string();
+        assert!(error.contains("stale"), "{error}");
+    }
+
     #[test]
     fn an_order_without_a_known_end_is_dangling() {
         let log = |lines: &[&str]| {
@@ -2066,7 +2126,7 @@ timeout_secs = {timeout_secs}
         assert!(broker.orders.borrow().is_empty());
     }
 
-    /// The list of the account shows it, and does not say whose it is.
+    /// It arrives while the kill reads the orders of others.
     #[test]
     #[cfg(feature = "guaranteed_kill_switch")]
     fn an_order_that_only_the_last_list_shows_is_cancelled_too() {

@@ -1033,6 +1033,11 @@ impl Broker for BinanceBroker {
         self.open_orders()
     }
 
+    /// Always empty: an API key can cancel every order of its account.
+    fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        Ok(Vec::new())
+    }
+
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
         let pair = self.pair_of(id)?;
         self.require_client()?.cancel_order(&pair, id.0)?;

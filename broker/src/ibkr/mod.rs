@@ -325,6 +325,10 @@ impl Broker for IbkrBroker {
         Ok(orders.into_iter().map(|order| order.status).collect())
     }
 
+    fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        self.require_client()?.open_orders_of_others()
+    }
+
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
         self.require_client()?.cancel_order(ibkr_order_id(id)?)
     }

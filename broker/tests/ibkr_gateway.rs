@@ -576,6 +576,8 @@ fn the_broker_adapter_lists_the_orders_of_other_clients_separately() {
     };
     let own = Broker::open_orders(&broker).unwrap();
     assert_eq!(ids(own), [Some("mine".to_string())]);
+    let others = broker.open_orders_of_others().unwrap();
+    assert_eq!(ids(others), [Some("other".to_string())]);
     let mut all = ids(broker.all_open_orders().unwrap());
     all.sort();
     assert_eq!(all, [Some("mine".to_string()), Some("other".to_string())]);

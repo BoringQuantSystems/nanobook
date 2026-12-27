@@ -151,6 +151,24 @@ pub trait Broker {
         ))
     }
 
+    /// Get the live orders of the account that this connection cannot cancel.
+    /// Together with [`open_orders`](Self::open_orders) they are
+    /// [`all_open_orders`](Self::all_open_orders).
+    ///
+    /// One answer of the broker tells both that an order is live and whose it
+    /// is. Two lists read one after the other cannot: an order can fill between
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the list is not complete. The default
+    /// implementation always does.
+    fn open_orders_of_others(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        Err(BrokerError::Other(
+            "this broker adapter cannot list the open orders of others".into(),
+        ))
+    }
+
     /// Cancel an order. `Ok` means that the broker confirmed that the order is
     /// no longer live: it is cancelled, or it filled before the cancel.
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError>;

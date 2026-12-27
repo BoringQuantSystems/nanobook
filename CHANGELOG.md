@@ -230,6 +230,10 @@ prices with two decimals.
   and signal a program that has this number now. A start and a look at the runner now
   exclude each other, with a second lock file, `rebalancer.pid.start.lock`. A process that
   hangs in its start makes `kill` fail after five seconds.
+- A second `kill` in the same directory could take the lock that the first one held for the
+  lock of a live rebalancer. When the PID file was from before a crash, it could stop a
+  program that has this number now. One `kill` now works at a time, with the lock file
+  `rebalancer.pid.kill.lock`. A second one fails at once and does nothing.
 - `kill` called a PID file stale although its process was alive. When that process does not
   hold the lock, `kill` now says so and does not end as a success, also in the log.
 - When a run stopped or lost the connection just after it sent an order, the order could
@@ -319,7 +323,7 @@ prices with two decimals.
 
 - `Broker::find_order` looks up an order by client order id, `BrokerError::order_may_be_live`
   tells if it may still be active, and `IbkrClient::all_open_orders` lists the open orders of
-  the whole account.
+  the whole account. `Broker::open_orders_of_others` lists those that you cannot cancel.
 - `run_with_client` runs a rebalance with your own broker and confirmation.
 
 ## [0.20.0] - 2026-12-25
