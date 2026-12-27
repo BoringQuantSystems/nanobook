@@ -1138,8 +1138,13 @@ impl IbkrClient {
         let (mut is_known, mut has_reread) = (false, false);
         // An order of an earlier round can be in no list now.
         let mut seen = BTreeSet::new();
+        let started = Instant::now();
         for round in 0..LOOKUP_ROUNDS {
             if round > 0 {
+                // A slow gateway gets no more rounds after this time.
+                if started.elapsed() >= QUERY_TIMEOUT {
+                    break;
+                }
                 std::thread::sleep(LOOKUP_PAUSE);
             }
             let before = self.open_order_of(symbol, client_order_id)?;
@@ -1647,9 +1652,10 @@ fn recorded_fill(completed: &OrderData) -> f64 {
 }
 
 /// Add the executions that the last status of an open order does not count yet.
+/// When both count the same shares, the executions have the corrected price.
 fn with_executions(open: BrokerOrderStatus, fills: &OrderTracker) -> BrokerOrderStatus {
     let executed = fills.filled().round() as u64;
-    if executed <= open.filled_quantity {
+    if executed == 0 || executed < open.filled_quantity {
         return open;
     }
     let total = open.filled_quantity + open.remaining_quantity;
@@ -2078,6 +2084,39 @@ mod tests {
             currency: "USD".to_string(),
             ..Default::default()
         })
+    }
+
+    /// IBKR can correct a price without a new status for the order.
+    #[test]
+    fn an_open_order_takes_the_corrected_price_of_its_executions() {
+        let open = BrokerOrderStatus {
+            id: OrderId(7),
+            status: OrderState::PartiallyFilled,
+            filled_quantity: 40,
+            remaining_quantity: 60,
+            avg_fill_price_cents: 10_000,
+            symbol: Some(Symbol::new("AAPL")),
+            client_order_id: None,
+        };
+        let look = |executions: &[(&str, f64, f64)]| {
+            let mut fills = OrderTracker::new(0.0);
+            for &(id, shares, price) in executions {
+                fills.apply(&OrderEvent::Execution {
+                    id: id.into(),
+                    shares,
+                    price,
+                });
+            }
+            let found = with_executions(open.clone(), &fills);
+            assert_eq!(found.status, OrderState::PartiallyFilled);
+            (found.filled_quantity, found.avg_fill_price_cents)
+        };
+        let first = ("1.1.01", 40.0, 100.0);
+        assert_eq!(look(&[first, ("1.1.02", 40.0, 99.0)]), (40, 9_900));
+        // Fewer shares than the status counts: an execution is missing.
+        assert_eq!(look(&[("1.1.01", 30.0, 99.0)]), (40, 10_000));
+        assert_eq!(look(&[]), (40, 10_000));
+        assert_eq!(look(&[first, ("2.1.01", 20.0, 103.0)]), (60, 10_100));
     }
 
     #[test]

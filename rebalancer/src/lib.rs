@@ -26,5 +26,8 @@ pub mod reconcile;
 pub mod recovery;
 pub mod risk;
 pub mod target;
+#[cfg(test)]
+#[path = "../../broker/src/test_port.rs"]
+mod test_port;
 mod timestamp;
 pub mod validator;

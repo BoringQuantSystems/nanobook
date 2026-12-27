@@ -10,7 +10,7 @@
 //!
 //! No order leaves the test: the world exists only in memory.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -30,7 +30,7 @@ use crate::audit::{EventAccounts, parse_audit_events};
 use crate::broker::{BrokerGateway, BrokerResult};
 use crate::config::Config;
 use crate::execution::{RunOptions, ShutdownFlag, run_with};
-use crate::kill::verify_no_dangling_orders;
+use crate::kill::{DanglingOrder, verify_no_dangling_orders};
 use crate::random_tape::{Tape, play_all};
 use crate::recovery::{RecoveryAction, recover_with};
 use crate::target::TargetSpec;
@@ -67,6 +67,8 @@ struct TrueOrder {
     /// Shares, below 0 for a sale.
     shares: i64,
     filled: i64,
+    /// The position of the account before the order.
+    held_before: i64,
     life: Life,
     /// The broker lists only the orders of the current day.
     is_of_today: bool,
@@ -140,6 +142,11 @@ impl World {
             self.tell(&format!("BROKEN: {rule}"));
             self.broken = Some(rule);
         }
+    }
+
+    fn held(&self, account: &'static str, symbol: &'static str) -> i64 {
+        let held = self.positions.get(&(account, symbol));
+        held.copied().unwrap_or_default()
     }
 
     fn log_length(&self) -> u64 {
@@ -231,8 +238,7 @@ impl World {
             twin.is_none(),
             format!("no order goes out next to a live one: {twin:?}"),
         );
-        let key = (order.account, order.symbol);
-        let held = self.positions.get(&key).copied().unwrap_or_default();
+        let held = self.held(order.account, order.symbol);
         let after = held + order.shares;
         let target = target.unwrap_or_default();
         let is_closer = (target - after).abs() < (target - held).abs();
@@ -251,6 +257,7 @@ struct Link<'a> {
     client: i32,
     /// Target shares, for the check of each order.
     target: BTreeMap<&'static str, i64>,
+    has_read_open_orders: Cell<bool>,
     shutdown: ShutdownFlag,
 }
 
@@ -298,6 +305,10 @@ impl Link<'_> {
 impl BrokerGateway for Link<'_> {
     fn account_summary(&self) -> BrokerResult<Account> {
         self.call("read the balance")?;
+        self.world.borrow_mut().require(
+            self.has_read_open_orders.get(),
+            "a balance from before the open orders can miss a fill",
+        );
         Ok(Self::balance())
     }
 
@@ -317,6 +328,7 @@ impl BrokerGateway for Link<'_> {
 
     fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
         self.call("read the open orders")?;
+        self.has_read_open_orders.set(true);
         Ok(self.list(|_| true))
     }
 
@@ -340,6 +352,7 @@ impl BrokerGateway for Link<'_> {
         }
         let id = world.next_ids.entry(self.client).or_insert(100);
         *id += 1;
+        let id = *id;
         let signed = match side {
             BrokerSide::Buy => shares as i64,
             BrokerSide::Sell => -(shares as i64),
@@ -347,11 +360,12 @@ impl BrokerGateway for Link<'_> {
         let order = TrueOrder {
             account: self.account,
             client: self.client,
-            id: *id,
+            id,
             reference: client_order_id.map(|id| id.as_str().to_string()),
             symbol: symbol_name,
             shares: signed,
             filled: 0,
+            held_before: world.held(self.account, symbol_name),
             life: Life::Working,
             is_of_today: true,
         };
@@ -632,6 +646,7 @@ audit_file = "audit.jsonl"
             account: ACCOUNTS[self.below(4) % 3 % 2],
             client: 1 + i32::from(self.below(4) == 3),
             target,
+            has_read_open_orders: Cell::new(false),
             shutdown: ShutdownFlag::new(),
         }
     }
@@ -681,6 +696,7 @@ audit_file = "audit.jsonl"
             link.account, link.client, link.target, opts.dry_run, opts.cron_mode
         ));
         let spec = TargetSpec::from_json(&spec.to_string()).unwrap();
+        let open_before = self.open_in_log(link.account);
         let result = self.command(&link, |link| {
             run_with(
                 &self.config(link.account, link.client),
@@ -695,6 +711,31 @@ audit_file = "audit.jsonl"
             .map_err(|error| error.to_string())
         });
         self.tell(&format!("-> {result:?}"));
+        if result == Some(Ok(())) && !opts.dry_run {
+            let open_after = self.open_in_log(link.account);
+            let ends_its_orders = match (&open_before, &open_after) {
+                (Some(before), Some(after)) => after
+                    .iter()
+                    .all(|order| before.iter().any(|old| old.timestamp == order.timestamp)),
+                _ => false,
+            };
+            self.world.borrow_mut().require(
+                ends_its_orders,
+                format!("a complete run logs the end of each of its orders: {open_after:?}"),
+            );
+        }
+    }
+
+    /// The orders of the account without an end in the log. `None`: a crash left
+    /// a log that cannot be read.
+    fn open_in_log(&self, account: &str) -> Option<Vec<DanglingOrder>> {
+        let log = self.dir.join("audit.jsonl");
+        if !log.exists() {
+            return Some(Vec::new());
+        }
+        let mut open = verify_no_dangling_orders(&log).ok()?;
+        open.retain(|order| order.account.as_deref() == Some(account));
+        Some(open)
     }
 
     fn recover(&self) {
@@ -830,7 +871,14 @@ audit_file = "audit.jsonl"
                     format!("the log tells the true end of an order: {:?}", event.data),
                 );
             } else if event.data["reason"] == "not_found_at_broker" {
-                let filled = meant.find(|order| order.filled > 0).cloned();
+                // Of an earlier day only the position is left. An equal trade
+                // of another program can hide the fill there.
+                let filled = meant
+                    .find(|order| {
+                        let held = world.held(order.account, order.symbol);
+                        order.filled > 0 && (order.is_of_today || held != order.held_before)
+                    })
+                    .cloned();
                 world.require(
                     filled.is_none(),
                     format!("an order that filled is not \"not found\": {filled:?}"),
@@ -867,14 +915,17 @@ fn play(tape: &mut Tape) -> Result<(), String> {
                 let (account, client) = (ACCOUNTS[world.tape.below(2)], 9);
                 let id = world.next_ids.entry(client).or_insert(100);
                 *id += 1;
+                let id = *id;
+                let symbol = SYMBOLS[world.tape.below(2)];
                 let order = TrueOrder {
                     account,
                     client,
-                    id: *id,
+                    id,
                     reference: None,
-                    symbol: SYMBOLS[world.tape.below(2)],
+                    symbol,
                     shares: 5,
                     filled: 0,
+                    held_before: world.held(account, symbol),
                     life: Life::Working,
                     is_of_today: true,
                 };

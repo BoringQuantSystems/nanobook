@@ -26,9 +26,10 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 
 Known limits: two runs for one account from two different directories do not see each
 other, so always start the rebalancer in the same directory. A fraction of a share is not
-in the plan. `kill`, `recover` and `run` wait three seconds for an order that an earlier
-program sent last. They do not see it when it reaches the broker later. The websocket
-client for Binance is a building block, not a complete feed.
+in the plan. `recover` and `run` wait three seconds for an order that an earlier program
+sent last, and so does `kill` with the `guaranteed_kill_switch` feature. They do not see
+it when it reaches the broker later. The websocket client for Binance is a building
+block, not a complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
 feature, and does not work on Windows. Binance orders have whole-number quantities, and
@@ -83,6 +84,7 @@ prices with two decimals.
   arrived, filled or ended during the lookup got a wrong or an old answer. The lookup now
   reads the open orders before and after the other lists, and reads all again when the
   order moved. When not every execution is known, the average price is 0, not that of a part.
+  An open order whose price IBKR corrected gets the corrected price.
 - A fill that came after a first refusal did not overrule it. The adapter then reported a
   partly filled order as ended while the rest was live.
 - Late, repeated or lost messages of IBKR gave wrong results in rare cases: a corrected fill
@@ -212,11 +214,12 @@ prices with two decimals.
   exclude each other, with a second lock file, `rebalancer.pid.start.lock`. A process that
   hangs in its start makes `kill` fail after five seconds.
 - `kill` called a PID file stale although its process was alive. When that process does not
-  hold the lock, `kill` now says so and does not end as a success.
+  hold the lock, `kill` now says so and does not end as a success, also in the log.
 - When a run stopped or lost the connection just after it sent an order, the order could
   still be on its way. The next run then saw no open order and could send a second one, and
   `recover` could call a restart safe. When the log has an order without a known end, both
-  now wait three seconds before they read the open orders.
+  now wait three seconds before they read the open orders. A run reads its cash and its
+  positions after that, so a fill in between is in both.
 - A successful `kill` did not tell that orders of other programs were still open in the
   account. It cannot cancel them, but it now counts them in the log and gives a warning.
 - On Windows, a part of `kill` took a live process for one that had ended.

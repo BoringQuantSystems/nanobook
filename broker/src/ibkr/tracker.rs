@@ -670,11 +670,13 @@ fn settle(
 ) -> Result<(), BrokerError> {
     let first = wire.elapsed();
     let mut start = first;
-    let mut last_end = tracker.end();
+    let end_of = |tracker: &OrderTracker| (tracker.end(), tracker.is_contradictory());
+    let mut last_end = end_of(tracker);
     loop {
         // An order that fills or ends after an early refusal has its own late
-        // reports.
-        let end = tracker.end();
+        // reports. So has one whose executions looked complete before a
+        // correction took shares away.
+        let end = end_of(tracker);
         if end != last_end {
             last_end = end;
             start = wire.elapsed().min(first + SETTLE);
@@ -919,6 +921,28 @@ mod tests {
         assert_eq!(report.avg_price, 10.6);
         assert!((report.commission - 0.75).abs() < 1e-9);
         assert!(s.cancels.is_empty());
+    }
+
+    /// The executions name the full size while the correction of `a` is on its
+    /// way. The wait for the last commission starts at the real end.
+    #[test]
+    fn a_full_fill_by_an_uncorrected_execution_does_not_shorten_the_wait() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 50.0, 10.0)),
+            (100, fee("a.1.01", 0.5)),
+            (200, status("Submitted", 50.0, 10.0)),
+            (300, fee("a.1.02", 0.1)),
+            (300, status("Submitted", 10.0, 10.0)),
+            (400, exec("b.1.01", 50.0, 10.0)),
+            (400, fee("b.1.01", 0.5)),
+            (1_900, exec("c.1.01", 40.0, 10.0)),
+            (1_900, status("Filled", 100.0, 10.0)),
+            (1_950, exec("a.1.02", 10.0, 10.0)),
+            (3_300, fee("c.1.01", 0.4)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::Filled);
+        assert!((report.commission - 1.0).abs() < 1e-9, "{report:?}");
     }
 
     #[test]

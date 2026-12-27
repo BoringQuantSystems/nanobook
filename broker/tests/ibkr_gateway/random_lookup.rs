@@ -43,6 +43,8 @@ struct TrueOrder {
     symbol: &'static str,
     reference: &'static str,
     life: Life,
+    /// Its states since the lookup began.
+    recent: Vec<Life>,
     fills: Vec<u32>,
     /// The list of completed orders shows it.
     is_recorded: bool,
@@ -105,6 +107,7 @@ impl World {
                 symbol: ["AAPL", "AAPL", "AAPL", "MSFT"][tape.below(4)],
                 reference: REFERENCES[tape.below(2)],
                 life: Life::Sent,
+                recent: Vec::new(),
                 fills: Vec::new(),
                 is_recorded: false,
             });
@@ -147,6 +150,7 @@ impl World {
             _ if order.is_recorded => return,
             _ => order.is_recorded = true,
         }
+        order.recent.push(order.life);
         self.moves += 1;
         let text = format!("{:?}", self.orders[index]);
         self.tell(&text);
@@ -264,7 +268,6 @@ fn send_record(gateway: &mut Gateway, order: &TrueOrder) {
 struct Seen {
     perm: i32,
     was_visible: bool,
-    was_open: bool,
     filled: u32,
 }
 
@@ -292,9 +295,10 @@ fn check_lookup(
                     (u64::from(seen.filled)..=u64::from(order.filled())).contains(&filled);
                 let is_state_possible = match found.status {
                     OrderState::Filled => order.filled() == TOTAL,
-                    OrderState::Held => seen.was_open || order.life != Life::Sent,
-                    OrderState::Submitted | OrderState::PartiallyFilled => {
-                        seen.was_open || order.life != Life::Sent
+                    OrderState::Held => order.recent.contains(&Life::Held),
+                    OrderState::Submitted => order.recent.contains(&Life::Working) && filled == 0,
+                    OrderState::PartiallyFilled => {
+                        order.recent.contains(&Life::Working) && filled > 0
                     }
                     // Its size is not known without a record.
                     OrderState::Cancelled => order.is_over() && filled == u64::from(order.filled()),
@@ -312,9 +316,20 @@ fn check_lookup(
             }
             Ok(())
         }
-        Err(_) if !is_quiet => Ok(()),
-        Err(_) if before.iter().filter(|seen| seen.was_visible).count() > 1 => Ok(()),
-        Err(_) => Err("a lookup of a quiet order has an answer"),
+        Err(error) if error.contains("orders in AAPL") => {
+            // Before, now, or at any moment of the lookup.
+            let is_visible = |seen: &&Seen| {
+                let order = now(seen);
+                let was_open = |life: &Life| matches!(life, Life::Held | Life::Working);
+                seen.was_visible || order.is_visible() || order.recent.iter().any(was_open)
+            };
+            if before.iter().filter(is_visible).count() < 2 {
+                return Err("one order alone is never ambiguous");
+            }
+            Ok(())
+        }
+        Err(error) if error.contains("no settled record") && !is_quiet => Ok(()),
+        Err(_) => Err("a lookup of a quiet order has an answer, and no other error exists"),
     }
 }
 
@@ -325,6 +340,9 @@ fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
         world.is_first_request = true;
         let reference = REFERENCES[world.tape.below(2)];
         let wanted = |o: &&TrueOrder| o.is_ours() && o.symbol == "AAPL" && o.reference == reference;
+        for order in &mut world.orders {
+            order.recent = vec![order.life];
+        }
         let before: Vec<Seen> = world
             .orders
             .iter()
@@ -332,7 +350,6 @@ fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
             .map(|o| Seen {
                 perm: o.perm,
                 was_visible: o.is_visible(),
-                was_open: o.is_open(),
                 filled: o.filled(),
             })
             .collect();

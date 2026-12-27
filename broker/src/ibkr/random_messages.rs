@@ -71,7 +71,7 @@ impl<'a> Market<'a> {
             outbox: Vec::new(),
             delivered: Vec::new(),
             is_accepted: false,
-            has_fault: lost_at.is_some(),
+            has_fault: false,
             has_lost_message: false,
             last_word_due: 0,
             is_sure: false,
@@ -380,6 +380,7 @@ impl OrderWire for Market<'_> {
             }
             self.now = self.now.max(due);
             if self.lost_at.is_some_and(|lost| lost <= self.now) {
+                self.has_fault = true;
                 return Poll::Lost("lost".into());
             }
             if message == Some(due) {

@@ -655,7 +655,6 @@ struct AllStopped {
     /// How the end was found.
     reason: String,
     /// A live process that can be a rebalancer without a lock.
-    #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
     unclear: Option<u32>,
     #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
     lock: pid_file::HeldLock,
@@ -748,18 +747,10 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
     })?;
     // Also without a runner, its orders can still be live at the broker.
     info!("{reason}. Checking the broker for open orders");
-    let result = cancel_at_broker(&mut audit, last, forced, started, || {
+    let result = cancel_at_broker(&mut audit, last, unclear, forced, started, || {
         cancel_with_ibkr(config)
     });
     drop(lock);
-    let result = result.and_then(|()| match unclear {
-        None => Ok(()),
-        Some(pid) => Err(Error::Aborted(format!(
-            "The orders at the broker are gone, but process {pid} was not stopped and can \
-             send new ones. Look at it: stop it if it is a rebalancer, else remove {}",
-            pid_path.display()
-        ))),
-    });
     result.map_err(|error| match (last, error) {
         (Some(_), error) => error,
         (None, Error::Aborted(message)) => Error::Aborted(format!("{reason}. {message}")),
@@ -891,6 +882,7 @@ fn stop_runner(
 fn cancel_at_broker(
     audit: &mut AuditLog,
     pid: Option<u32>,
+    unclear: Option<u32>,
     runner_forced: bool,
     started: std::time::Instant,
     cancel_fn: impl FnOnce() -> Result<ForcefulCancelReport>,
@@ -918,21 +910,23 @@ fn cancel_at_broker(
             "orders_of_others_count": report.orders_of_others,
         }),
     )?;
+    let result = kill_result(&report, unclear);
     let method = if !runner_forced && report.succeeded() && report.cancelled_order_ids.is_empty() {
         "graceful"
     } else {
         "forced"
     };
+    let mut messages = report.errors.clone();
+    messages.extend(result.as_ref().err().map(Error::to_string));
     log_kill_completed_with_summary(
         audit,
         method,
         report.cancelled_order_ids.len(),
         report.remaining_order_ids.len(),
         started.elapsed().as_secs_f64(),
-        &report.errors,
+        &messages,
     )?;
-
-    if report.succeeded() {
+    if result.is_ok() {
         match report.orders_of_others {
             Some(0) => info!("The account has no open order"),
             Some(count) => warn!(
@@ -944,18 +938,33 @@ fn cancel_at_broker(
                  clients or TWS have open orders in the account"
             ),
         }
-        Ok(())
-    } else if report.verified {
-        Err(Error::Aborted(format!(
-            "Forceful cancellation incomplete: {} orders remain",
-            report.remaining_order_ids.len()
-        )))
-    } else {
-        Err(Error::Aborted(format!(
+    }
+    result
+}
+
+/// `Ok` only when no order is left and no process can send a new one.
+#[cfg(feature = "guaranteed_kill_switch")]
+fn kill_result(report: &ForcefulCancelReport, unclear: Option<u32>) -> Result<()> {
+    if !report.verified {
+        return Err(Error::Aborted(format!(
             "Open orders could not be read, so orders may still be live. \
              Check the broker's interface now. Last error: {}",
             report.errors.last().map_or("none", String::as_str)
-        )))
+        )));
+    }
+    if !report.succeeded() {
+        return Err(Error::Aborted(format!(
+            "Forceful cancellation incomplete: {} orders remain",
+            report.remaining_order_ids.len()
+        )));
+    }
+    match unclear {
+        None => Ok(()),
+        Some(pid) => Err(Error::Aborted(format!(
+            "The orders at the broker are gone, but process {pid} was not stopped and can \
+             send new ones. Look at it: stop it if it is a rebalancer, else remove {}",
+            pid_file::DEFAULT_PID_FILE
+        ))),
     }
 }
 
@@ -988,6 +997,9 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
              The broker was not asked for open orders",
             stopped.reason
         )));
+    }
+    if stopped.unclear.is_some() {
+        return Err(Error::Aborted(stopped.reason));
     }
     info!("{}", stopped.reason);
 
@@ -1026,13 +1038,14 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_port::RefusedPort;
     use nanobook::Symbol;
     use nanobook_broker::error::BrokerError;
     use nanobook_broker::types::{
         Account, BrokerOrder, BrokerOrderStatus, OrderId, OrderState, Position, Quote,
     };
     use std::cell::{Cell, RefCell};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex, OnceLock};
     use std::time::SystemTime;
     use tempfile::NamedTempFile;
 
@@ -1176,11 +1189,13 @@ mod tests {
     }
 
     fn test_config_with_kill_timeout(timeout_secs: u64) -> Config {
+        static REFUSED: LazyLock<RefusedPort> = LazyLock::new(RefusedPort::new);
+        let port = REFUSED.addr().port();
         let toml = format!(
             r#"
 [connection]
 host = "127.0.0.1"
-port = 1
+port = {port}
 client_id = 100
 
 [account]
@@ -1518,7 +1533,7 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, Some(1), false, started, || {
+        cancel_at_broker(&mut audit, Some(1), None, false, started, || {
             Ok(report(&[], &[], true))
         })
         .unwrap();
@@ -1542,12 +1557,12 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, None, false, started, || {
+        cancel_at_broker(&mut audit, None, None, false, started, || {
             Ok(report(&[10, 11], &[], true))
         })
         .unwrap();
         // Nothing to cancel, but the runner did not stop on its own.
-        cancel_at_broker(&mut audit, Some(1), true, started, || {
+        cancel_at_broker(&mut audit, Some(1), None, true, started, || {
             Ok(report(&[], &[], true))
         })
         .unwrap();
@@ -1565,7 +1580,7 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        let error = cancel_at_broker(&mut audit, Some(1), false, started, || {
+        let error = cancel_at_broker(&mut audit, Some(1), None, false, started, || {
             Ok(report(&[10], &[11], true))
         })
         .unwrap_err();
@@ -1602,7 +1617,7 @@ timeout_secs = {timeout_secs}
         let audit_path = dir.path().join("audit.jsonl");
         let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, Some(1), false, started, || {
+        cancel_at_broker(&mut audit, Some(1), None, false, started, || {
             Ok(ForcefulCancelReport {
                 orders_of_others: Some(2),
                 ..report
@@ -1611,6 +1626,27 @@ timeout_secs = {timeout_secs}
         .unwrap();
         let events = crate::audit::parse_audit_events(&audit_path).unwrap();
         assert_eq!(events[1].data["orders_of_others_count"], 2);
+    }
+
+    /// A live process that was not stopped can send new orders. The last record
+    /// of the kill must say so, and not only the exit code.
+    #[test]
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn a_process_that_was_not_stopped_is_in_the_last_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let started = std::time::Instant::now();
+        let error = cancel_at_broker(&mut audit, None, Some(4242), false, started, || {
+            Ok(report(&[], &[], true))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("4242 was not stopped"), "{error}");
+
+        let events = crate::audit::parse_audit_events(&audit_path).unwrap();
+        assert_eq!(events[2].event, "kill_completed");
+        assert_eq!(events[2].data["error_messages"][0], error);
     }
 
     /// Without a complete read of the open orders the kill is not a success.
@@ -1626,7 +1662,7 @@ timeout_secs = {timeout_secs}
             Err(Error::Connection("refused".into())),
         ] {
             let error =
-                cancel_at_broker(&mut audit, Some(1), false, started, || unread).unwrap_err();
+                cancel_at_broker(&mut audit, Some(1), None, false, started, || unread).unwrap_err();
             assert!(error.to_string().contains("could not be read"), "{error}");
         }
         let events = crate::audit::parse_audit_events(&audit_path).unwrap();

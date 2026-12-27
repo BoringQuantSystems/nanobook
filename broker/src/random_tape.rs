@@ -8,6 +8,7 @@
 //! `NANOBOOK_RANDOM_CASES` sets the number of sequences, and
 //! `NANOBOOK_RANDOM_SEED` another seed.
 
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use proptest::collection::vec;
@@ -44,8 +45,10 @@ impl Tape {
     }
 }
 
-fn number_from(variable: &str) -> Option<u64> {
-    std::env::var(variable).ok()?.parse().ok()
+fn number_from<T: FromStr>(variable: &str) -> Option<T> {
+    let text = std::env::var(variable).ok()?;
+    let number = text.parse().ok();
+    Some(number.unwrap_or_else(|| panic!("{variable}={text} is not a number in range")))
 }
 
 /// Play `cases` sequences. `play` returns the story of the sequence and the rule
@@ -56,9 +59,9 @@ pub(crate) fn play_all(
     length: usize,
     play: impl Fn(&mut Tape) -> Result<(), String>,
 ) {
-    let cases = number_from("NANOBOOK_RANDOM_CASES").map_or(cases, |n| n as u32);
+    let cases = number_from("NANOBOOK_RANDOM_CASES").unwrap_or(cases);
     let mut seed = [7_u8; 32];
-    if let Some(number) = number_from("NANOBOOK_RANDOM_SEED") {
+    if let Some(number) = number_from::<u64>("NANOBOOK_RANDOM_SEED") {
         seed[..8].copy_from_slice(&number.to_le_bytes());
     }
     seed[31] = worker;

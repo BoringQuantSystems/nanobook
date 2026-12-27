@@ -50,7 +50,7 @@ For each order that was sent, or about to be sent, without a known end in the lo
 - The order ended: `order_filled` with the filled quantity is added, and `order_submitted` if it is missing.
 - The log says that the broker accepted the order, but the broker does not list it any more: recovery ends with an error that names the order.
 - The log does not say that, the broker does not know the order, and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
-- The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only.
+- The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only. So a fill of an earlier day shows only in the position, and an equal trade of another program can hide it there. The next run reads the real positions.
 
 Recovery compares the log with every live order of the account, also those of TWS and of other API clients. An order that is live at the broker while the log does not know it, or says that it is over, needs a manual review.
 

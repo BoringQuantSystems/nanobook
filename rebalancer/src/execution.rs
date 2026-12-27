@@ -374,7 +374,16 @@ pub(crate) fn run_with(
         None
     };
 
-    // 3. Fetch account summary
+    // 3. Read the open orders first, then the balances and the positions. In
+    // this order a fill in between is in both. The other order could miss it.
+    if has_unknown_order(&audit_path, &config.account.id) {
+        println!("An earlier run left an order without a known end. Waiting for late orders.");
+        sleep(crate::recovery::LATE_ORDER_WAIT);
+    }
+    let open_orders = as_connection_error(client.open_orders())?;
+    audit::log_open_orders_checked(&mut audit, &config.account.id, &open_orders)?;
+
+    // 4. Fetch account summary
     let summary = {
         let _span =
             tracing::info_span!("fetch_account_summary", account = %redacted_id(&config.account))
@@ -393,15 +402,6 @@ pub(crate) fn run_with(
         summary.equity_cents as f64 / 100.0,
         summary.cash_cents as f64 / 100.0,
     );
-
-    // 4. Read the open orders, then the positions. In this order a fill in
-    // between is in the positions. The other order could miss it.
-    if has_unknown_order(&audit_path, &config.account.id) {
-        println!("An earlier run left an order without a known end. Waiting for late orders.");
-        sleep(crate::recovery::LATE_ORDER_WAIT);
-    }
-    let open_orders = as_connection_error(client.open_orders())?;
-    audit::log_open_orders_checked(&mut audit, &config.account.id, &open_orders)?;
 
     // Fetch current positions (convert from broker types to rebalancer types)
     let broker_positions = {

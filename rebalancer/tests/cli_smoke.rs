@@ -1,16 +1,22 @@
 //! G29 CLI entry and S2 exit codes.
 
+#[path = "../../broker/src/test_port.rs"]
+mod test_port;
+
 use std::process::Command;
+use test_port::RefusedPort;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rebalancer")
 }
 
-fn sample_config() -> &'static str {
-    r#"
+fn sample_config(port: &RefusedPort) -> String {
+    let port = port.addr().port();
+    format!(
+        r#"
 [connection]
 host = "127.0.0.1"
-port = 1
+port = {port}
 client_id = 1
 [account]
 id = "DU1"
@@ -22,6 +28,7 @@ type = "cash"
 dir = "./logs"
 audit_file = "audit.jsonl"
 "#
+    )
 }
 
 #[test]
@@ -44,7 +51,8 @@ fn missing_config_creates_log_dir_and_exits_1() {
 #[test]
 fn kill_without_pid_file_exits_nonzero() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), sample_config()).unwrap();
+    let port = RefusedPort::new();
+    std::fs::write(dir.path().join("config.toml"), sample_config(&port)).unwrap();
     let output = Command::new(bin())
         .current_dir(dir.path())
         .args(["--config", "config.toml", "--skip-validation", "kill"])
@@ -64,7 +72,8 @@ fn aborted_error_is_printed_as_its_bare_message() {
     // `Error::Aborted` has its own arm in main: the message is printed as is,
     // without the "Error: execution aborted:" prefix of the generic arm.
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("config.toml"), sample_config()).unwrap();
+    let port = RefusedPort::new();
+    std::fs::write(dir.path().join("config.toml"), sample_config(&port)).unwrap();
     let output = Command::new(bin())
         .current_dir(dir.path())
         .args(["--config", "config.toml", "--skip-validation", "kill"])
