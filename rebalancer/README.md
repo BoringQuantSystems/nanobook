@@ -52,6 +52,8 @@ Known limits:
 - The account can hold US-dollar stocks only. With an option, a bond, a stock in another
   currency or a symbol of more than 8 bytes, `run`, `positions` and `reconcile` stop and
   name that position. `recover` leaves it out, with a warning in the log.
+- After an order without a known end, `run` and `recover` wait three seconds before they
+  read the open orders. They do not see an order that reaches the broker later than that.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
   three seconds apart. It does not see an order that reaches the broker later than that.
   It cancels only the orders of its own client id. Orders of TWS and of other programs
@@ -135,13 +137,15 @@ none of its own client id is left.
 
 `rebalancer run` writes `rebalancer.pid` in the working directory when it starts
 and removes that file when it exits, including after an error. `rebalancer kill`
-reads the PID from that file.
+reads the PID from that file, and a lock tells it whether that process still is a
+rebalancer. Version 0.10.2 and older have neither, so this `kill` cannot stop them: stop
+the old rebalancer and check its open orders **before** you upgrade.
 
 ## Limit prices
 
 A buy, including covering a short, is limited at mid plus the offset in
 `limit_offset_bps`. A sell, including closing a long, is limited at mid minus
-the offset. A close with a quote price of 0 or less is skipped.
+the offset. A quote price of 0 or less stops the whole run before any order is sent.
 
 ## Audit money fields
 

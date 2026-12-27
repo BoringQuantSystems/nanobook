@@ -28,6 +28,8 @@ Common fields:
 
 Recovery requires sequence numbers to be monotonic. Gaps, duplicated sequence numbers, or malformed JSON should be treated as audit-log corruption and escalated to manual review.
 
+A loss of power can leave half a line at the end of the log. `run` and `recover` then stop with an error that names the line. A run writes an order to the log and to the disk before it sends it, so such a half line never is the only record of a sent order. Keep a copy of the log, remove the half line and run recovery again.
+
 ## Recovery actions
 
 | Action | Meaning | Operator response |
@@ -39,8 +41,11 @@ Recovery requires sequence numbers to be monotonic. Gaps, duplicated sequence nu
 
 Recovery reads the last run of the configured account: the next run reads the real positions itself. An order of an earlier run without a known end also counts, until a later run of the same account logs in `open_orders_checked` that the broker shows no open order in that symbol.
 
+When the log has an order without a known end, `run` and `recover` wait three seconds before they read the open orders, because an order can still be on its way to the broker. They do not see an order that arrives later than that.
+
 For each order that was sent, or about to be sent, without a known end in the log, recovery asks the broker with the client order id of that order, never by quantity:
 
+- The log has no client order id for the order, because an older version wrote it: the broker is not asked, nothing is added, and the result is `ManualReview`. Look the order up in the broker's own interface.
 - The order is live, or IBKR holds it as inactive: `order_submitted` is added to the log if it is missing, and the result is `ManualReview`. Run recovery again when the order is over.
 - The order ended: `order_filled` with the filled quantity is added, and `order_submitted` if it is missing.
 - The log says that the broker accepted the order, but the broker does not list it any more: recovery ends with an error that names the order.
@@ -53,7 +58,7 @@ When recovery cannot connect to the broker, it reads the log only. It then never
 
 With `--dry-run`, recovery does not ask the broker about single orders and adds nothing to the log.
 
-A recovery that was interrupted can run again. It adds only what is missing.
+`rebalancer kill` also stops a `recover` that is running: recovery uses the same client id, and the gateway accepts only one connection for it. A recovery that was interrupted can run again. It adds only what is missing.
 
 Recovery never sends an order. It was tested with a simulated broker only.
 
@@ -107,7 +112,7 @@ Expected action: `Restart`, after confirming the broker has no unexpected open o
 
 Audit log includes `order_submitted`, but no fill or completion event.
 
-Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, `recover` without `--dry-run` looks the order up first and adds its end to the log, and the action is `Restart` when it is over. Otherwise check broker order status. If filled, update expectations from broker positions. If still open and not wanted, cancel it before restarting.
+Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, `recover` without `--dry-run` looks the order up first and adds its end to the log, and the action is `Restart` when it is over. An order without a client order id in the log cannot be looked up and stays in `ManualReview`. Otherwise check broker order status. If filled, update expectations from broker positions. If still open and not wanted, cancel it before restarting.
 
 ### Broker has an orphan order
 

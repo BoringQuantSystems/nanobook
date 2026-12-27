@@ -10,7 +10,7 @@ mod ibkr_reconnect_tests {
 
     #[test]
     fn test_connection_state_tracking() {
-        let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Initial state should be Disconnected
         assert_eq!(broker.connection_state(), ConnectionState::Disconnected);
@@ -23,7 +23,7 @@ mod ibkr_reconnect_tests {
 
     #[test]
     fn test_is_connected() {
-        let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Initially not connected
         assert!(!broker.is_connected());
@@ -68,7 +68,7 @@ mod ibkr_reconnect_tests {
 
     #[test]
     fn test_reconnect_failure_not_connected() {
-        let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // reconnect_with_backoff should fail when not connected
         // (because self.client is None, so self.reconnect() will return NotConnected)
@@ -114,8 +114,8 @@ mod ibkr_reconnect_tests {
     #[test]
     fn test_broker_construction() {
         // Test that IbkrBroker can be constructed with different parameters
-        let broker1 = IbkrBroker::new("127.0.0.1", 4001, 100);
-        let broker2 = IbkrBroker::new("127.0.0.1", 4002, 200);
+        let broker1 = IbkrBroker::new("127.0.0.1", 2, 100);
+        let broker2 = IbkrBroker::new("127.0.0.1", 1, 200);
 
         // Both should start in Disconnected state
         assert_eq!(broker1.connection_state(), ConnectionState::Disconnected);

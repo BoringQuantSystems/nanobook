@@ -17,6 +17,11 @@ pub mod kill;
 pub mod observability;
 pub mod pid_file;
 mod process;
+#[cfg(test)]
+mod random_orders;
+#[cfg(test)]
+#[path = "../../broker/src/random_tape.rs"]
+mod random_tape;
 pub mod reconcile;
 pub mod recovery;
 pub mod risk;

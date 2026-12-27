@@ -112,6 +112,23 @@ pub(super) struct OrderTracker {
     /// The shares that corrections took away. A status can be this much below
     /// `status_peak`. A lower one is an old message.
     corrected_down: f64,
+    /// The broker corrected an execution.
+    is_corrected: bool,
+    /// A correction came while the status counted shares without an execution.
+    is_status_doubtful: bool,
+    /// The shares and the average price in the last final status.
+    final_figures: Option<(f64, f64)>,
+    /// The shares that a status was too low by. It is an old message, or the
+    /// report of a correction that takes them away is on its way. The final
+    /// status tells.
+    unexplained_drop: f64,
+    /// The shares and the average price of the highest status that was too low.
+    /// It counts once a correction explains it.
+    doubted: Option<(f64, f64)>,
+    /// `status_filled` is a status plus a later correction. No status named it.
+    is_status_estimated: bool,
+    /// The broker held the order as `Inactive` before it refused it.
+    was_held: bool,
     commissions: HashMap<String, f64>,
     rejected: Option<Rejection>,
     cancel_confirmed: bool,
@@ -125,6 +142,9 @@ struct Rejection {
     /// Code 201 ends an order. The other codes only refuse an order that the
     /// broker has not accepted.
     definitive: bool,
+    /// A status for the end of the order came after the refusal. It names the
+    /// shares that filled before.
+    has_status: bool,
 }
 
 /// Codes that refuse a new order before it is sent to the market: 103
@@ -159,6 +179,13 @@ impl OrderTracker {
             fills: HashMap::new(),
             status_peak: 0.0,
             corrected_down: 0.0,
+            is_corrected: false,
+            is_status_doubtful: false,
+            unexplained_drop: 0.0,
+            doubted: None,
+            is_status_estimated: false,
+            was_held: false,
+            final_figures: None,
             commissions: HashMap::new(),
             rejected: None,
             cancel_confirmed: false,
@@ -173,13 +200,12 @@ impl OrderTracker {
                 filled,
                 avg_price,
             } => {
+                let is_final = is_terminal_status(status);
+                self.was_held |= status == "Inactive" && self.rejected.is_none();
                 // A final status stays. A late "Submitted" cannot revive the order.
                 if !self.status.as_deref().is_some_and(is_terminal_status) {
-                    if status != "Inactive"
-                        && !is_terminal_status(status)
-                        && self.rejected.as_ref().is_some_and(|r| !r.definitive)
-                    {
-                        self.rejected = None;
+                    if status != "Inactive" && !is_final {
+                        self.overrule_refusal();
                     }
                     self.status = Some(status.clone());
                 }
@@ -187,7 +213,30 @@ impl OrderTracker {
                 // broker corrects an execution.
                 let lowest = self.status_peak - self.corrected_down;
                 let allowed = *filled >= self.status_filled || *filled + QTY_EPS >= lowest;
+                if let Some(rejection) = &mut self.rejected
+                    && (is_final || status == "Inactive")
+                {
+                    rejection.has_status = true;
+                }
+                if is_final && filled.is_finite() {
+                    let is_repeat = !self.is_corrected
+                        && self.final_figures.is_some_and(|(known, _)| known > *filled);
+                    if !is_repeat {
+                        self.final_figures = Some((*filled, *avg_price));
+                    }
+                }
+                if self.final_figures.is_some() {
+                    self.unexplained_drop = 0.0;
+                } else if !allowed && filled.is_finite() {
+                    self.unexplained_drop = self.unexplained_drop.max(lowest - filled);
+                    if self.doubted.is_none_or(|(known, _)| known <= *filled) {
+                        self.doubted = Some((*filled, *avg_price));
+                    }
+                }
                 if filled.is_finite() && allowed {
+                    self.is_status_doubtful = false;
+                    self.is_status_estimated = false;
+                    self.doubted = None;
                     self.status_filled = *filled;
                     self.status_peak = self.status_peak.max(*filled);
                     if avg_price.is_finite() && *avg_price > 0.0 {
@@ -202,7 +251,8 @@ impl OrderTracker {
                     .get(base)
                     .is_none_or(|known| revision >= split_execution_id(&known.id).1);
                 if newer && shares.is_finite() && price.is_finite() {
-                    let status_has_all = self.status_filled + QTY_EPS >= self.executed();
+                    self.overrule_refusal();
+                    let gap = self.status_filled - self.executed();
                     let earlier = self.fills.insert(
                         base.to_string(),
                         Fill {
@@ -214,14 +264,27 @@ impl OrderTracker {
                     if let Some(earlier) = earlier
                         && (earlier.shares != *shares || earlier.price != *price)
                     {
-                        self.corrected_down += (earlier.shares - shares).max(0.0);
-                        // The last status still counts the first version.
-                        if status_has_all {
+                        self.is_corrected = true;
+                        let drop = (earlier.shares - shares).max(0.0);
+                        self.corrected_down += drop;
+                        self.unexplained_drop -= drop;
+                        // The last status still counts the first version, unless
+                        // it already agrees with the new one.
+                        let agrees = (self.status_filled - self.executed()).abs() < QTY_EPS;
+                        // Is a gap another fill, or this correction? Only the
+                        // next status can tell. Until then, the lower number
+                        // counts.
+                        let is_doubtful = gap > QTY_EPS;
+                        self.is_status_doubtful |= is_doubtful && !agrees;
+                        let is_lower = *shares <= earlier.shares;
+                        if gap > -QTY_EPS && !agrees && (is_lower || !is_doubtful) {
                             self.status_filled =
                                 (self.status_filled + shares - earlier.shares).max(0.0);
                             self.status_peak = self.status_peak.max(self.status_filled);
                             self.status_avg_price = 0.0;
+                            self.is_status_estimated = true;
                         }
+                        self.trust_an_explained_status();
                     }
                 }
             }
@@ -239,6 +302,7 @@ impl OrderTracker {
                     self.rejected = Some(Rejection {
                         reason: message.clone(),
                         definitive: true,
+                        has_status: self.status.as_deref().is_some_and(is_terminal_status),
                     });
                 }
                 202 => self.cancel_confirmed = true,
@@ -248,11 +312,34 @@ impl OrderTracker {
                     self.rejected = Some(Rejection {
                         reason: format!("[{code}] {message}"),
                         definitive: false,
+                        has_status: false,
                     });
                 }
                 _ => {}
             },
         }
+    }
+
+    /// A status that looked too low counts when the corrections explain it and
+    /// the number in use does not fit the executions.
+    fn trust_an_explained_status(&mut self) {
+        let lowest = self.status_peak - self.corrected_down;
+        let fits = (self.status_filled - self.executed()).abs() < QTY_EPS;
+        if let Some((filled, avg_price)) = self.doubted
+            && !fits
+            && filled + QTY_EPS >= lowest
+            && filled < self.status_filled
+        {
+            self.status_filled = filled;
+            self.status_avg_price = avg_price;
+            self.is_status_estimated = false;
+            self.doubted = None;
+        }
+    }
+
+    /// The broker works on the order after all. Code 201 stays.
+    fn overrule_refusal(&mut self) {
+        self.rejected = self.rejected.take().filter(|r| r.definitive);
     }
 
     /// True once the broker reported any state or fill of the order.
@@ -264,22 +351,33 @@ impl OrderTracker {
         self.fills.values().map(|f| f.shares).sum()
     }
 
+    /// The shares and the average price that the broker named. The final status
+    /// is newer than every other one. Those can count a fill that was corrected
+    /// before its execution report arrived.
+    fn named(&self) -> (f64, f64) {
+        self.final_figures
+            .unwrap_or((self.status_filled, self.status_avg_price))
+    }
+
     /// Filled shares: the larger of the status report and the execution reports.
     pub(super) fn filled(&self) -> f64 {
-        self.status_filled.max(self.executed())
+        self.named().0.max(self.executed())
     }
 
     pub(super) fn avg_price(&self) -> f64 {
         let executed = self.executed();
+        let (named, price) = self.named();
+        let has_price = price.is_finite() && price > 0.0;
         // The execution reports are exact, and a correction reaches them first.
         // The average of a status counts only when it covers more shares.
-        if self.status_avg_price > 0.0 && self.status_filled > executed + QTY_EPS {
-            return self.status_avg_price;
-        }
-        if executed > 0.0 {
+        if executed > 0.0 && !(has_price && named > executed + QTY_EPS) {
             return self.fills.values().map(|f| f.shares * f.price).sum::<f64>() / executed;
         }
-        self.status_avg_price
+        if has_price {
+            price
+        } else {
+            self.status_avg_price
+        }
     }
 
     /// True when the execution of this commission belongs to this order.
@@ -292,7 +390,18 @@ impl OrderTracker {
         self.fills
             .values()
             .filter_map(|f| self.commissions.get(&f.id))
-            .sum()
+            // `sum` of nothing is -0.0.
+            .fold(0.0, |total, amount| total + amount)
+    }
+
+    fn is_rejected(&self) -> bool {
+        matches!(self.end(), Some(OrderEnd::Rejected(_)))
+    }
+
+    /// True when `Inactive` names the end of an order that was inactive before.
+    /// That status can be the old message, so a fill can follow.
+    fn may_be_an_old_status(&self) -> bool {
+        self.is_inactive() && self.was_held
     }
 
     fn is_inactive(&self) -> bool {
@@ -304,7 +413,11 @@ impl OrderTracker {
         if self.total > 0.0 && self.filled() + QTY_EPS >= self.total {
             return Some(OrderEnd::Filled);
         }
-        if let Some(rejection) = &self.rejected {
+        // IBKR can hold an inactive order after a first refusal, and still fill
+        // it. Then only the answer to a cancel tells.
+        if let Some(rejection) = &self.rejected
+            && (rejection.definitive || self.not_found || !self.is_inactive())
+        {
             return Some(OrderEnd::Rejected(rejection.reason.clone()));
         }
         match self.status.as_deref() {
@@ -328,37 +441,89 @@ impl OrderTracker {
 
     /// True when every filled share has an execution and a commission report.
     pub(super) fn is_settled(&self) -> bool {
-        self.executed() + QTY_EPS >= self.status_filled
+        !self.is_contradictory()
+            && self.executed() + QTY_EPS >= self.named().0
+            && !self.price_differs_from_the_end()
             && self
                 .fills
                 .values()
                 .all(|f| self.commissions.contains_key(&f.id))
     }
 
+    /// True when the final status names another average price than the
+    /// executions: the correction of a price is on its way. IBKR can round the
+    /// average to a cent.
+    fn price_differs_from_the_end(&self) -> bool {
+        self.final_figures.is_some_and(|(_, price)| {
+            price > 0.0 && !self.fills.is_empty() && (price - self.avg_price()).abs() > 0.005
+        })
+    }
+
+    /// True when a commission can be for a fill that is not reported yet. It can
+    /// also belong to another order.
+    fn has_unknown_commission(&self) -> bool {
+        self.commissions.keys().any(|id| !self.has_execution(id))
+    }
+
     /// True when no fill can be missing: the order filled in full, a final
     /// status named its fills, or the broker refused it at the start.
     pub(super) fn shares_are_final(&self) -> bool {
         match self.end() {
+            Some(_) if self.is_contradictory() => false,
             None => false,
             Some(OrderEnd::Filled) => self.filled() + QTY_EPS >= self.total,
             Some(_) => {
                 self.status.as_deref().is_some_and(is_terminal_status)
-                    || !self.was_accepted() && self.rejected.as_ref().is_some_and(|r| r.definitive)
+                    || self.rejected.as_ref().is_some_and(|r| r.has_status)
             }
         }
     }
 
-    /// True when only code 202 says that the order is cancelled. The notice
-    /// names no shares, so a fill can still be on its way.
-    fn is_cancelled_without_status(&self) -> bool {
-        self.end() == Some(OrderEnd::Cancelled)
-            && !self.status.as_deref().is_some_and(is_terminal_status)
+    /// True when only a notice says that the order is over: code 202, or 201 for
+    /// an accepted order. A notice names no shares, so a fill can still be on
+    /// its way.
+    fn is_over_without_status(&self) -> bool {
+        match self.end() {
+            Some(OrderEnd::Cancelled) => !self.status.as_deref().is_some_and(is_terminal_status),
+            Some(OrderEnd::Rejected(_)) => {
+                self.was_accepted() && self.rejected.as_ref().is_some_and(|r| !r.has_status)
+            }
+            Some(OrderEnd::Filled) | None => false,
+        }
     }
 
-    /// True when a status names more shares than the corrected executions. It
-    /// is an old message, or it counts a new fill whose report is missing.
-    fn contradicts_a_correction(&self) -> bool {
-        self.corrected_down > 0.0 && self.status_filled > self.executed() + QTY_EPS
+    /// True when the reports cannot all be right, so another one must follow.
+    fn is_contradictory(&self) -> bool {
+        // The status is an old message, or it counts a new fill whose report is
+        // missing.
+        let status_is_above_a_correction = (self.corrected_down > 0.0 || self.is_status_doubtful)
+            && self.named().0 > self.executed() + QTY_EPS;
+        // The final status counts every fill. The executions can hold more only
+        // while a correction is missing, and the shares of a status go down only
+        // for a correction.
+        let executed = self.executed();
+        let differs_from_the_end = self.final_figures.is_some_and(|(end, _)| {
+            let is_corrected = self.is_corrected || end + QTY_EPS < self.status_peak;
+            executed > end + QTY_EPS || is_corrected && end > executed + QTY_EPS
+        });
+        // More than the whole order: a fill is corrected, and the report of the
+        // correction is on its way.
+        let is_too_much = self.total > 0.0 && self.filled() > self.total + QTY_EPS;
+        status_is_above_a_correction
+            || differs_from_the_end
+            || is_too_much
+            || self.unexplained_drop > QTY_EPS
+            || self.misses_a_correction()
+    }
+
+    /// True when a commission names a newer version of a known execution.
+    fn misses_a_correction(&self) -> bool {
+        self.commissions.keys().any(|id| {
+            let (base, revision) = split_execution_id(id);
+            self.fills
+                .get(base)
+                .is_some_and(|known| revision > split_execution_id(&known.id).1)
+        })
     }
 
     /// State in the broker-neutral form. An order counts as open until its
@@ -366,8 +531,8 @@ impl OrderTracker {
     pub(super) fn state(&self) -> OrderState {
         let open = match self.end() {
             Some(OrderEnd::Filled) => self.filled() + QTY_EPS < self.total,
-            _ => self.is_cancelled_without_status(),
-        };
+            _ => self.is_over_without_status(),
+        } || self.is_contradictory();
         match self.end().filter(|_| !open) {
             Some(OrderEnd::Filled) => OrderState::Filled,
             Some(OrderEnd::Cancelled) => OrderState::Cancelled,
@@ -503,9 +668,18 @@ fn settle(
     order_id: i32,
     cancelled_at: Option<Duration>,
 ) -> Result<(), BrokerError> {
-    let start = wire.elapsed();
+    let first = wire.elapsed();
+    let mut start = first;
+    let mut last_end = tracker.end();
     loop {
-        let deadline = if tracker.is_cancelled_without_status() {
+        // An order that fills or ends after an early refusal has its own late
+        // reports.
+        let end = tracker.end();
+        if end != last_end {
+            last_end = end;
+            start = wire.elapsed().min(first + SETTLE);
+        }
+        let deadline = if tracker.is_over_without_status() && !tracker.is_rejected() {
             cancelled_at.unwrap_or(start) + CANCEL_CONFIRM
         } else {
             start + SETTLE
@@ -517,13 +691,20 @@ fn settle(
             None => return Ok(()),
             // A refusal is followed by a final status that carries any fills.
             Some(OrderEnd::Rejected(_)) => {
-                tracker.is_inactive() || tracker.status.as_deref().is_some_and(is_terminal_status)
+                tracker.status.is_some()
+                    && !tracker.may_be_an_old_status()
+                    && !tracker.is_over_without_status()
+                    && !tracker.has_unknown_commission()
+                    && tracker.is_settled()
             }
             Some(OrderEnd::Cancelled) => {
                 tracker.status.as_deref().is_some_and(is_terminal_status) && tracker.is_settled()
             }
+            // The executions alone can hold a fill whose correction is on its
+            // way, so a status has to agree.
             Some(OrderEnd::Filled) => {
-                tracker.filled() + QTY_EPS >= tracker.total && tracker.is_settled()
+                let is_named = !tracker.is_status_estimated || tracker.final_figures.is_some();
+                is_named && tracker.named().0 + QTY_EPS >= tracker.total && tracker.is_settled()
             }
         };
         if done {
@@ -538,11 +719,11 @@ fn settle(
             Err(e) => return Err(e),
         }
     }
-    if tracker.is_cancelled_without_status() {
+    if tracker.is_over_without_status() {
         return Err(BrokerError::OrderUnconfirmed {
             order_id: u64::try_from(order_id).ok(),
             filled_quantity: tracker.filled().round() as u64,
-            reason: "a cancel notice came, but no status that names the filled shares".into(),
+            reason: "a notice ended the order, but no status names the filled shares".into(),
         });
     }
     Ok(())
@@ -554,12 +735,13 @@ fn finish(
     order_id: i32,
 ) -> Result<OrderReport, BrokerError> {
     let filled = tracker.filled();
-    if tracker.contradicts_a_correction() {
+    if tracker.is_contradictory() {
         return Err(BrokerError::OrderUnconfirmed {
             order_id: u64::try_from(order_id).ok(),
             filled_quantity: filled.round() as u64,
             reason: format!(
-                "the status names {filled} shares, the corrected executions {}",
+                "the reports disagree: the last status names {} shares, the executions {}",
+                tracker.named().0,
                 tracker.executed()
             ),
         });
@@ -922,6 +1104,41 @@ mod tests {
         assert_eq!(s.run(100.0, 30_000).unwrap().outcome, OrderOutcome::Filled);
     }
 
+    /// A fill proves that the order works, also before the first status.
+    #[test]
+    fn a_fill_overrules_an_early_refusal() {
+        let refused_then_filled = || {
+            vec![
+                (100, notice(110, "price variation")),
+                (200, exec("e1.01.01", 40.0, 10.0)),
+            ]
+        };
+        let mut s =
+            script(refused_then_filled()).on_cancel(vec![(20, status("Cancelled", 40.0, 10.0))]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!((report.filled, s.cancels.len()), (40.0, 1));
+
+        let mut s = script(refused_then_filled());
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 40);
+
+        // Code 201 ends an order. What it filled before stays, once a status
+        // confirms that it is all.
+        let mut s = script(vec![
+            (100, notice(201, "Order rejected")),
+            (200, exec("e1.01.01", 40.0, 10.0)),
+            (300, status("Cancelled", 40.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 40.0);
+        assert!(s.cancels.is_empty());
+
+        let mut s = script(vec![
+            (100, notice(201, "Order rejected")),
+            (200, exec("e1.01.01", 40.0, 10.0)),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 40);
+    }
+
     #[test]
     fn a_refusal_code_for_a_live_order_does_not_end_it() {
         let mut s = script(vec![
@@ -1180,5 +1397,218 @@ mod tests {
         });
         assert_eq!(t.state(), OrderState::Cancelled);
         assert_eq!(t.filled(), 4.0);
+    }
+
+    // The random test in `random_messages` found the faults below.
+
+    #[test]
+    fn a_correction_counts_once() {
+        // The status counts the correction before its execution arrives.
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (200, status("Submitted", 60.0, 10.0)),
+            (300, exec("a.1.02", 60.0, 10.0)),
+            (400, status("Cancelled", 60.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::PartialFill);
+        assert_eq!(report.filled, 60.0);
+
+        // A gap between the status and the executions can be a fill or the
+        // correction. It never proves that the order is over.
+        let mut s = script(vec![
+            (100, exec("a.1.01", 1.0, 10.0)),
+            (200, status("Submitted", 58.0, 10.0)),
+            (300, exec("a.1.03", 43.0, 10.0)),
+            (400, status("Submitted", 43.0, 10.0)),
+            (9_000, status("Cancelled", 43.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 43.0);
+        assert!(s.now >= at(9_000));
+    }
+
+    #[test]
+    fn the_final_status_waits_for_the_executions_that_it_corrects() {
+        // Fewer shares than before, or another price: the correction is late.
+        for (shares, price) in [(35.0, 10.0), (40.0, 11.0)] {
+            let mut s = script(vec![
+                (100, exec("a.1.01", 40.0, 10.0)),
+                (100, fee("a.1.01", 1.0)),
+                (200, status("Submitted", 40.0, 10.0)),
+                (300, status("Cancelled", shares, price)),
+                (900, exec("a.1.02", shares, price)),
+                (900, fee("a.1.02", 0.9)),
+            ]);
+            let report = s.run(100.0, 30_000).unwrap();
+            assert_eq!((report.filled, report.avg_price), (shares, price));
+            assert_eq!(report.commission, 0.9);
+        }
+        // The correction never comes, or the corrected fill comes late.
+        for events in [
+            vec![
+                (100, exec("a.1.01", 40.0, 10.0)),
+                (200, status("Cancelled", 35.0, 10.0)),
+            ],
+            vec![
+                (100, status("Cancelled", 35.0, 10.0)),
+                (200, exec("a.1.01", 40.0, 10.0)),
+            ],
+        ] {
+            assert_eq!(unconfirmed(script(events).run(100.0, 30_000)), 40);
+        }
+    }
+
+    #[test]
+    fn a_full_fill_waits_for_a_correction_on_its_way() {
+        // The commission names a newer version of the execution.
+        let newer_fee = (200, fee("a.1.02", 0.6));
+        // The status counts less than the executions.
+        let lower_status = (200, status("Submitted", 90.0, 10.0));
+        for sign in [newer_fee, lower_status] {
+            let mut s = script(vec![
+                (100, exec("a.1.01", 60.0, 10.0)),
+                sign,
+                (300, exec("b.1.01", 40.0, 10.0)),
+                (1_000, exec("a.1.02", 50.0, 10.0)),
+                (9_000, status("Cancelled", 90.0, 10.0)),
+            ]);
+            let report = s.run(100.0, 30_000).unwrap();
+            assert_eq!(report.outcome, OrderOutcome::PartialFill);
+            assert_eq!(report.filled, 90.0);
+        }
+        // More than the whole order cannot be right.
+        let mut s = script(vec![
+            (100, exec("a.1.01", 70.0, 10.0)),
+            (200, exec("b.1.01", 40.0, 10.0)),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 110);
+    }
+
+    #[test]
+    fn a_rejected_order_keeps_its_fills_and_their_commission() {
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, exec("a.1.01", 40.0, 10.0)),
+            (300, notice(201, "rejected")),
+            (300, status("Cancelled", 40.0, 10.0)),
+            (900, fee("a.1.01", 0.4)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!((report.filled, report.commission), (40.0, 0.4));
+
+        // An accepted order can have fills that no message has named yet.
+        let mut s = script(vec![
+            (100, status("Submitted", 0.0, 0.0)),
+            (200, notice(201, "rejected")),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
+        // A commission can belong to a fill whose execution is late.
+        let mut s = script(vec![
+            (100, fee("a.1.01", 0.4)),
+            (200, notice(201, "rejected")),
+            (300, status("Inactive", 0.0, 0.0)),
+            (900, exec("a.1.01", 40.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 40.0);
+        // After a lost connection, code 201 alone does not say "nothing filled".
+        let mut s = script(vec![
+            (100, notice(201, "rejected")),
+            (200, Poll::Lost("gone".into())),
+        ]);
+        assert!(matches!(
+            s.run(100.0, 30_000),
+            Err(BrokerError::ConnectionLost { .. })
+        ));
+    }
+
+    #[test]
+    fn an_order_that_ibkr_holds_after_a_first_refusal_is_cancelled() {
+        let mut s = script(vec![
+            (100, notice(110, "price variation")),
+            (200, status("Inactive", 0.0, 0.0)),
+        ])
+        .on_cancel(vec![(20, status("Cancelled", 0.0, 0.0))]);
+        assert!(s.run(100.0, 30_000).is_err());
+        assert_eq!(s.cancels.len(), 1);
+        // Without an answer to the cancel, it can still fill.
+        let mut s = script(vec![
+            (100, notice(110, "price variation")),
+            (200, status("Inactive", 0.0, 0.0)),
+        ]);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
+    }
+
+    #[test]
+    fn a_correction_that_adds_shares_does_not_explain_a_lower_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 41.0, 10.0)),
+            (200, exec("b.1.01", 27.0, 10.0)),
+            (300, status("Submitted", 68.0, 10.0)),
+            (400, status("Submitted", 63.0, 10.0)),
+            (500, exec("a.1.02", 73.0, 10.0)),
+            (1_500, exec("b.1.02", 22.0, 10.0)),
+            (9_000, status("Cancelled", 95.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 95.0);
+    }
+
+    /// The statuses count a correction before its execution arrives.
+    #[test]
+    fn a_low_status_counts_once_its_correction_arrives() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 75.0, 10.0)),
+            (200, exec("b.1.01", 9.0, 10.0)),
+            (200, status("Submitted", 84.0, 10.0)),
+            (300, status("Submitted", 76.0, 10.0)),
+            (400, exec("a.1.02", 91.0, 10.0)),
+            (400, status("Submitted", 92.0, 10.0)),
+            (500, exec("b.1.02", 1.0, 10.0)),
+            (9_000, status("Cancelled", 92.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 92.0);
+        assert!(s.now >= at(9_000));
+    }
+
+    /// The corrected status is an estimate, so it does not prove the full fill.
+    #[test]
+    fn a_correction_to_the_full_size_waits_for_another_correction() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (200, exec("b.1.01", 52.0, 10.0)),
+            (300, status("Submitted", 92.0, 10.0)),
+            (300, fee("a.1.01", 0.4)),
+            (300, fee("b.1.01", 0.5)),
+            (400, fee("a.1.02", 0.5)),
+            (400, exec("a.1.02", 48.0, 10.0)),
+            (1_400, exec("b.1.02", 50.0, 10.0)),
+            (9_000, status("Cancelled", 98.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 98.0);
+    }
+
+    #[test]
+    fn an_old_inactive_status_after_a_rejection_leaves_time_for_a_fill() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 1.0, 10.0)),
+            (200, status("Inactive", 1.0, 10.0)),
+            (250, status("Submitted", 1.0, 10.0)),
+            (300, notice(201, "rejected")),
+            (400, status("Inactive", 1.0, 10.0)),
+            (1_400, exec("b.1.01", 1.0, 10.0)),
+            (1_500, status("Cancelled", 2.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 2.0);
+    }
+
+    /// The time for late reports starts again when the end changes.
+    #[test]
+    fn a_fill_after_a_first_refusal_has_time_for_its_commission() {
+        let mut s = script(vec![
+            (100, notice(110, "price variation")),
+            (1_900, exec("a.1.01", 100.0, 10.0)),
+            (1_900, status("Filled", 100.0, 10.0)),
+            (3_000, fee("a.1.01", 1.0)),
+        ]);
+        assert_eq!(s.run(100.0, 30_000).unwrap().commission, 1.0);
     }
 }

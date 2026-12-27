@@ -52,3 +52,4 @@ guaranteed_kill_switch = []
 [dev-dependencies]
 time = { version = "0.3", features = ["macros"] }
 tempfile = "3"
+proptest = "1.5"

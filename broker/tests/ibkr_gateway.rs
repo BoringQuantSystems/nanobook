@@ -6,6 +6,11 @@
 //! the reports, not that a live gateway sends them in this form.
 #![cfg(feature = "ibkr")]
 
+#[path = "ibkr_gateway/random_lookup.rs"]
+mod random_lookup;
+#[path = "../src/random_tape.rs"]
+mod random_tape;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -692,15 +697,15 @@ fn a_held_order_is_live_until_it_is_over() {
         PLACE => gw.status(req[1].parse().unwrap(), "Inactive", 0, 100),
         ALL_OPEN_ORDERS => {
             looks += 1;
-            // Two requests make one look at the list.
-            if looks <= 2 {
+            // Two requests make one look at the list, and a lookup looks twice.
+            if looks <= 4 {
                 gw.open_order(CLIENT_ID, 90, "DU1", "parked", "Inactive");
             }
             gw.send("53|1|");
         }
         EXECUTIONS => gw.send(&format!("55|1|{}|", req[2])),
         COMPLETED_ORDERS => {
-            gw.completed_order(55, "parked", "Inactive", 0);
+            gw.completed_order(90, "parked", "Inactive", 0);
             gw.send("102|");
         }
         _ => {}
@@ -1167,15 +1172,195 @@ fn a_lookup_sees_an_order_that_opens_in_between() {
 
     let own_fill = |gw: &mut Gateway| gw.execution(CLIENT_ID, 71, "f1.01.01", 40, "late");
     let found = find_late(own_fill, |_| {}, submitted).unwrap().unwrap();
-    assert_eq!(found.status, OrderState::Submitted);
+    assert_eq!(found.status, OrderState::PartiallyFilled);
+    assert_eq!((found.filled_quantity, found.remaining_quantity), (40, 60));
+    assert_eq!(found.avg_fill_price_cents, 5_050);
+    // IBKR holds an order that filled in part.
+    let found = find_late(own_fill, |_| {}, held).unwrap().unwrap();
+    assert_eq!(
+        (found.status, found.filled_quantity),
+        (OrderState::Held, 40)
+    );
     // The fill of an earlier order says nothing about the open one.
     let old_fill = |gw: &mut Gateway| gw.execution(CLIENT_ID, 70, "f1.01.01", 40, "late");
     let error = find_late(old_fill, |_| {}, submitted).unwrap_err();
+    assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
+    // The record of an earlier order does not hide the new one.
+    let old_end = |gw: &mut Gateway| gw.completed_order(70, "late", "Cancelled", 0);
+    let error = find_late(|_| {}, old_end, submitted).unwrap_err();
     assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
     // Without IBKR's number, a record can belong to any order.
     let unnamed = |gw: &mut Gateway| gw.completed_order_with("late", "Cancelled", 0, "0");
     let error = find_late(old_fill, unnamed, |_| {}).unwrap_err();
     assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
+}
+
+/// The answers to a lookup of the order "moving", by the number of the round.
+/// The list of open orders is read twice in a round, each time with two requests.
+fn find_moving(
+    open: fn(&mut Gateway, usize),
+    executed: fn(&mut Gateway, usize),
+    completed: fn(&mut Gateway, usize),
+) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+    let (mut lists, mut rounds) = (0, 0);
+    let (client, _) = connect(move |gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            open(gw, lists / 2);
+            lists += 1;
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            executed(gw, rounds);
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            completed(gw, rounds);
+            rounds += 1;
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    client.find_order(&aapl(), "moving")
+}
+
+/// One read each of the open orders, the executions and the completed orders
+/// can miss an order that moves from one to the other.
+#[test]
+fn a_lookup_follows_an_order_that_moves_while_it_reads() {
+    // It ends after the executions were read. The record names all its shares.
+    let open_once = |gw: &mut Gateway, look: usize| {
+        if look == 0 {
+            gw.open_order(CLIENT_ID, 71, "DU1", "moving", "Submitted");
+        }
+    };
+    let fills = |gw: &mut Gateway, round: usize| {
+        gw.execution(CLIENT_ID, 71, "f1.01.01", 40, "moving");
+        if round > 0 {
+            gw.execution(CLIENT_ID, 71, "f2.01.01", 60, "moving");
+        }
+    };
+    let filled = |gw: &mut Gateway, _| gw.completed_order(71, "moving", "Filled", 100);
+    for open in [open_once, |_: &mut Gateway, _: usize| {}] {
+        let found = find_moving(open, fills, filled).unwrap().unwrap();
+        assert_eq!(found.status, OrderState::Filled);
+        assert_eq!(found.filled_quantity, 100);
+        assert_eq!(found.avg_fill_price_cents, 5_050);
+    }
+    // Without a record, the last fill still counts.
+    let found = find_moving(open_once, fills, |_, _| {}).unwrap().unwrap();
+    assert_eq!(found.filled_quantity, 100);
+    let found = find_moving(|_, _| {}, fills, |_, _| {}).unwrap().unwrap();
+    assert_eq!(found.filled_quantity, 100);
+
+    // The executions never show all the shares, so the price is not known.
+    let first = |gw: &mut Gateway, _| gw.execution(CLIENT_ID, 71, "f1.01.01", 40, "moving");
+    let found = find_moving(|_, _| {}, first, filled).unwrap().unwrap();
+    assert_eq!(
+        (found.filled_quantity, found.avg_fill_price_cents),
+        (100, 0)
+    );
+
+    // It was open, and then no list has it. That is not "no such order".
+    let error = find_moving(open_once, |_, _| {}, |_, _| {}).unwrap_err();
+    assert!(error.to_string().contains("no settled record"), "{error}");
+    assert!(
+        find_moving(|_, _| {}, |_, _| {}, |_, _| {})
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// An order that was open at the first look ends without a fill and has no
+/// record yet. The other order with the same reference is not the answer.
+#[test]
+fn a_lookup_remembers_an_order_that_is_in_no_list_any_more() {
+    let open_once = |gw: &mut Gateway, look: usize| {
+        if look == 0 {
+            gw.open_order(CLIENT_ID, 72, "DU1", "moving", "Submitted");
+        }
+    };
+    let fills = |gw: &mut Gateway, round: usize| {
+        if round > 0 {
+            gw.execution(CLIENT_ID, 71, "f1.01.01", 100, "moving");
+        }
+    };
+    let error = find_moving(open_once, fills, |_, _| {}).unwrap_err();
+    assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
+}
+
+/// Another program can send an option order with the same reference.
+#[test]
+fn a_lookup_leaves_out_other_kinds_of_contract() {
+    fn altered(kind: &str, currency: &str, mut send: impl FnMut(&str, &str)) {
+        send(kind, "USD");
+        send("STK", currency);
+    }
+    let (client, _) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            altered("OPT", "EUR", |kind, currency| {
+                let mut fields: Vec<String> = OPEN_ORDER.split('|').map(str::to_string).collect();
+                (fields[3], fields[4]) = ("AAPL".into(), kind.into());
+                fields[10] = currency.into();
+                fields[23] = "open".into();
+                gw.send(&fields.join("|"));
+            });
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            altered("OPT", "EUR", |kind, currency| {
+                gw.send(&format!(
+                    "11|-1|51|1|AAPL|{kind}||0.0|||ISLAND|{currency}|AAPL|NMS|e{kind}.1.01|\
+                     20260102  12:04:56|DU1|ISLAND|BOT|40|50.5|9|{CLIENT_ID}|0|40|50.5|fill||||2|"
+                ));
+            });
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            altered("OPT", "EUR", |kind, currency| {
+                let mut fields: Vec<String> =
+                    COMPLETED_ORDER.split('|').map(str::to_string).collect();
+                fields[3] = kind.into();
+                fields[9] = currency.into();
+                fields[22] = "end".into();
+                gw.send(&fields.join("|"));
+            });
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    for reference in ["open", "fill", "end"] {
+        let found = client.find_order(&aapl(), reference).unwrap();
+        assert!(found.is_none(), "{reference}: {found:?}");
+    }
+}
+
+/// A kill reads the list once and then cancels every order in it.
+#[test]
+fn a_listed_order_is_cancelled_without_a_new_list() {
+    let (client, log) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            for id in [50, 51, 52] {
+                gw.open_order(CLIENT_ID, id, "DU1", "", "Submitted");
+            }
+            gw.open_order(CLIENT_ID, 60, "DU2", "", "Submitted");
+            gw.open_order(CLIENT_ID + 1, 61, "DU1", "", "Submitted");
+            gw.send("53|1|");
+        }
+        CANCEL => gw.status(req[2].parse().unwrap(), "Cancelled", 0, 100),
+        _ => {}
+    });
+    let client = client.restricted_to("DU1");
+    for order in client.open_orders().unwrap() {
+        client.cancel_order(order.id.0 as i32).unwrap();
+    }
+    assert_eq!((count(&log, CANCEL), count(&log, ALL_OPEN_ORDERS)), (3, 2));
+    for foreign in [60, 61] {
+        assert!(client.cancel_order(foreign).is_err());
+    }
+    // The list of one account says nothing about another one.
+    let client = client.restricted_to("DU2");
+    assert!(client.cancel_order(50).is_err());
+    assert_eq!(count(&log, CANCEL), 3);
 }
 
 #[test]

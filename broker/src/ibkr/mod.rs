@@ -3,6 +3,8 @@
 pub mod client;
 pub mod market_data;
 pub mod orders;
+#[cfg(test)]
+mod random_messages;
 mod tracker;
 
 use nanobook::Symbol;

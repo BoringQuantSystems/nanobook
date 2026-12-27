@@ -333,7 +333,7 @@ mod tests {
         Config {
             connection: ConnectionConfig {
                 host: "127.0.0.1".into(),
-                port: 4002,
+                port: 1,
                 client_id: 1,
                 timeout_secs: 30,
             },

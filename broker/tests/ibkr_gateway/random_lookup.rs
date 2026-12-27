@@ -1,0 +1,423 @@
+//! Lookups while the orders move at the gateway.
+//!
+//! [`World`] knows the truth about a few orders: ours and those of another
+//! account, another API client and an option, with order numbers and references
+//! that repeat. Between two requests an order can arrive, fill, wait or end, and
+//! its completed record comes late. Every answer of the client must have been
+//! true at some moment of the lookup.
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nanobook_broker::ibkr::client::IbkrClient;
+use nanobook_broker::types::{BrokerOrderStatus, OrderState};
+
+use super::random_tape::{Tape, play_all};
+use super::{
+    ALL_OPEN_ORDERS, CANCEL, CLIENT_ID, COMPLETED_ORDER, COMPLETED_ORDERS, EXECUTIONS, Gateway,
+    OPEN_ORDER, aapl, connect,
+};
+
+const TOTAL: u32 = 100;
+const REFERENCES: [&str; 2] = ["first", "second"];
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Life {
+    /// On its way to IBKR.
+    Sent,
+    Working,
+    Held,
+    Filled,
+    Cancelled,
+    Refused,
+}
+
+#[derive(Debug)]
+struct TrueOrder {
+    perm: i32,
+    client: i32,
+    id: i32,
+    account: &'static str,
+    kind: &'static str,
+    symbol: &'static str,
+    reference: &'static str,
+    life: Life,
+    fills: Vec<u32>,
+    /// The list of completed orders shows it.
+    is_recorded: bool,
+}
+
+impl TrueOrder {
+    fn filled(&self) -> u32 {
+        self.fills.iter().sum()
+    }
+
+    fn is_open(&self) -> bool {
+        matches!(self.life, Life::Working | Life::Held)
+    }
+
+    fn is_over(&self) -> bool {
+        matches!(self.life, Life::Filled | Life::Cancelled | Life::Refused)
+    }
+
+    /// Our account, and a US stock. The reference decides the rest.
+    fn is_ours(&self) -> bool {
+        self.account == "DU1" && self.kind == "STK"
+    }
+
+    fn is_own(&self) -> bool {
+        self.account == "DU1" && self.client == CLIENT_ID
+    }
+
+    /// True when some list of the gateway shows it.
+    fn is_visible(&self) -> bool {
+        self.is_open() || self.is_recorded || !self.fills.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct World {
+    tape: Tape,
+    orders: Vec<TrueOrder>,
+    /// The first request of a lookup sees the orders as the test does.
+    is_first_request: bool,
+    moves: usize,
+    cancels: Vec<i32>,
+    story: String,
+}
+
+impl World {
+    /// Order numbers are new in each sequence, because the client remembers them.
+    fn new(mut tape: Tape, first_id: i32) -> Self {
+        let mut orders: Vec<TrueOrder> = Vec::new();
+        for n in 0..1 + tape.below(4) as i32 {
+            let client = CLIENT_ID + i32::from(tape.one_in(4));
+            // Two clients can use the same number.
+            let free = |id| !orders.iter().any(|o| (o.client, o.id) == (client, id));
+            let id = (first_id..).find(|id| free(*id)).unwrap();
+            orders.push(TrueOrder {
+                perm: first_id + n,
+                client,
+                id,
+                account: ["DU1", "DU1", "DU1", "DU2"][tape.below(4)],
+                kind: ["STK", "STK", "STK", "OPT"][tape.below(4)],
+                symbol: ["AAPL", "AAPL", "AAPL", "MSFT"][tape.below(4)],
+                reference: REFERENCES[tape.below(2)],
+                life: Life::Sent,
+                fills: Vec::new(),
+                is_recorded: false,
+            });
+        }
+        let mut world = Self {
+            tape,
+            orders,
+            ..Self::default()
+        };
+        for _ in 0..world.tape.below(8) {
+            world.step();
+        }
+        world
+    }
+
+    fn tell(&mut self, text: &str) {
+        let _ = writeln!(self.story, "  {text}");
+    }
+
+    /// One order takes one step.
+    fn step(&mut self) {
+        let index = self.tape.below(self.orders.len());
+        let choice = self.tape.below(8);
+        let shares = 1 + self.tape.below(TOTAL as usize) as u32;
+        let order = &mut self.orders[index];
+        match (order.life, choice) {
+            (Life::Sent, 0) => order.life = Life::Refused,
+            (Life::Sent, _) => order.life = Life::Working,
+            (Life::Working | Life::Held, 0) => order.life = Life::Cancelled,
+            (Life::Working, 1) => order.life = Life::Held,
+            (Life::Held, 1) => order.life = Life::Working,
+            (Life::Held, 2) => order.life = Life::Refused,
+            (Life::Working | Life::Held, _) => {
+                order.life = Life::Working;
+                order.fills.push(shares.min(TOTAL - order.filled()));
+                if order.filled() == TOTAL {
+                    order.life = Life::Filled;
+                }
+            }
+            _ if order.is_recorded => return,
+            _ => order.is_recorded = true,
+        }
+        self.moves += 1;
+        let text = format!("{:?}", self.orders[index]);
+        self.tell(&text);
+    }
+
+    fn move_on(&mut self) {
+        // The client looks up to five times. The world is calm after a while.
+        let is_first = std::mem::take(&mut self.is_first_request);
+        if !is_first && self.moves < 12 && self.tape.one_in(3) {
+            for _ in 0..1 + self.tape.below(3) {
+                self.step();
+            }
+        }
+    }
+
+    fn answer(&mut self, gateway: &mut Gateway, request: &[String]) {
+        self.move_on();
+        self.tell(&format!("request {}", request[0]));
+        match request[0].as_str() {
+            ALL_OPEN_ORDERS => {
+                for order in self.orders.iter().filter(|o| o.is_open()) {
+                    send_open(gateway, order);
+                }
+                gateway.send("53|1|");
+            }
+            EXECUTIONS => {
+                for order in &self.orders {
+                    for (n, shares) in order.fills.iter().enumerate() {
+                        send_fill(gateway, order, n, *shares);
+                    }
+                }
+                gateway.send(&format!("55|1|{}|", request[2]));
+            }
+            COMPLETED_ORDERS => {
+                for order in self.orders.iter().filter(|o| o.is_recorded) {
+                    send_record(gateway, order);
+                }
+                gateway.send("102|");
+            }
+            CANCEL => {
+                let id: i32 = request[2].parse().unwrap();
+                self.cancels.push(id);
+                let mut own = self.orders.iter_mut();
+                let open = own.find(|o| o.client == CLIENT_ID && o.id == id && o.is_open());
+                if let Some(order) = open {
+                    order.life = Life::Cancelled;
+                    let filled = order.filled();
+                    gateway.status(id, "Cancelled", filled, TOTAL - filled);
+                } else {
+                    gateway.error(id, 10147, "OrderId that needs to be cancelled is not found");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send_open(gateway: &mut Gateway, order: &TrueOrder) {
+    let status = match order.life {
+        Life::Held => "Inactive",
+        _ => "Submitted",
+    };
+    let mut fields: Vec<String> = OPEN_ORDER.split('|').map(str::to_string).collect();
+    fields[1] = order.id.to_string();
+    (fields[3], fields[4]) = (order.symbol.into(), order.kind.into());
+    fields[20] = order.account.into();
+    fields[23] = order.reference.into();
+    fields[24] = order.client.to_string();
+    fields[25] = order.perm.to_string();
+    fields[94] = status.into();
+    gateway.send(&fields.join("|"));
+    let (id, perm, client, filled) = (order.id, order.perm, order.client, order.filled());
+    let price = if filled > 0 { "50.5" } else { "0" };
+    gateway.send(&format!(
+        "3|{id}|{status}|{filled}|{}|{price}|{perm}|0|{price}|{client}||0|",
+        TOTAL - filled
+    ));
+}
+
+fn send_fill(gateway: &mut Gateway, order: &TrueOrder, n: usize, shares: u32) {
+    let TrueOrder {
+        perm,
+        client,
+        id,
+        account,
+        kind,
+        symbol,
+        reference,
+        ..
+    } = order;
+    gateway.send(&format!(
+        "11|-1|{id}|1|{symbol}|{kind}||0.0|||ISLAND|USD|{symbol}|NMS|p{perm}f{n}.1.01|\
+         20260102  12:04:56|{account}|ISLAND|BOT|{shares}|50.5|{perm}|{client}|0|{shares}|50.5|\
+         {reference}||||2|"
+    ));
+}
+
+fn send_record(gateway: &mut Gateway, order: &TrueOrder) {
+    let mut fields: Vec<String> = COMPLETED_ORDER.split('|').map(str::to_string).collect();
+    (fields[2], fields[3]) = (order.symbol.into(), order.kind.into());
+    fields[19] = order.account.into();
+    fields[22] = order.reference.into();
+    fields[23] = order.perm.to_string();
+    fields[77] = match order.life {
+        Life::Filled => "Filled",
+        Life::Refused => "Inactive",
+        _ => "Cancelled",
+    }
+    .into();
+    fields[87] = order.filled().to_string();
+    gateway.send(&fields.join("|"));
+}
+
+/// What a lookup can show of the orders, taken before it and after it.
+struct Seen {
+    perm: i32,
+    was_visible: bool,
+    was_open: bool,
+    filled: u32,
+}
+
+fn check_lookup(
+    world: &World,
+    before: &[Seen],
+    moves: usize,
+    found: &Result<Option<BrokerOrderStatus>, String>,
+) -> Result<(), &'static str> {
+    let now = |seen: &Seen| world.orders.iter().find(|o| o.perm == seen.perm).unwrap();
+    let is_quiet = world.moves == moves;
+    match found {
+        Ok(None) if before.iter().any(|seen| seen.was_visible) => {
+            Err("an order that some list shows is found")
+        }
+        Ok(None) => Ok(()),
+        Ok(Some(found)) => {
+            if before.iter().filter(|seen| seen.was_visible).count() > 1 {
+                return Err("one answer never describes two orders");
+            }
+            let fits = |seen: &&Seen| {
+                let order = now(seen);
+                let filled = found.filled_quantity;
+                let is_fill_possible =
+                    (u64::from(seen.filled)..=u64::from(order.filled())).contains(&filled);
+                let is_state_possible = match found.status {
+                    OrderState::Filled => order.filled() == TOTAL,
+                    OrderState::Held => seen.was_open || order.life != Life::Sent,
+                    OrderState::Submitted | OrderState::PartiallyFilled => {
+                        seen.was_open || order.life != Life::Sent
+                    }
+                    // Its size is not known without a record.
+                    OrderState::Cancelled => order.is_over() && filled == u64::from(order.filled()),
+                    OrderState::Rejected => {
+                        order.life == Life::Refused && filled == u64::from(order.filled())
+                    }
+                    OrderState::Pending => false,
+                };
+                let is_price_right = [0, 5_050].contains(&found.avg_fill_price_cents)
+                    && (filled > 0 || found.avg_fill_price_cents == 0);
+                is_fill_possible && is_state_possible && is_price_right
+            };
+            if before.iter().filter(fits).count() == 0 {
+                return Err("the answer fits an order");
+            }
+            Ok(())
+        }
+        Err(_) if !is_quiet => Ok(()),
+        Err(_) if before.iter().filter(|seen| seen.was_visible).count() > 1 => Ok(()),
+        Err(_) => Err("a lookup of a quiet order has an answer"),
+    }
+}
+
+fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
+    let (reference, before, moves) = {
+        let mut world = shared.lock().unwrap();
+        world.tell("lookup");
+        world.is_first_request = true;
+        let reference = REFERENCES[world.tape.below(2)];
+        let wanted = |o: &&TrueOrder| o.is_ours() && o.symbol == "AAPL" && o.reference == reference;
+        let before: Vec<Seen> = world
+            .orders
+            .iter()
+            .filter(wanted)
+            .map(|o| Seen {
+                perm: o.perm,
+                was_visible: o.is_visible(),
+                was_open: o.is_open(),
+                filled: o.filled(),
+            })
+            .collect();
+        (reference, before, world.moves)
+    };
+    let found = client
+        .find_order(&aapl(), reference)
+        .map_err(|error| error.to_string());
+    let mut world = shared.lock().unwrap();
+    let text = format!("{reference}: {found:?}");
+    world.tell(&text);
+    let rule = check_lookup(&world, &before, moves, &found);
+    let story = world.story.clone();
+    drop(world);
+    rule.map_err(|rule| format!("{rule}\n{story}"))?;
+
+    // The list of our open orders, and then a cancel of any number.
+    let was_open = |shared: &Mutex<World>| -> Vec<i32> {
+        let world = shared.lock().unwrap();
+        let own = world.orders.iter().filter(|o| o.is_own() && o.is_open());
+        own.map(|o| o.id).collect()
+    };
+    let first = was_open(shared);
+    let listed = client.open_orders().map_err(|e| e.to_string())?;
+    let listed: Vec<i32> = listed.iter().map(|order| order.id.0 as i32).collect();
+    let last = was_open(shared);
+    let mut world = shared.lock().unwrap();
+    let text = format!("open before {first:?}, listed {listed:?}, open after {last:?}");
+    world.tell(&text);
+    let is_own = |id: &i32| world.orders.iter().any(|o| o.is_own() && o.id == *id);
+    if first
+        .iter()
+        .any(|id| last.contains(id) && !listed.contains(id))
+        || !listed.iter().all(is_own)
+    {
+        return Err(format!(
+            "the list has every open order of this client\n{}",
+            world.story
+        ));
+    }
+    let count = world.orders.len();
+    let pick = world.tape.below(count);
+    let id = world.orders[pick].id;
+    drop(world);
+    let result = client.cancel_order(id).map_err(|error| error.to_string());
+    let mut world = shared.lock().unwrap();
+    let text = format!("cancel {id}: {result:?}");
+    world.tell(&text);
+    let own = world.orders.iter().find(|o| o.is_own() && o.id == id);
+    let is_live = own.is_some_and(TrueOrder::is_open);
+    if own.is_none() && !world.cancels.is_empty() {
+        return Err(format!("only an own order is cancelled\n{}", world.story));
+    }
+    if result.is_ok() && (is_live || own.is_none()) {
+        return Err(format!(
+            "a confirmed cancel ends the order\n{}",
+            world.story
+        ));
+    }
+    Ok(())
+}
+
+/// Every request waits for the gateway, so many clients play side by side.
+const WORKERS: u8 = 32;
+
+#[test]
+fn a_lookup_agrees_with_the_truth_while_the_orders_move() {
+    std::thread::scope(|scope| {
+        for worker in 0..WORKERS {
+            scope.spawn(move || play_as(worker));
+        }
+    });
+}
+
+fn play_as(worker: u8) {
+    let shared: Arc<Mutex<World>> = Arc::default();
+    let server = Arc::clone(&shared);
+    let (client, _) = connect(move |gateway, request| {
+        server.lock().unwrap().answer(gateway, request);
+    });
+    let client = client.restricted_to("DU1");
+    let next_id = AtomicI32::new(1_000);
+    play_all(worker, 4, 120, |tape| {
+        let first_id = next_id.fetch_add(10, Ordering::Relaxed);
+        *shared.lock().unwrap() = World::new(std::mem::take(tape), first_id);
+        play(&client, &shared)
+    });
+}

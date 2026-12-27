@@ -66,6 +66,12 @@ const CLOSE_WAIT: Duration = Duration::from_secs(3);
 /// Time to look for a left-over end marker in the open-order channel.
 const MARKER_WAIT: Duration = Duration::from_millis(20);
 
+/// How often [`IbkrClient::find_order`] reads everything while the order moves.
+const LOOKUP_ROUNDS: usize = 5;
+
+/// Pause between these rounds, so that IBKR can write its records.
+const LOOKUP_PAUSE: Duration = Duration::from_millis(100);
+
 /// Close a connection without blocking the caller for long.
 ///
 /// Dropping a `Client` waits for its reader thread. While the socket is down
@@ -205,6 +211,9 @@ pub struct IbkrClient {
     /// Set when reports may be missing. Only a reconnect clears it.
     unreliable: AtomicBool,
     sent: Mutex<HashMap<i32, SentOrder>>,
+    /// Orders of this client id that a list of open orders showed in the
+    /// account. An earlier connection can have sent them.
+    listed: Mutex<HashSet<i32>>,
     /// Highest order id in any report, from any client. IBKR wants the id of a
     /// new order above all of them.
     highest_order_id: AtomicI32,
@@ -248,6 +257,7 @@ impl IbkrClient {
             account: None,
             unreliable: AtomicBool::new(false),
             sent: Mutex::new(HashMap::new()),
+            listed: Mutex::new(HashSet::new()),
             highest_order_id: AtomicI32::new(0),
             has_sent: AtomicBool::new(false),
             best_quotes: Mutex::new(HashMap::new()),
@@ -270,6 +280,7 @@ impl IbkrClient {
             if self.has_sent.load(Ordering::SeqCst) {
                 self.close();
             }
+            self.forget_listed();
             self.account = Some(account.to_string());
         }
         self
@@ -307,6 +318,12 @@ impl IbkrClient {
         self.updates
             .lock()
             .map_err(|_| BrokerError::Other("order-update stream lock poisoned".into()))
+    }
+
+    fn lock_listed(&self) -> Result<MutexGuard<'_, HashSet<i32>>, BrokerError> {
+        self.listed
+            .lock()
+            .map_err(|_| BrokerError::Other("listed-order set poisoned".into()))
     }
 
     fn lock_sent(&self) -> Result<MutexGuard<'_, HashMap<i32, SentOrder>>, BrokerError> {
@@ -394,8 +411,15 @@ impl IbkrClient {
         self.client.as_ref().ok_or_else(not_connected)
     }
 
+    fn forget_listed(&mut self) {
+        if let Ok(listed) = self.listed.get_mut() {
+            listed.clear();
+        }
+    }
+
     /// Close the connection. The streams go first: they keep the socket open.
     fn close(&mut self) {
+        self.forget_listed();
         if let Ok(sent) = self.sent.get_mut() {
             sent.clear();
         }
@@ -576,9 +600,16 @@ impl IbkrClient {
     /// What this connection sent went to its own account. The number of any
     /// other order says nothing about its account, so the broker has to.
     fn require_own_order(&self, order_id: i32) -> Result<(), BrokerError> {
-        let is_known = self.account.is_none() || self.lock_sent()?.contains_key(&order_id);
-        let is_open = |order: BrokerOrderStatus| order.id.0 == order_id as u64;
-        if is_known || self.open_orders()?.into_iter().any(is_open) {
+        let is_known =
+            || -> Result<bool, BrokerError> {
+                Ok(self.lock_sent()?.contains_key(&order_id)
+                    || self.lock_listed()?.contains(&order_id))
+            };
+        if self.account.is_none() || is_known()? {
+            return Ok(());
+        }
+        self.all_open_orders()?;
+        if is_known()? {
             return Ok(());
         }
         Err(BrokerError::CancelReject {
@@ -1049,7 +1080,13 @@ impl IbkrClient {
             book.apply(&update)?;
         }
         self.require_reliable()?;
-        book.into_open_orders(self.account.as_deref())
+        let open = book.into_open_orders(self.account.as_deref())?;
+        let own = open
+            .iter()
+            .filter(|order| order.client_id == self.client_id);
+        self.lock_listed()?
+            .extend(own.filter_map(|order| i32::try_from(order.status.id.0 as i64).ok()));
+        Ok(open)
     }
 
     /// Request the open orders, wait for an end marker, and drop every other
@@ -1078,13 +1115,16 @@ impl IbkrClient {
     /// the current trading day. `Ok(None)` means that IBKR knows no such order
     /// for that period.
     ///
+    /// An average price of 0 means that IBKR did not list all the executions.
+    ///
     /// Compare `filled_quantity` with the size of the order: when IBKR lists
     /// executions but no completed record, the state is `Cancelled` even if the
     /// order filled in full.
     ///
     /// # Errors
     ///
-    /// Also when several orders carry the client order id and one answer cannot
+    /// Also when the order was open during the look and IBKR does not tell how it
+    /// ended, and when several orders carry the client order id and one answer cannot
     /// describe them: several open ones, several finished ones, or executions
     /// whose order IBKR does not name next to an order that it names.
     pub fn find_order(
@@ -1092,50 +1132,89 @@ impl IbkrClient {
         symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
-        let find_open = || -> Result<Option<IbkrOpenOrder>, BrokerError> {
-            let mut open = self.all_open_orders()?;
-            open.retain(|order| {
-                order.status.client_order_id.as_deref() == Some(client_order_id)
-                    && order.status.symbol == Some(*symbol)
-            });
-            if open.len() > 1 {
-                return Err(ambiguous(symbol, client_order_id, open.len()));
+        // The order can arrive, fill and end while the reads run, so no single
+        // read tells its state. One round of reads does when the list of open
+        // orders shows the same before and after it.
+        let (mut is_known, mut has_reread) = (false, false);
+        // An order of an earlier round can be in no list now.
+        let mut seen = BTreeSet::new();
+        for round in 0..LOOKUP_ROUNDS {
+            if round > 0 {
+                std::thread::sleep(LOOKUP_PAUSE);
             }
-            Ok(open.pop())
-        };
-        // Open orders go first. An order that ends in between shows up in the
-        // executions or in the completed orders, which are read later.
-        if let Some(open) = find_open()? {
-            return Ok(Some(open.status));
-        }
+            let before = self.open_order_of(symbol, client_order_id)?;
+            let (fills, mut perm_ids, completed) = {
+                let updates = self.lock_updates()?;
+                let updates = updates.as_ref().ok_or_else(not_connected)?;
+                let (fills, perm_ids) = self.executions_of(updates, symbol, client_order_id)?;
+                let completed = self.completed_order(symbol, client_order_id)?;
+                self.pump(updates)?;
+                self.require_reliable()?;
+                (fills, perm_ids, completed)
+            };
+            let open = self.open_order_of(symbol, client_order_id)?;
 
-        let (fills, mut perm_ids, completed) = {
-            let updates = self.lock_updates()?;
-            let updates = updates.as_ref().ok_or_else(not_connected)?;
-            let (fills, perm_ids) = self.executions_of(updates, symbol, client_order_id)?;
-            let completed = self.completed_order(symbol, client_order_id)?;
-            self.pump(updates)?;
-            self.require_reliable()?;
-            (fills, perm_ids, completed)
-        };
-        // Only a record of a completed order shows that it is over. Without one,
-        // the order can have reached IBKR after the first look at the open
-        // orders. An inactive order can be one that IBKR holds.
-        let is_over = completed.as_ref().is_some_and(|data| {
-            orders::map_ibkr_order_status(&data.order_state.status) != OrderState::Held
-        });
-        let open = if is_over { None } else { find_open()? };
-        perm_ids.extend(completed.as_ref().map(|data| data.order.perm_id));
-        perm_ids.extend(open.as_ref().map(|order| order.perm_id));
-        if perm_ids.len() > 1 {
-            // One answer cannot describe them: their fills would be mixed. 0,
-            // which means that IBKR did not tell the number, can be any order.
-            return Err(ambiguous(symbol, client_order_id, perm_ids.len()));
+            let number = |order: &IbkrOpenOrder| order.perm_id;
+            perm_ids.extend(completed.as_ref().map(|data| data.order.perm_id));
+            // One answer cannot describe two orders: their fills would be mixed.
+            // 0 means that IBKR did not tell the number. In one round it can be
+            // any order. Later the same order can have its number.
+            seen.extend(perm_ids.iter().chain(before.as_ref().map(|o| &o.perm_id)));
+            seen.extend(open.as_ref().map(number));
+            seen.remove(&0);
+            if seen.len() > 1 {
+                return Err(ambiguous(symbol, client_order_id, seen.len()));
+            }
+            let is_same = before.as_ref().map(number) == open.as_ref().map(number);
+            // A fill of an order that is in no list: it was over before this
+            // round only when an earlier round knew the order.
+            let is_over = open.is_some() || completed.is_some() || is_known;
+            is_known = is_known || before.is_some() || open.is_some() || fills.filled() > 0.0;
+            if !is_same || (is_known && !is_over) {
+                continue;
+            }
+            perm_ids.extend(open.as_ref().map(number));
+            if perm_ids.len() > 1 {
+                return Err(ambiguous(symbol, client_order_id, perm_ids.len()));
+            }
+            // The record of the completed order can count a fill that came
+            // after the executions were read.
+            let recorded = completed.as_ref().map_or(0.0, recorded_fill);
+            if open.is_none() && recorded > fills.filled() && !has_reread {
+                has_reread = true;
+                continue;
+            }
+            let found = match open {
+                Some(open) => Some(with_executions(open.status, &fills)),
+                None => finished_order(symbol, client_order_id, &fills, completed),
+            };
+            // "No such order" is wrong for an order that was open a moment ago.
+            if found.is_some() || !is_known {
+                return Ok(found);
+            }
         }
-        Ok(match open {
-            Some(open) => Some(open.status),
-            None => finished_order(symbol, client_order_id, &fills, completed),
-        })
+        Err(BrokerError::Connection(format!(
+            "IBKR has no settled record of the order {client_order_id} in {symbol} yet: \
+             look it up again"
+        )))
+    }
+
+    /// The one open order with this client order id.
+    fn open_order_of(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<IbkrOpenOrder>, BrokerError> {
+        let mut open = self.all_open_orders()?;
+        open.retain(|order| {
+            order.is_usd_stock
+                && order.status.client_order_id.as_deref() == Some(client_order_id)
+                && order.status.symbol == Some(*symbol)
+        });
+        if open.len() > 1 {
+            return Err(ambiguous(symbol, client_order_id, open.len()));
+        }
+        Ok(open.pop())
     }
 
     /// Executions of the current day for one client order id, and IBKR's own
@@ -1163,7 +1242,7 @@ impl IbkrClient {
             self.note(&update)?;
             if let OrderUpdate::ExecutionData(data) = &update
                 && data.execution.order_reference == client_order_id
-                && data.contract.symbol.to_string() == symbol.as_str()
+                && is_stock_in(&data.contract, symbol)
                 // The request names the account, but this stream has the
                 // reports of the whole login.
                 && self.is_our_account(&data.execution.account_number)
@@ -1195,7 +1274,7 @@ impl IbkrClient {
         wait_for_stream_end(&subscription, QUERY_TIMEOUT, "completed orders", |update| {
             if let ibapi::orders::Orders::OrderData(data) = update
                 && data.order.order_ref == client_order_id
-                && data.contract.symbol.to_string() == symbol.as_str()
+                && is_stock_in(&data.contract, symbol)
                 && self.is_our_account(&data.order.account)
             {
                 found.retain(|known| known.order.perm_id != data.order.perm_id);
@@ -1560,6 +1639,37 @@ fn new_order_id(counter: i32, highest_seen: i32) -> Result<i32, BrokerError> {
         .ok_or_else(|| BrokerError::Order("there is no free IBKR order id left".into()))
 }
 
+/// The filled shares in the record of a completed order.
+fn recorded_fill(completed: &OrderData) -> f64 {
+    Some(completed.order.filled_quantity)
+        .filter(|quantity| quantity.is_finite() && *quantity < 1e15)
+        .unwrap_or(0.0)
+}
+
+/// Add the executions that the last status of an open order does not count yet.
+fn with_executions(open: BrokerOrderStatus, fills: &OrderTracker) -> BrokerOrderStatus {
+    let executed = fills.filled().round() as u64;
+    if executed <= open.filled_quantity {
+        return open;
+    }
+    let total = open.filled_quantity + open.remaining_quantity;
+    BrokerOrderStatus {
+        status: match open.status {
+            _ if executed >= total => OrderState::Filled,
+            OrderState::Held => OrderState::Held,
+            _ => OrderState::PartiallyFilled,
+        },
+        filled_quantity: executed,
+        remaining_quantity: total.saturating_sub(executed),
+        avg_fill_price_cents: average_cents(fills),
+        ..open
+    }
+}
+
+fn average_cents(fills: &OrderTracker) -> i64 {
+    f64_cents_checked(fills.avg_price(), "ibkr execution.price").unwrap_or(0)
+}
+
 /// Build the state of a finished order from its executions and its completed record.
 fn finished_order(
     symbol: &Symbol,
@@ -1579,13 +1689,7 @@ fn finished_order(
         ),
         None => (0, 0.0, ""),
     };
-    let filled = executed.max(
-        completed
-            .as_ref()
-            .map(|data| data.order.filled_quantity)
-            .filter(|quantity| quantity.is_finite() && *quantity < 1e15)
-            .unwrap_or(0.0),
-    );
+    let filled = executed.max(completed.as_ref().map_or(0.0, recorded_fill));
     let status = match text {
         "Filled" => OrderState::Filled,
         // The last fill can pass a cancel request on its way.
@@ -1602,8 +1706,12 @@ fn finished_order(
         status,
         filled_quantity: filled.round() as u64,
         remaining_quantity: (total - filled).max(0.0).round() as u64,
-        avg_fill_price_cents: f64_cents_checked(fills.avg_price(), "ibkr execution.price")
-            .unwrap_or(0),
+        // The price of some shares is not the price of all of them.
+        avg_fill_price_cents: if executed >= filled {
+            average_cents(fills)
+        } else {
+            0
+        },
         client_order_id: Some(client_order_id.to_string()),
     })
 }
@@ -1696,6 +1804,11 @@ timed_stream!(
 
 fn is_usd_stock(contract: &Contract) -> bool {
     contract.security_type == SecurityType::Stock && contract.currency.to_string() == "USD"
+}
+
+/// True for the contract that this crate sends orders for: the stock in US dollars.
+fn is_stock_in(contract: &Contract, symbol: &Symbol) -> bool {
+    is_usd_stock(contract) && contract.symbol.to_string() == symbol.as_str()
 }
 
 /// Fail when the items belong to several accounts and none is chosen.

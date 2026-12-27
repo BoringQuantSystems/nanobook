@@ -58,7 +58,7 @@ mod ibkr_tests {
         use nanobook_broker::Broker;
         use nanobook_broker::ibkr::IbkrBroker;
 
-        let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let broker = IbkrBroker::new("127.0.0.1", 1, 100);
         // Client should be None before connect
         assert!(broker.client().is_none());
         // All operations should fail with NotConnected

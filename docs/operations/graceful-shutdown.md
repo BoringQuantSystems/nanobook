@@ -19,8 +19,11 @@ During execution, the runner checks the flag before each order, while it waits f
 
 1. Send SIGTERM through the service manager or kill workflow.
 2. Wait for the cancel of the current order to finish.
-3. Confirm `kill_completed` appears in the audit log.
-4. Check broker open orders if `order_unconfirmed` appears or if `kill_completed` is missing.
+3. Check the result. The orders of the run have a confirmed end only when all of these hold:
+   - `rebalancer kill` ended with exit code 0. When the service manager sent the signal, the run itself ended with exit code 3.
+   - The last `kill_completed` has `orders_remaining_count` 0, or does not have this field. **The event alone proves nothing:** `kill` also writes it when orders are left, and then ends with an error.
+   - The run did not write `order_unconfirmed`.
+4. In every other case, look at the open orders in the broker's own interface.
 5. Use warm restart/manual review for any ambiguous order state.
 
 ## Monitoring signals
@@ -28,12 +31,15 @@ During execution, the runner checks the flag before each order, while it waits f
 Recommended signals:
 
 - count of `kill_completed` events by method;
+- `kill_completed` events with `orders_remaining_count` above 0;
+- `order_unconfirmed` events;
+- exit codes of `rebalancer kill` other than 0;
 - graceful shutdown duration p95;
 - distribution of `orders_cancelled_count`;
 - cancellation failures after partial fills;
 - dangling-order verification failures from kill commands.
 
-Expected steady state: graceful shutdowns are rare, `kill_completed` is always present after SIGTERM, and cancellation failures are zero.
+Expected steady state: graceful shutdowns are rare, `kill_completed` with `orders_remaining_count` 0 or without this field follows every SIGTERM, and `order_unconfirmed` and cancellation failures are zero.
 
 ## Rollback criteria
 
@@ -52,7 +58,7 @@ If graceful shutdown does not complete safely:
 1. Query the broker directly for open orders.
 2. Cancel unexpected open orders manually or through broker tooling.
 3. Inspect audit events around SIGTERM, especially `order_submitted`, `order_filled`, `cancel_intent`, `cancel_result`, and `kill_completed`.
-4. If `kill_completed` is absent, treat the run as interrupted and use warm restart.
+4. If `kill_completed` is absent or counts remaining orders, treat the run as interrupted and use warm restart.
 5. If `cancel_result.success=false`, keep the run in manual review until broker state is reconciled.
 
 ## Related documentation

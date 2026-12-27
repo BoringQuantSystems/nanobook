@@ -17,6 +17,16 @@ in the audit log will do it for you.
 The crate compiles on Windows and everything except the kill switch behaves
 normally. Treat live execution on Windows as unsupported until this gap closes.
 
+## Upgrade from 0.10.2 or older
+
+**`kill` cannot stop a rebalancer of version 0.10.2 or older.** That version takes no lock and writes no PID file, so this `kill` finds no runner. When a PID file from another source names a live process without the lock, `kill` sends it nothing, says so and fails. Before you install a new version:
+
+1. Stop the scheduler and the running rebalancer.
+2. Check in the broker's own interface that no order is open.
+3. Replace the program for `run`, `recover` and `kill` at the same time.
+
+The same holds when you go back to an older version.
+
 ## Modes
 
 ### Graceful-only mode
@@ -41,7 +51,8 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Wait for the configured timeout.
    - If the process does not exit in time, stop it with SIGKILL. A hung runner could send more orders, and the gateway accepts a client id only once.
    - The lock on `rebalancer.pid.lock` decides if a runner is alive. A stale PID file never causes a signal to another process.
-   - A second lock, `rebalancer.pid.start.lock`, is held for a moment while a runner starts and while `kill` looks. So `kill` never sees a new runner together with the PID of an old one.
+   - A second lock, `rebalancer.pid.start.lock`, is held for a moment while a runner starts and while `kill` looks. So `kill` never sees a new runner together with the PID of an old one. When a process holds this lock for more than five seconds, it hangs in its start: `kill` then fails with an error and does not ask the broker. Stop that process by hand.
+   - A `recover` that is running also holds the lock, so `kill` stops it too. It can run again later.
    - On Linux, both signals go through a handle of the process, so they cannot reach a program that got the same process number later. When Linux has handles but cannot give one, for example because too many files are open, `kill` sends nothing and fails with an error.
    - macOS, Linux before 5.3 and a sandbox that forbids the call have no such handle. There, `kill` checks the lock and the PID file again right before each signal. A very short gap stays.
    - When a scheduler starts the next runner during the kill, stop that one too. After five runners in a row, `kill` fails and does not ask the broker: stop the scheduler first.

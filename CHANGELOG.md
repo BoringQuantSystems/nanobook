@@ -26,9 +26,9 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 
 Known limits: two runs for one account from two different directories do not see each
 other, so always start the rebalancer in the same directory. A fraction of a share is not
-in the plan. `kill` does not see an order that reaches the broker more than three seconds
-after the first look. The websocket client for Binance is a building block, not a
-complete feed.
+in the plan. `kill`, `recover` and `run` wait three seconds for an order that an earlier
+program sent last. They do not see it when it reaches the broker later. The websocket
+client for Binance is a building block, not a complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
 feature, and does not work on Windows. Binance orders have whole-number quantities, and
@@ -79,8 +79,19 @@ prices with two decimals.
   names them.
 - `find_order` mixed the fills of two finished orders with the same client order id. That
   is now an error, also for two open orders. It no longer counts the fills of another
-  account of the same login. It missed an order that reached IBKR during the lookup, so it
-  now reads the open orders a second time.
+  account of the same login, or of an option or a stock in another currency. An order that
+  arrived, filled or ended during the lookup got a wrong or an old answer. The lookup now
+  reads the open orders before and after the other lists, and reads all again when the
+  order moved. When not every execution is known, the average price is 0, not that of a part.
+- A fill that came after a first refusal did not overrule it. The adapter then reported a
+  partly filled order as ended while the rest was live.
+- Late, repeated or lost messages of IBKR gave wrong results in rare cases: a corrected fill
+  was counted twice or not at all, an order was called filled while a correction was on its
+  way, or a refused order lost its fills or their commission. The adapter now waits up to two
+  seconds longer when the messages do not agree, and returns `OrderUnconfirmed` when they
+  still disagree.
+- An order that IBKR refused at first and then held as inactive was called refused. It is now
+  cancelled, and the end is reported when IBKR confirms it.
 - An order that IBKR holds as inactive looked refused, although it can still fill. It now
   has the state `OrderState::Held` and counts as live, until the broker lists it no more.
 - `cancel_order` could cancel an order of another account of the login, when an earlier
@@ -198,7 +209,14 @@ prices with two decimals.
   too, and only then looks for open orders.
 - `kill` could read the old process number from before a crash while a new run was starting,
   and signal a program that has this number now. A start and a look at the runner now
-  exclude each other, with a second lock file, `rebalancer.pid.start.lock`.
+  exclude each other, with a second lock file, `rebalancer.pid.start.lock`. A process that
+  hangs in its start makes `kill` fail after five seconds.
+- `kill` called a PID file stale although its process was alive. When that process does not
+  hold the lock, `kill` now says so and does not end as a success.
+- When a run stopped or lost the connection just after it sent an order, the order could
+  still be on its way. The next run then saw no open order and could send a second one, and
+  `recover` could call a restart safe. When the log has an order without a known end, both
+  now wait three seconds before they read the open orders.
 - A successful `kill` did not tell that orders of other programs were still open in the
   account. It cannot cancel them, but it now counts them in the log and gives a warning.
 - On Windows, a part of `kill` took a live process for one that had ended.
@@ -220,6 +238,16 @@ prices with two decimals.
 #### Fixed: risk
 
 - The "Weight allocation" line printed `-0.0%` for an empty side.
+
+#### Before you upgrade the rebalancer
+
+- **Stop the old rebalancer and its scheduler, and check at the broker that no order is
+  open.** Version 0.10.2 and older take no lock and write no PID file, so the new `kill`
+  cannot find or stop them. Replace the program for `run`, `recover` and `kill` at the same
+  time.
+- Before you go back to an older broker crate with an audit log of Binance, settle every
+  order in it that has no known end. The older version ignores them and could use their
+  sequence numbers again.
 
 #### Changed: check your code if
 

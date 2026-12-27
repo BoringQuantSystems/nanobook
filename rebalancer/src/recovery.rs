@@ -10,9 +10,12 @@ use nanobook_broker::Broker;
 use nanobook_broker::error::BrokerError;
 use nanobook_broker::types::{BrokerOrderStatus, f64_cents_checked};
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "write_ahead_logging")]
 use std::time::Duration;
 use time::OffsetDateTime;
+
+/// An order that was sent just before its program ended can still be on its way
+/// to the broker. Before an empty list of open orders counts, wait this long.
+pub(crate) const LATE_ORDER_WAIT: Duration = Duration::from_secs(3);
 
 /// Recovery action to take after a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -471,6 +474,21 @@ pub fn reconcile_incomplete_intents(
     recovered_state: &RecoveredState,
     audit_log_path: &std::path::Path,
 ) -> Result<()> {
+    reconcile_with(
+        broker,
+        recovered_state,
+        audit_log_path,
+        &mut std::thread::sleep,
+    )
+}
+
+#[cfg(feature = "write_ahead_logging")]
+fn reconcile_with(
+    broker: &dyn Broker,
+    recovered_state: &RecoveredState,
+    audit_log_path: &std::path::Path,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<()> {
     use crate::audit::AuditLog;
 
     let incomplete: Vec<&RecoveredOrder> = recovered_state
@@ -507,9 +525,7 @@ pub fn reconcile_incomplete_intents(
             ));
             continue;
         }
-        let found = retry_query(&mut std::thread::sleep, || {
-            broker.find_order(&order.symbol, id)
-        });
+        let found = retry_query(&mut *sleep, || broker.find_order(&order.symbol, id));
         let status = match found {
             Ok(Some(status)) => status,
             Ok(None) if order.submitted => {
@@ -1417,6 +1433,16 @@ pub fn run_recover(
     dry_run: bool,
     broker: Option<&dyn Broker>,
 ) -> Result<()> {
+    recover_with(config, dry_run, broker, &mut std::thread::sleep).map(|_| ())
+}
+
+/// `Ok` is the advice to restart or to resume. `sleep` receives each delay.
+pub(crate) fn recover_with(
+    config: &Config,
+    dry_run: bool,
+    broker: Option<&dyn Broker>,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<RecoveryAction> {
     let audit_log_path = config.audit_path();
 
     println!(
@@ -1466,6 +1492,12 @@ pub fn run_recover(
     #[cfg_attr(not(feature = "write_ahead_logging"), allow(unused_mut))]
     let mut discrepancy_report = if let Some(broker) = broker {
         println!("\n=== Broker State Comparison ===");
+        let is_unclear = recovered_state.unclear_orders
+            || recovered_state.orders.iter().any(|o| o.has_unknown_end());
+        if is_unclear {
+            println!("Waiting for an order that can still be on its way.");
+            sleep(LATE_ORDER_WAIT);
+        }
         report_broker_state(broker, &recovered_state)?
     } else {
         println!("\n=== Broker State Verification ===");
@@ -1487,7 +1519,7 @@ pub fn run_recover(
             println!("\n=== Broker Reconciliation ===");
             println!("Incomplete order intents detected - attempting broker reconciliation...");
             if let Err(error) =
-                reconcile_incomplete_intents(broker, &recovered_state, &audit_log_path)
+                reconcile_with(broker, &recovered_state, &audit_log_path, &mut *sleep)
             {
                 println!("Broker reconciliation failed: {error}");
                 println!("Manual review required to resolve incomplete intents.");
@@ -1585,7 +1617,7 @@ pub fn run_recover(
         println!("\n=== Dry Run - No Action Taken ===");
     }
 
-    Ok(())
+    Ok(recovery_action)
 }
 
 #[cfg(test)]

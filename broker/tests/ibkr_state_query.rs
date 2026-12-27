@@ -8,7 +8,7 @@ use nanobook_broker::types::{OrderId, OrderState};
 
 #[test]
 fn test_open_orders_empty_when_not_connected() {
-    let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+    let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
     let result = broker.open_orders();
 
@@ -46,7 +46,7 @@ fn test_ibkr_order_status_partially_filled() {
 
 #[test]
 fn test_reconcile_state_requires_connection() {
-    let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+    let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
     let result = broker.reconcile_state();
 
@@ -103,7 +103,7 @@ fn test_connect_without_gateway_fails_and_leaves_no_client() {
 
 #[test]
 fn test_reconnect_requires_connection() {
-    let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+    let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
     let result = broker.reconnect();
 
@@ -112,7 +112,7 @@ fn test_reconnect_requires_connection() {
 
 #[test]
 fn test_cancel_order_requires_connection() {
-    let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+    let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
     let result = broker.cancel_order(OrderId(7));
 

@@ -303,6 +303,30 @@ pub fn run_with_client(
     workdir: &Path,
     confirm: &mut dyn FnMut() -> Result<bool>,
 ) -> Result<()> {
+    run_with(
+        config,
+        target,
+        opts,
+        client,
+        shutdown,
+        workdir,
+        confirm,
+        &mut std::thread::sleep,
+    )
+}
+
+/// `sleep` receives the wait for late orders of an earlier run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_with(
+    config: &Config,
+    target: &TargetSpec,
+    opts: &RunOptions,
+    client: &dyn BrokerGateway,
+    shutdown: &ShutdownFlag,
+    workdir: &Path,
+    confirm: &mut dyn FnMut() -> Result<bool>,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<()> {
     // Hold the PID guard before the completed-window check. Checked first, two
     // cron callers could both pass it and the second would submit the same window again.
     let _pid_guard =
@@ -372,6 +396,10 @@ pub fn run_with_client(
 
     // 4. Read the open orders, then the positions. In this order a fill in
     // between is in the positions. The other order could miss it.
+    if has_unknown_order(&audit_path, &config.account.id) {
+        println!("An earlier run left an order without a known end. Waiting for late orders.");
+        sleep(crate::recovery::LATE_ORDER_WAIT);
+    }
     let open_orders = as_connection_error(client.open_orders())?;
     audit::log_open_orders_checked(&mut audit, &config.account.id, &open_orders)?;
 
@@ -781,6 +809,16 @@ pub fn run_with_client(
             filled - partial,
         )))
     }
+}
+
+/// True when the log has an order of the account without a known end, and also
+/// when the log cannot tell.
+fn has_unknown_order(audit_path: &Path, account: &str) -> bool {
+    crate::kill::verify_no_dangling_orders(audit_path).map_or(true, |dangling| {
+        dangling
+            .iter()
+            .any(|order| audit::same_account(order.account.as_deref(), Some(account)))
+    })
 }
 
 /// Log the end of a run whose state is known.

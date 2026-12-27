@@ -434,7 +434,7 @@ type = "cash"
 
 [connection]
 host = "127.0.0.1"
-port = 7497
+port = 1
 client_id = 1
 
 [logging]
@@ -1179,7 +1179,7 @@ fn run_recover_reconciles_incomplete_intent() {
         r#"
 [connection]
 host = "127.0.0.1"
-port = 4002
+port = 1
 client_id = 1
 [account]
 id = "DU1"
@@ -1247,7 +1247,7 @@ fn run_recover_dry_run_does_not_write_the_audit() {
         r#"
 [connection]
 host = "127.0.0.1"
-port = 4002
+port = 1
 client_id = 1
 [account]
 id = "DU1"

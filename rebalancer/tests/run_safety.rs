@@ -179,7 +179,7 @@ impl Run {
             r#"
 [connection]
 host = "127.0.0.1"
-port = 4002
+port = 1
 client_id = 1
 [account]
 id = "DU1"

@@ -388,9 +388,16 @@ where
 }
 
 pub fn forceful_cancel_open_orders(broker: &dyn Broker) -> ForcefulCancelReport {
+    forceful_cancel_with(broker, thread::sleep)
+}
+
+fn forceful_cancel_with(
+    broker: &dyn Broker,
+    mut sleep: impl FnMut(Duration),
+) -> ForcefulCancelReport {
     forceful_cancel_open_orders_with_retry(broker, 5, |attempt| {
         let backoff_secs = 1_u64 << attempt.min(4);
-        thread::sleep(Duration::from_secs(backoff_secs));
+        sleep(Duration::from_secs(backoff_secs));
     })
 }
 
@@ -554,6 +561,9 @@ enum Runner {
     /// exists, none can start.
     Gone {
         reason: String,
+        /// A live process that the PID file names, but that has no lock. It is
+        /// another program, or a rebalancer that takes no lock (0.10.2 or older).
+        unclear: Option<u32>,
         #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
         lock: pid_file::HeldLock,
     },
@@ -571,10 +581,17 @@ fn find_runner(pid_path: &Path) -> Result<Runner> {
         let named = match pid_file::run_state(pid_path)? {
             RunState::Held { pid } => pid,
             RunState::Free(lock) => {
+                let unclear = read_pid_file(pid_path).ok().filter(|&pid| is_alive(pid));
                 let reason = if !pid_file_exists(pid_path) {
                     format!("PID file not found at {}", pid_path.display())
                 } else {
                     match read_pid_file(pid_path) {
+                        Ok(pid) if unclear == Some(pid) => format!(
+                            "Process {pid}, which {} names, is alive but does not hold the \
+                             lock. It is another program, or a rebalancer of version 0.10.2 \
+                             or older, which this command cannot stop",
+                            pid_path.display()
+                        ),
                         Ok(pid) => format!(
                             "Process {pid} does not exist as a rebalancer: {} is stale",
                             pid_path.display()
@@ -582,7 +599,11 @@ fn find_runner(pid_path: &Path) -> Result<Runner> {
                         Err(error) => error.to_string(),
                     }
                 };
-                return Ok(Runner::Gone { reason, lock });
+                return Ok(Runner::Gone {
+                    reason,
+                    unclear,
+                    lock,
+                });
             }
         };
         match open_named_runner(pid_path, named) {
@@ -591,6 +612,11 @@ fn find_runner(pid_path: &Path) -> Result<Runner> {
             Err(_) => thread::sleep(Duration::from_millis(20)),
         }
     }
+}
+
+/// True when another process has this id now. Windows has no such check here.
+fn is_alive(pid: u32) -> bool {
+    cfg!(unix) && pid != std::process::id() && Process::unpinned(pid).is_ok()
 }
 
 /// Open the process that the PID file names, and make sure that it is the
@@ -628,6 +654,9 @@ struct AllStopped {
     last: Option<u32>,
     /// How the end was found.
     reason: String,
+    /// A live process that can be a rebalancer without a lock.
+    #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
+    unclear: Option<u32>,
     #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
     lock: pid_file::HeldLock,
 }
@@ -655,14 +684,30 @@ fn stop_all_runners(
         })?;
         let runner = match found {
             Runner::Alive(runner) => runner,
-            Runner::Gone { reason, lock } => return Ok(AllStopped { last, reason, lock }),
+            Runner::Gone {
+                reason,
+                unclear,
+                lock,
+            } => {
+                return Ok(AllStopped {
+                    last,
+                    reason,
+                    unclear,
+                    lock,
+                });
+            }
         };
         let pid = runner.pid();
         info!("Found PID {pid} in {}", pid_path.display());
         last = Some(pid);
         if let Some(lock) = stop(&runner)? {
             let reason = format!("Process {pid} has exited");
-            return Ok(AllStopped { last, reason, lock });
+            return Ok(AllStopped {
+                last,
+                reason,
+                unclear: None,
+                lock,
+            });
         }
         warn!("Process {pid} ended and another rebalancer started. Stopping that one too");
     }
@@ -684,7 +729,12 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
     let mut forced = false;
     // The lock stays held: no new rebalancer may start, or send orders, before
     // phase 2 ends.
-    let AllStopped { last, reason, lock } = stop_all_runners(pid_path, |runner| {
+    let AllStopped {
+        last,
+        reason,
+        unclear,
+        lock,
+    } = stop_all_runners(pid_path, |runner| {
         let stopped = stop_runner(
             &mut audit,
             runner.pid(),
@@ -702,6 +752,14 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
         cancel_with_ibkr(config)
     });
     drop(lock);
+    let result = result.and_then(|()| match unclear {
+        None => Ok(()),
+        Some(pid) => Err(Error::Aborted(format!(
+            "The orders at the broker are gone, but process {pid} was not stopped and can \
+             send new ones. Look at it: stop it if it is a rebalancer, else remove {}",
+            pid_path.display()
+        ))),
+    });
     result.map_err(|error| match (last, error) {
         (Some(_), error) => error,
         (None, Error::Aborted(message)) => Error::Aborted(format!("{reason}. {message}")),
@@ -714,17 +772,17 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
 /// The last order of a runner that was stopped can still be on its way to the
 /// broker, so one empty list right after the connection is no proof.
 #[cfg(feature = "guaranteed_kill_switch")]
-fn cancel_and_look_again(
+pub(crate) fn cancel_and_look_again(
     broker: &dyn Broker,
+    backoff: &mut dyn FnMut(Duration),
     sleep: impl FnOnce(Duration),
 ) -> ForcefulCancelReport {
-    const LATE_ORDER_WAIT: Duration = Duration::from_secs(3);
-    let first = forceful_cancel_open_orders(broker);
+    let first = forceful_cancel_with(broker, &mut *backoff);
     if !first.succeeded() {
         return first;
     }
-    sleep(LATE_ORDER_WAIT);
-    let mut report = forceful_cancel_open_orders(broker);
+    sleep(crate::recovery::LATE_ORDER_WAIT);
+    let mut report = forceful_cancel_with(broker, backoff);
     report.attempts += first.attempts;
     let ids = &first.cancelled_order_ids;
     report.cancelled_order_ids.retain(|id| !ids.contains(id));
@@ -769,7 +827,11 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
         attempt += 1;
         thread::sleep(Duration::from_secs(1));
     }
-    Ok(cancel_and_look_again(&broker, thread::sleep))
+    Ok(cancel_and_look_again(
+        &broker,
+        &mut thread::sleep,
+        thread::sleep,
+    ))
 }
 
 /// A runner that is gone.
@@ -1118,7 +1180,7 @@ mod tests {
             r#"
 [connection]
 host = "127.0.0.1"
-port = 4002
+port = 1
 client_id = 100
 
 [account]
@@ -1525,13 +1587,13 @@ timeout_secs = {timeout_secs}
             (3, OrderState::Filled, 0),
         ];
         *broker.of_others.borrow_mut() = Some(TestBroker::with_statuses(&rows).orders.into_inner());
-        let report = cancel_and_look_again(&broker, |_| {});
+        let report = cancel_and_look_again(&broker, &mut thread::sleep, |_| {});
         assert!(report.succeeded());
         assert_eq!(report.orders_of_others, Some(2));
 
         // Without that list the kill still did its own work, and says so.
         *broker.of_others.borrow_mut() = None;
-        let report = cancel_and_look_again(&broker, |_| {});
+        let report = cancel_and_look_again(&broker, &mut thread::sleep, |_| {});
         assert!(report.succeeded());
         assert_eq!(report.orders_of_others, None);
         assert!(report.errors[0].contains("orders of other clients"));
@@ -1601,6 +1663,13 @@ timeout_secs = {timeout_secs}
         let _ = child.kill();
         let _ = child.wait();
         assert!(still_running, "an unrelated process was stopped");
+        // It can also be an old rebalancer, which took no lock. Then "stale"
+        // would be wrong.
+        assert!(
+            error.to_string().contains("is alive but does not"),
+            "{error}"
+        );
+        let error = run_kill(&config).unwrap_err();
         assert!(error.to_string().contains("stale"), "{error}");
     }
 
@@ -1824,14 +1893,14 @@ timeout_secs = {timeout_secs}
     fn an_order_that_arrives_after_the_first_look_is_cancelled_too() {
         let late = |id: u64| TestBroker::with_orders(&[id]).orders.into_inner();
         let broker = TestBroker::with_orders(&[]);
-        let report = cancel_and_look_again(&broker, |_| {
+        let report = cancel_and_look_again(&broker, &mut thread::sleep, |_| {
             broker.orders.borrow_mut().extend(late(8));
         });
         assert!(report.succeeded());
         assert_eq!(report.cancelled_order_ids, [8]);
 
         let broker = TestBroker::with_orders(&[7]);
-        let report = cancel_and_look_again(&broker, |_| {
+        let report = cancel_and_look_again(&broker, &mut thread::sleep, |_| {
             broker.orders.borrow_mut().extend(late(8));
             broker.fail_open_on_call.set(None);
         });

@@ -38,6 +38,10 @@ use crate::error::{Error, Result};
 use fs2::FileExt;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Longest wait for the lock of a start.
+const START_WAIT: Duration = Duration::from_secs(5);
 
 /// Default PID file path.
 pub const DEFAULT_PID_FILE: &str = "rebalancer.pid";
@@ -94,7 +98,7 @@ fn retry_while_replaced<T>(
 ) -> std::io::Result<T> {
     const DENIED_TRIES: u32 = 100;
     const MISSING_TRIES: u32 = 40;
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+    const PAUSE: Duration = Duration::from_millis(5);
     let (mut denied, mut missing) = (1, 1);
     loop {
         match action() {
@@ -169,11 +173,27 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// Wait for the lock that makes a start one step for `--kill`.
 ///
 /// Its owner holds it for a moment only: to take the run lock and write the PID
-/// file, or to look at both.
+/// file, or to look at both. An owner that hangs must not stop `--kill` for
+/// ever, so the wait ends with an error.
 fn lock_start(path: &Path) -> Result<HeldLock> {
-    let lock = open_to_lock(&with_suffix(path, ".start.lock"))?;
-    lock.lock_exclusive().map_err(Error::Audit)?;
-    Ok(HeldLock { lock })
+    let lock_path = with_suffix(path, ".start.lock");
+    let lock = open_to_lock(&lock_path)?;
+    let started = Instant::now();
+    loop {
+        match lock.try_lock_exclusive() {
+            Ok(()) => return Ok(HeldLock { lock }),
+            Err(error) if !is_contended(&error) => return Err(Error::Audit(error)),
+            Err(_) if started.elapsed() >= START_WAIT => {
+                return Err(Error::Aborted(format!(
+                    "Another rebalancer or kill command holds {} for more than {} s. It hangs \
+                     while it starts. Find that process and stop it by hand",
+                    lock_path.display(),
+                    START_WAIT.as_secs()
+                )));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 /// Write a PID file, hold the lock on its `.lock` file, and remove the PID file on drop.
@@ -339,7 +359,6 @@ mod tests {
     /// it writes its own name. Nobody may read the old name in between.
     #[test]
     fn a_start_and_a_look_at_the_runner_do_not_overlap() {
-        use std::time::Duration;
         const OLD: &str = "2147483647";
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rebalancer.pid");
@@ -377,6 +396,29 @@ mod tests {
         let _runner = start.join().unwrap();
         let state = run_state(&path).unwrap();
         assert!(matches!(state, RunState::Held { pid: Ok(pid) } if pid == std::process::id()));
+    }
+
+    /// A process that is frozen in its start must not block a kill for ever, and
+    /// the old PID must not be used.
+    #[test]
+    fn a_start_that_hangs_is_an_error_after_a_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        fs::write(&path, "2147483647").unwrap();
+        let _hangs = lock_start(&path).unwrap();
+        let started = Instant::now();
+        for error in [
+            run_state(&path).unwrap_err(),
+            PidFileGuard::create(path.clone()).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Aborted(_)), "{error:?}");
+            assert!(
+                error.to_string().contains("hangs while it starts"),
+                "{error}"
+            );
+        }
+        assert!(started.elapsed() >= 2 * START_WAIT);
+        assert!(started.elapsed() < 4 * START_WAIT);
     }
 
     #[test]
@@ -515,7 +557,7 @@ mod tests {
             let path = PathBuf::from(std::env::var("NANOBOOK_PID_PATH").unwrap());
             let guard = PidFileGuard::create(path.clone()).unwrap();
             fs::write(path.with_extension("ready"), b"1").unwrap();
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::thread::sleep(Duration::from_secs(30));
             drop(guard);
             return;
         }
@@ -532,12 +574,12 @@ mod tests {
                 .unwrap(),
         );
         let ready = path.with_extension("ready");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         while !ready.exists() {
-            if started.elapsed() > std::time::Duration::from_secs(10) {
+            if started.elapsed() > Duration::from_secs(10) {
                 panic!("holder did not lock the PID file");
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
         }
 
         // --kill reads the PID file while the holder runs.
@@ -550,12 +592,12 @@ mod tests {
         // Kill and reap the holder; a failed assertion above does the same on drop.
         drop(child);
         // Windows may release a killed process's lock a moment after the process exits.
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let guard = loop {
             match PidFileGuard::create(path.clone()) {
                 Ok(guard) => break guard,
-                Err(_) if started.elapsed() < std::time::Duration::from_secs(5) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                Err(_) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => panic!("lock not released after the holder exited: {error}"),
             }
