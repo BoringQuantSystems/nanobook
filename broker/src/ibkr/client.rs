@@ -502,7 +502,8 @@ impl IbkrClient {
     /// `Ok` means that the order is no longer live: it was cancelled, refused or
     /// filled. An order that another connection sent with the same client id can
     /// be cancelled too, when it is open in the account of
-    /// [`restricted_to`](Self::restricted_to).
+    /// [`restricted_to`](Self::restricted_to). Without that account, this client
+    /// id's orders in every account of the login count.
     ///
     /// # Errors
     ///
@@ -1083,14 +1084,15 @@ impl IbkrClient {
     ///
     /// # Errors
     ///
-    /// Also when several open orders, or several finished ones, carry the client
-    /// order id: one answer cannot describe them.
+    /// Also when several orders carry the client order id and one answer cannot
+    /// describe them: several open ones, several finished ones, or executions
+    /// whose order IBKR does not name next to an order that it names.
     pub fn find_order(
         &self,
         symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
-        let find_open = || -> Result<Option<BrokerOrderStatus>, BrokerError> {
+        let find_open = || -> Result<Option<IbkrOpenOrder>, BrokerError> {
             let mut open = self.all_open_orders()?;
             open.retain(|order| {
                 order.status.client_order_id.as_deref() == Some(client_order_id)
@@ -1099,12 +1101,12 @@ impl IbkrClient {
             if open.len() > 1 {
                 return Err(ambiguous(symbol, client_order_id, open.len()));
             }
-            Ok(open.pop().map(|order| order.status))
+            Ok(open.pop())
         };
         // Open orders go first. An order that ends in between shows up in the
         // executions or in the completed orders, which are read later.
         if let Some(open) = find_open()? {
-            return Ok(Some(open));
+            return Ok(Some(open.status));
         }
 
         let (fills, mut perm_ids, completed) = {
@@ -1116,22 +1118,24 @@ impl IbkrClient {
             self.require_reliable()?;
             (fills, perm_ids, completed)
         };
-        // Fills without a completed record can belong to an order that reached
-        // IBKR after the first look at the open orders. It may still be live.
-        if completed.is_none()
-            && fills.filled() > 0.0
-            && let Some(open) = find_open()?
-        {
-            return Ok(Some(open));
-        }
+        // Only a record of a completed order shows that it is over. Without one,
+        // the order can have reached IBKR after the first look at the open
+        // orders. An inactive order can be one that IBKR holds.
+        let is_over = completed.as_ref().is_some_and(|data| {
+            orders::map_ibkr_order_status(&data.order_state.status) != OrderState::Held
+        });
+        let open = if is_over { None } else { find_open()? };
         perm_ids.extend(completed.as_ref().map(|data| data.order.perm_id));
-        // 0: IBKR did not tell the number.
-        perm_ids.remove(&0);
+        perm_ids.extend(open.as_ref().map(|order| order.perm_id));
         if perm_ids.len() > 1 {
-            // One answer cannot describe them: their fills would be mixed.
+            // One answer cannot describe them: their fills would be mixed. 0,
+            // which means that IBKR did not tell the number, can be any order.
             return Err(ambiguous(symbol, client_order_id, perm_ids.len()));
         }
-        Ok(finished_order(symbol, client_order_id, &fills, completed))
+        Ok(match open {
+            Some(open) => Some(open.status),
+            None => finished_order(symbol, client_order_id, &fills, completed),
+        })
     }
 
     /// Executions of the current day for one client order id, and IBKR's own

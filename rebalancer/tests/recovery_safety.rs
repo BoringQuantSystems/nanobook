@@ -714,6 +714,45 @@ fn an_order_of_another_client_with_the_same_number_is_not_ours() {
         ),
         "{report:?}"
     );
+
+    // A symbol that cannot be read is no proof that the order is ours.
+    let mut unreadable = row(OrderState::Submitted);
+    unreadable.symbol = None;
+    broker.0.set_open_order_statuses(vec![unreadable]);
+    let report = compare_broker_state(&broker, &state).unwrap();
+    assert!(
+        matches!(report.discrepancies[0], Discrepancy::OrphanOrder { .. }),
+        "{report:?}"
+    );
+}
+
+/// A dry run does not settle the order that was about to be sent. Another live
+/// order needs a review all the same.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_live_order_that_the_log_does_not_know_stops_every_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            ("order_sending", announced()),
+        ],
+    );
+    let broker = OtherClient(connected());
+    broker.0.set_open_order_statuses(Vec::new());
+    run_recover(&config, &spec(), true, Some(&broker)).unwrap();
+    let mut other = row(OrderState::Submitted);
+    other.client_order_id = Some("someone-else".into());
+    broker.0.set_open_order_statuses(vec![other]);
+    assert!(is_manual_review(run_recover(
+        &config,
+        &spec(),
+        true,
+        Some(&broker)
+    )));
 }
 
 /// One log with runs of two accounts, which used the same client order id.

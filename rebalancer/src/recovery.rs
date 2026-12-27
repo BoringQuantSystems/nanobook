@@ -662,13 +662,14 @@ impl RecoveredOrder {
     /// True when the broker's row shows this order.
     ///
     /// The client order id decides. IBKR numbers the orders of each API client
-    /// separately, so the number is used only when one side has no id.
+    /// separately, so the number is used only when one side has no id. A row with
+    /// a symbol that cannot be read is no proof: it stays an order of its own.
     fn is_same_as(&self, row: &BrokerOrderStatus) -> bool {
         let is_named = match (&self.client_order_id, &row.client_order_id) {
             (Some(own), Some(other)) => own == other,
             _ => self.submitted && self.ibkr_id as u64 == row.id.0,
         };
-        is_named && row.symbol.is_none_or(|symbol| symbol == self.symbol)
+        is_named && row.symbol == Some(self.symbol)
     }
 }
 
@@ -1526,9 +1527,7 @@ pub fn run_recover(
             .iter()
             .any(|discrepancy| matches!(discrepancy, Discrepancy::OrphanOrder { .. }))
     });
-    if (recovery_action == RecoveryAction::Resume && broker.is_none())
-        || (recovery_action == RecoveryAction::Restart && live_order_at_broker)
-    {
+    if (recovery_action == RecoveryAction::Resume && broker.is_none()) || live_order_at_broker {
         recovery_action = RecoveryAction::ManualReview;
     }
 
@@ -1545,7 +1544,7 @@ pub fn run_recover(
                 println!("The audit log shows no order without a known end.");
                 println!("The broker was not asked. Look for open orders before you restart.");
             }
-            if !dry_run {
+            if !dry_run && broker.is_some() {
                 println!("Run: rebalancer run <target.json>");
             }
         }

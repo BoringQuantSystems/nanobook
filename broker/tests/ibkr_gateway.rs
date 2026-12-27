@@ -159,8 +159,14 @@ fn connect_times(
     let log: Log = Arc::default();
     let server_log = Arc::clone(&log);
     std::thread::spawn(move || {
-        for _ in 0..connections {
-            serve(listener.accept().unwrap().0, &server_log, &mut answer);
+        let mut listener = Some(listener);
+        for left in (0..connections).rev() {
+            let socket = listener.as_ref().unwrap().accept().unwrap().0;
+            if left == 0 {
+                // From here on, the port refuses every connection.
+                listener = None;
+            }
+            serve(socket, &server_log, &mut answer);
         }
     });
     let client = IbkrClient::connect("127.0.0.1", port, CLIENT_ID).unwrap();
@@ -1113,6 +1119,63 @@ fn a_lookup_refuses_orders_that_share_a_client_order_id() {
     }
     let one = client.find_order(&aapl(), "one").unwrap().unwrap();
     assert_eq!(one.filled_quantity, 100);
+}
+
+/// The answer for the client order id "late". The server shows `opened` only
+/// after it was asked for the completed orders.
+fn find_late(
+    executed: fn(&mut Gateway),
+    completed: fn(&mut Gateway),
+    opened: fn(&mut Gateway),
+) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+    let mut is_open = false;
+    let (client, _) = connect(move |gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            if is_open {
+                opened(gw);
+            }
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            executed(gw);
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            completed(gw);
+            gw.send("102|");
+            is_open = true;
+        }
+        _ => {}
+    });
+    client.find_order(&aapl(), "late")
+}
+
+/// An order can reach IBKR after the first look at the open orders.
+#[test]
+fn a_lookup_sees_an_order_that_opens_in_between() {
+    let submitted = |gw: &mut Gateway| gw.open_order(CLIENT_ID, 71, "DU1", "late", "Submitted");
+    let found = find_late(|_| {}, |_| {}, submitted).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::Submitted);
+
+    // An inactive order is over only when it is not open.
+    let inactive = |gw: &mut Gateway| gw.completed_order(71, "late", "Inactive", 0);
+    let held = |gw: &mut Gateway| gw.open_order(CLIENT_ID, 71, "DU1", "late", "Inactive");
+    let found = find_late(|_| {}, inactive, held).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::Held);
+    let found = find_late(|_| {}, inactive, |_| {}).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::Rejected);
+
+    let own_fill = |gw: &mut Gateway| gw.execution(CLIENT_ID, 71, "f1.01.01", 40, "late");
+    let found = find_late(own_fill, |_| {}, submitted).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::Submitted);
+    // The fill of an earlier order says nothing about the open one.
+    let old_fill = |gw: &mut Gateway| gw.execution(CLIENT_ID, 70, "f1.01.01", 40, "late");
+    let error = find_late(old_fill, |_| {}, submitted).unwrap_err();
+    assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
+    // Without IBKR's number, a record can belong to any order.
+    let unnamed = |gw: &mut Gateway| gw.completed_order_with("late", "Cancelled", 0, "0");
+    let error = find_late(old_fill, unnamed, |_| {}).unwrap_err();
+    assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
 }
 
 #[test]

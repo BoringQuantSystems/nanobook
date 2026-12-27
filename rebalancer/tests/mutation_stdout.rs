@@ -305,6 +305,7 @@ fn recover_prints_run_hint_only_when_not_a_dry_run() {
         "restart_without_broker",
     );
     assert!(!alone.contains("Safe to restart"), "stdout:\n{alone}");
+    assert!(!alone.contains("Run: rebalancer run"), "stdout:\n{alone}");
     assert!(
         alone.contains("The broker was not asked."),
         "stdout:\n{alone}"

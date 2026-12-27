@@ -177,9 +177,19 @@ fn part_of(quantity: u64, frac: f64) -> u64 {
     if quantity <= EXACT {
         return ((quantity as f64 * frac) as u64).min(quantity);
     }
-    // `f64` would round a larger quantity. Count in parts of 2^-53 instead.
-    let parts = (frac * EXACT as f64) as u128;
-    ((u128::from(quantity) * parts) >> f64::MANTISSA_DIGITS) as u64
+    if frac <= 0.0 || frac.is_nan() {
+        return 0;
+    }
+    // `f64` would round a larger quantity. The fraction itself is exact as
+    // `mantissa / 2^shift`, so multiply and divide with integers.
+    const STORED: u32 = f64::MANTISSA_DIGITS - 1;
+    let bits = frac.to_bits();
+    let exponent = (bits >> STORED) as u32;
+    let mantissa = (bits & ((1 << STORED) - 1)) | (u64::from(exponent > 0) << STORED);
+    let shift = 1075 - exponent.max(1);
+    (u128::from(quantity) * u128::from(mantissa))
+        .checked_shr(shift)
+        .unwrap_or(0) as u64
 }
 
 impl Broker for MockBroker {
@@ -373,7 +383,10 @@ mod tests {
             ((1 << 54) + 3, 0.5, (1 << 53) + 1),
             (u64::MAX, 0.5, u64::MAX / 2),
             (u64::MAX, 0.25, u64::MAX / 4),
+            (u64::MAX, 0.1, 1_844_674_407_370_955_263),
+            (u64::MAX, f64::MIN_POSITIVE / 2.0, 0),
             (u64::MAX, 0.0, 0),
+            (u64::MAX, f64::NAN, 0),
             (u64::MAX, -1.0, 0),
             (u64::MAX, 1.0, u64::MAX),
             (7, 2.0, 7),

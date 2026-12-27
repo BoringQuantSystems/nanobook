@@ -55,7 +55,8 @@ Known limits:
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
   three seconds apart. It does not see an order that reaches the broker later than that.
   It cancels only the orders of its own client id. Orders of TWS and of other programs
-  stay open, and `kill` gives a warning with their number.
+  stay open, and `kill` gives a warning with their number, or says that it could not
+  read them.
 - Whole shares only. A fraction of a share stays in the account, is not in the plan and
   gives a warning in the log.
 

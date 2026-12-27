@@ -49,7 +49,7 @@ For each order that was sent, or about to be sent, without a known end in the lo
 
 Recovery compares the log with every live order of the account, also those of TWS and of other API clients. An order that is live at the broker while the log does not know it, or says that it is over, needs a manual review.
 
-When recovery cannot connect to the broker, it reads the log only. It then never says that a restart is safe: look for open orders in the broker's own interface first.
+When recovery cannot connect to the broker, it reads the log only. It then never says that a restart is safe: look for open orders in the broker's own interface first. The next run asks the broker again before it sends an order.
 
 With `--dry-run`, recovery does not ask the broker about single orders and adds nothing to the log.
 

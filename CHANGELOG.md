@@ -79,7 +79,8 @@ prices with two decimals.
   names them.
 - `find_order` mixed the fills of two finished orders with the same client order id. That
   is now an error, also for two open orders. It no longer counts the fills of another
-  account of the same login.
+  account of the same login. It missed an order that reached IBKR during the lookup, so it
+  now reads the open orders a second time.
 - An order that IBKR holds as inactive looked refused, although it can still fill. It now
   has the state `OrderState::Held` and counts as live, until the broker lists it no more.
 - `cancel_order` could cancel an order of another account of the login, when an earlier
