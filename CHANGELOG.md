@@ -24,8 +24,8 @@ Binance. Test it with your own paper account before you send live orders. Not pr
 - a long run: all order sizes come from the prices at its start;
 - the prices that a real gateway sends for a halted share or a closed market.
 
-Tests with random events cover the order handling of both adapters, `run`, `recover` and the
-second phase of `kill`. They do not cover the first phase of `kill` (the signal, the PID file
+Tests with random events cover `run`, `recover`, the second phase of `kill` and a part of both
+adapters: the order messages and lookups of IBKR, and limit orders of Binance to buy. They do not cover the first phase of `kill` (the signal, the PID file
 and the lock files), a `kill` during a live run or with a full disk, several processes on one
 log, Binance sells, market orders, balances, quotes and its websocket, connecting to IBKR and
 its account values, positions and quotes, the risk limits, the target and configuration

@@ -44,8 +44,9 @@ These parts depend on the real one and are not proved:
 - prices when the market is closed or a share is halted: which prices the real gateway
   then sends is an assumption.
 
-Tests with random events cover the order handling of both adapters, `run`, `recover` and
-the second phase of `kill`. They do not cover:
+Tests with random events cover `run`, `recover`, the second phase of `kill` and a part of
+both adapters: the order messages and lookups of IBKR, and limit orders of Binance to buy.
+They do not cover:
 
 - the first phase of `kill`: the signal, the PID file, the lock files and a program that
   starts another rebalancer. It has fixed tests only, in `src/kill.rs`, `src/process.rs`
@@ -53,9 +54,10 @@ the second phase of `kill`. They do not cover:
 - a `kill` during a live run, and a `kill` with a full disk;
 - several processes that write one log at the same time;
 - reading the target and the configuration, and the risk limits. They have fixed tests
-  only, for example `tests/config_unknown_field.rs` and `risk/tests/check_order_tests.rs`.
+  only, for example `tests/config_unknown_field.rs` here and `tests/check_order_tests.rs`
+  in the risk crate.
 
-The README of the broker crate names the parts of the adapters.
+The README of the broker crate names the parts of the adapters that they do not cover.
 
 Known limits:
 
