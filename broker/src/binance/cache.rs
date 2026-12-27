@@ -22,14 +22,6 @@ pub struct BinanceOrderCache {
     unsettled: Vec<(OrderId, CachedOrder)>,
 }
 
-/// True while an order can still fill.
-pub(super) fn is_live(status: OrderState) -> bool {
-    matches!(
-        status,
-        OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
-    )
-}
-
 impl BinanceOrderCache {
     pub fn new() -> Self {
         Self::default()
@@ -49,7 +41,7 @@ impl BinanceOrderCache {
     }
 
     fn keep_unsettled(&mut self, order_id: OrderId, order: CachedOrder) {
-        if is_live(order.status) {
+        if order.status.is_live() {
             self.unsettled.push((order_id, order));
         }
     }
@@ -90,7 +82,7 @@ impl BinanceOrderCache {
                 order.status = status;
             }
         }
-        self.unsettled.retain(|(_, order)| is_live(order.status));
+        self.unsettled.retain(|(_, order)| order.status.is_live());
     }
 
     pub fn save_to_disk(&self, path: &Path) -> Result<(), BrokerError> {
@@ -130,7 +122,7 @@ impl BinanceOrderCache {
                 Entry::Vacant(place) => {
                     place.insert(order);
                 }
-                Entry::Occupied(_) if is_live(order.status) => {
+                Entry::Occupied(_) if order.status.is_live() => {
                     cache.unsettled.push((order_id, order));
                 }
                 Entry::Occupied(_) => {}
@@ -207,6 +199,7 @@ fn serialize_status(status: OrderState) -> &'static str {
         OrderState::Pending => "pending",
         OrderState::Submitted => "submitted",
         OrderState::PartiallyFilled => "partially_filled",
+        OrderState::Held => "held",
         OrderState::Filled => "filled",
         OrderState::Cancelled => "cancelled",
         OrderState::Rejected => "rejected",
@@ -218,6 +211,7 @@ fn deserialize_status(status: &str) -> Result<OrderState, BrokerError> {
         "pending" => Ok(OrderState::Pending),
         "submitted" => Ok(OrderState::Submitted),
         "partially_filled" => Ok(OrderState::PartiallyFilled),
+        "held" => Ok(OrderState::Held),
         "filled" => Ok(OrderState::Filled),
         "cancelled" => Ok(OrderState::Cancelled),
         "rejected" => Ok(OrderState::Rejected),

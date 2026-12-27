@@ -14,7 +14,7 @@
 //! The client therefore treats any drop as [`BrokerError::ConnectionLost`] and
 //! refuses new orders until [`IbkrClient::reconnect`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
@@ -501,13 +501,18 @@ impl IbkrClient {
     ///
     /// `Ok` means that the order is no longer live: it was cancelled, refused or
     /// filled. An order that another connection sent with the same client id can
-    /// be cancelled too.
+    /// be cancelled too, when it is open in the account of
+    /// [`restricted_to`](Self::restricted_to).
     ///
     /// # Errors
+    ///
+    /// [`BrokerError::CancelReject`] when the order is not an open order of this
+    /// client in that account. Nothing was sent then.
     ///
     /// [`BrokerError::OrderUnconfirmed`] when the broker does not confirm within
     /// 10 s. The order may still be live.
     pub fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError> {
+        self.require_own_order(order_id)?;
         let updates = self.lock_updates()?;
         let updates = updates.as_ref().ok_or_else(not_connected)?;
         self.pump(updates)?;
@@ -563,6 +568,22 @@ impl IbkrClient {
             );
         }
         result
+    }
+
+    /// Refuse an order that belongs to another account of the login.
+    ///
+    /// What this connection sent went to its own account. The number of any
+    /// other order says nothing about its account, so the broker has to.
+    fn require_own_order(&self, order_id: i32) -> Result<(), BrokerError> {
+        let is_known = self.account.is_none() || self.lock_sent()?.contains_key(&order_id);
+        let is_open = |order: BrokerOrderStatus| order.id.0 == order_id as u64;
+        if is_known || self.open_orders()?.into_iter().any(is_open) {
+            return Ok(());
+        }
+        Err(BrokerError::CancelReject {
+            order_id,
+            reason: "this client has no such open order in the account".into(),
+        })
     }
 
     /// State of an order that this connection sent with
@@ -1062,21 +1083,23 @@ impl IbkrClient {
     ///
     /// # Errors
     ///
-    /// Also when several finished orders carry the client order id.
+    /// Also when several open orders, or several finished ones, carry the client
+    /// order id: one answer cannot describe them.
     pub fn find_order(
         &self,
         symbol: &Symbol,
         client_order_id: &str,
     ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
         let find_open = || -> Result<Option<BrokerOrderStatus>, BrokerError> {
-            Ok(self
-                .all_open_orders()?
-                .into_iter()
-                .map(|order| order.status)
-                .find(|status| {
-                    status.client_order_id.as_deref() == Some(client_order_id)
-                        && status.symbol == Some(*symbol)
-                }))
+            let mut open = self.all_open_orders()?;
+            open.retain(|order| {
+                order.status.client_order_id.as_deref() == Some(client_order_id)
+                    && order.status.symbol == Some(*symbol)
+            });
+            if open.len() > 1 {
+                return Err(ambiguous(symbol, client_order_id, open.len()));
+            }
+            Ok(open.pop().map(|order| order.status))
         };
         // Open orders go first. An order that ends in between shows up in the
         // executions or in the completed orders, which are read later.
@@ -1084,14 +1107,14 @@ impl IbkrClient {
             return Ok(Some(open));
         }
 
-        let (fills, completed) = {
+        let (fills, mut perm_ids, completed) = {
             let updates = self.lock_updates()?;
             let updates = updates.as_ref().ok_or_else(not_connected)?;
-            let fills = self.executions_of(updates, symbol, client_order_id)?;
+            let (fills, perm_ids) = self.executions_of(updates, symbol, client_order_id)?;
             let completed = self.completed_order(symbol, client_order_id)?;
             self.pump(updates)?;
             self.require_reliable()?;
-            (fills, completed)
+            (fills, perm_ids, completed)
         };
         // Fills without a completed record can belong to an order that reached
         // IBKR after the first look at the open orders. It may still be live.
@@ -1101,16 +1124,24 @@ impl IbkrClient {
         {
             return Ok(Some(open));
         }
+        perm_ids.extend(completed.as_ref().map(|data| data.order.perm_id));
+        // 0: IBKR did not tell the number.
+        perm_ids.remove(&0);
+        if perm_ids.len() > 1 {
+            // One answer cannot describe them: their fills would be mixed.
+            return Err(ambiguous(symbol, client_order_id, perm_ids.len()));
+        }
         Ok(finished_order(symbol, client_order_id, &fills, completed))
     }
 
-    /// Executions of the current day for one client order id.
+    /// Executions of the current day for one client order id, and IBKR's own
+    /// numbers of the orders that they belong to.
     fn executions_of(
         &self,
         updates: &Subscription<OrderUpdate>,
         symbol: &Symbol,
         client_order_id: &str,
-    ) -> Result<OrderTracker, BrokerError> {
+    ) -> Result<(OrderTracker, BTreeSet<i32>), BrokerError> {
         self.pump(updates)?;
         let filter = ExecutionFilter {
             account_code: self.account.clone().unwrap_or_default(),
@@ -1123,12 +1154,17 @@ impl IbkrClient {
             .inspect_err(|_| self.mark_unreliable())?;
 
         let mut fills = OrderTracker::new(0.0);
+        let mut perm_ids = BTreeSet::new();
         while let Some(update) = self.next_update(updates, Duration::ZERO)? {
             self.note(&update)?;
             if let OrderUpdate::ExecutionData(data) = &update
                 && data.execution.order_reference == client_order_id
                 && data.contract.symbol.to_string() == symbol.as_str()
+                // The request names the account, but this stream has the
+                // reports of the whole login.
+                && self.is_our_account(&data.execution.account_number)
             {
+                perm_ids.insert(data.execution.perm_id);
                 fills.apply(&OrderEvent::Execution {
                     id: data.execution.execution_id.clone(),
                     shares: data.execution.shares,
@@ -1136,7 +1172,7 @@ impl IbkrClient {
                 });
             }
         }
-        Ok(fills)
+        Ok((fills, perm_ids))
     }
 
     /// Completed orders come from every account of the login.
@@ -1164,12 +1200,7 @@ impl IbkrClient {
         })
         .inspect_err(|_| self.mark_unreliable())?;
         if found.len() > 1 {
-            // One answer cannot describe them: their fills would be mixed.
-            return Err(BrokerError::Order(format!(
-                "{} finished orders in {symbol} carry the client order id {client_order_id}: \
-                 look them up in TWS",
-                found.len()
-            )));
+            return Err(ambiguous(symbol, client_order_id, found.len()));
         }
         Ok(found.pop())
     }
@@ -1482,8 +1513,7 @@ impl OpenOrderBook {
             if !is_account(account, &order.account) {
                 continue;
             }
-            let latest = statuses.get(&key);
-            if let Some(latest) = latest {
+            if let Some(latest) = statuses.get(&key) {
                 order.status = BrokerOrderStatus {
                     symbol: order.status.symbol,
                     client_order_id: order.status.client_order_id.take(),
@@ -1496,13 +1526,21 @@ impl OpenOrderBook {
                     )?
                 };
             }
-            if may_be_live(&order.status, latest) {
+            if order.status.is_live() {
                 open.push(order);
             }
         }
         open.sort_by_key(|order| (order.client_id, order.status.id.0, order.perm_id));
         Ok(open)
     }
+}
+
+/// Several orders carry one client order id.
+fn ambiguous(symbol: &Symbol, client_order_id: &str, count: usize) -> BrokerError {
+    BrokerError::Order(format!(
+        "{count} orders in {symbol} carry the client order id {client_order_id}: \
+         look them up in TWS"
+    ))
 }
 
 /// True for a report of `wanted`. A report without an account counts too.
@@ -1516,13 +1554,6 @@ fn new_order_id(counter: i32, highest_seen: i32) -> Result<i32, BrokerError> {
         .checked_add(1)
         .map(|above| above.max(counter))
         .ok_or_else(|| BrokerError::Order("there is no free IBKR order id left".into()))
-}
-
-/// An `Inactive` order can come back to life, so it counts as open.
-fn may_be_live(status: &BrokerOrderStatus, raw: Option<&OrderStatus>) -> bool {
-    status.is_live()
-        || status.status == OrderState::Rejected
-            && raw.is_none_or(|status| status.status == "Inactive")
 }
 
 /// Build the state of a finished order from its executions and its completed record.
@@ -1555,6 +1586,7 @@ fn finished_order(
         "Filled" => OrderState::Filled,
         // The last fill can pass a cancel request on its way.
         _ if total > 0.0 && filled >= total => OrderState::Filled,
+        // It was not in the list of open orders, so it is refused, not held.
         "Inactive" => OrderState::Rejected,
         // Also for executions without a completed record. The order is not open
         // any more, so what it filled is final, but its size is not known here.

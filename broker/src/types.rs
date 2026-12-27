@@ -239,10 +239,7 @@ pub struct BrokerOrderStatus {
 impl BrokerOrderStatus {
     /// True when the order can still fill.
     pub fn is_live(&self) -> bool {
-        matches!(
-            self.status,
-            OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
-        )
+        self.status.is_live()
     }
 }
 
@@ -252,9 +249,23 @@ pub enum OrderState {
     Pending,
     Submitted,
     PartiallyFilled,
+    /// The broker does not work the order now, but keeps it: it can become
+    /// active again and fill. IBKR calls this `Inactive`.
+    Held,
     Filled,
     Cancelled,
+    /// The broker refused the order. It is over.
     Rejected,
+}
+
+impl OrderState {
+    /// True while an order in this state can still fill.
+    pub fn is_live(self) -> bool {
+        match self {
+            Self::Pending | Self::Submitted | Self::PartiallyFilled | Self::Held => true,
+            Self::Filled | Self::Cancelled | Self::Rejected => false,
+        }
+    }
 }
 
 #[cfg(test)]

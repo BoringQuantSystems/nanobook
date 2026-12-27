@@ -372,6 +372,7 @@ impl OrderTracker {
             Some(OrderEnd::Filled) => OrderState::Filled,
             Some(OrderEnd::Cancelled) => OrderState::Cancelled,
             Some(OrderEnd::Rejected(_)) => OrderState::Rejected,
+            None if self.is_inactive() => OrderState::Held,
             None if self.filled() > 0.0 => OrderState::PartiallyFilled,
             None if self.status.is_some() => OrderState::Submitted,
             None => OrderState::Pending,

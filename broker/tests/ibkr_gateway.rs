@@ -64,9 +64,21 @@ impl Gateway {
     }
 
     fn execution(&mut self, client: i32, id: i32, execution: &str, shares: u32, reference: &str) {
+        self.execution_in("DU1", client, id, execution, shares, reference);
+    }
+
+    fn execution_in(
+        &mut self,
+        account: &str,
+        client: i32,
+        id: i32,
+        execution: &str,
+        shares: u32,
+        reference: &str,
+    ) {
         let perm = perm_id(client, id);
         self.send(&format!(
-            "11|-1|{id}|1|AAPL|STK||0.0|||ISLAND|USD|AAPL|NMS|{execution}|20260102  12:04:56|DU1|\
+            "11|-1|{id}|1|AAPL|STK||0.0|||ISLAND|USD|AAPL|NMS|{execution}|20260102  12:04:56|{account}|\
              ISLAND|BOT|{shares}|50.5|{perm}|{client}|0|{shares}|50.5|{reference}||||2|"
         ));
     }
@@ -104,8 +116,9 @@ impl Gateway {
         self.send(&fields.join("|"));
     }
 
-    fn completed_order(&mut self, reference: &str, status: &str, filled: u32) {
-        self.completed_order_with(reference, status, filled, "1377295418");
+    fn completed_order(&mut self, id: i32, reference: &str, status: &str, filled: u32) {
+        let perm = perm_id(CLIENT_ID, id).to_string();
+        self.completed_order_with(reference, status, filled, &perm);
     }
 
     fn completed_order_with(&mut self, reference: &str, status: &str, filled: u32, perm: &str) {
@@ -593,9 +606,9 @@ fn an_order_is_found_by_its_client_order_id() {
             gw.send(&format!("55|1|{request}|"));
         }
         COMPLETED_ORDERS => {
-            gw.completed_order("part", "Cancelled", 40);
-            gw.completed_order("full", "Filled", 100);
-            gw.completed_order("untouched", "Cancelled", 0);
+            gw.completed_order(51, "part", "Cancelled", 40);
+            gw.completed_order(52, "full", "Filled", 100);
+            gw.completed_order(54, "untouched", "Cancelled", 0);
             gw.send("102|");
         }
         _ => {}
@@ -616,6 +629,91 @@ fn an_order_is_found_by_its_client_order_id() {
     assert_eq!(find("untouched").unwrap().filled_quantity, 0);
     assert_eq!(find("no-record").unwrap().filled_quantity, 100);
     assert!(find("unknown").is_none());
+}
+
+#[test]
+fn a_lookup_leaves_out_the_fills_of_other_accounts() {
+    let (client, _) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => gw.send("53|1|"),
+        EXECUTIONS => {
+            // Another account of the login, with the same client order id.
+            gw.execution_in("DU2", 3, 60, "f.1.01", 70, "both");
+            gw.execution_in("DU2", 3, 61, "g.1.01", 70, "theirs");
+            gw.execution_in("DU1", CLIENT_ID, 51, "e.1.01", 40, "both");
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => gw.send("102|"),
+        _ => {}
+    });
+    let client = client.restricted_to("DU1");
+    assert!(client.find_order(&aapl(), "theirs").unwrap().is_none());
+    let both = client.find_order(&aapl(), "both").unwrap().unwrap();
+    assert_eq!(both.filled_quantity, 40);
+}
+
+/// The number of an order that this connection did not send can mean an order
+/// of the same client id in another account.
+#[test]
+fn a_cancel_does_not_reach_an_order_of_another_account() {
+    let (client, log) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            gw.open_order(CLIENT_ID, 50, "DU1", "mine", "Submitted");
+            gw.open_order(CLIENT_ID, 51, "DU2", "theirs", "Submitted");
+            gw.open_order(3, 52, "DU1", "other-client", "Submitted");
+            gw.send("53|1|");
+        }
+        CANCEL => gw.status(req[2].parse().unwrap(), "Cancelled", 0, 100),
+        _ => {}
+    });
+    let client = client.restricted_to("DU1");
+    for foreign in [51, 52, 53] {
+        let error = client.cancel_order(foreign).unwrap_err();
+        assert!(
+            matches!(error, BrokerError::CancelReject { order_id, .. } if order_id == foreign),
+            "{error:?}"
+        );
+    }
+    assert_eq!(count(&log, CANCEL), 0);
+    client.cancel_order(50).unwrap();
+    assert_eq!(count(&log, CANCEL), 1);
+}
+
+/// IBKR says `Inactive` for an order that it holds. It can still fill.
+#[test]
+fn a_held_order_is_live_until_it_is_over() {
+    let mut looks = 0;
+    let (client, _) = connect(move |gw, req| match req[0].as_str() {
+        PLACE => gw.status(req[1].parse().unwrap(), "Inactive", 0, 100),
+        ALL_OPEN_ORDERS => {
+            looks += 1;
+            // Two requests make one look at the list.
+            if looks <= 2 {
+                gw.open_order(CLIENT_ID, 90, "DU1", "parked", "Inactive");
+            }
+            gw.send("53|1|");
+        }
+        EXECUTIONS => gw.send(&format!("55|1|{}|", req[2])),
+        COMPLETED_ORDERS => {
+            gw.completed_order(55, "parked", "Inactive", 0);
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    let find = || client.find_order(&aapl(), "parked").unwrap().unwrap();
+    let held = find();
+    assert_eq!((held.status, held.is_live()), (OrderState::Held, true));
+    let refused = find();
+    assert_eq!(
+        (refused.status, refused.is_live()),
+        (OrderState::Rejected, false)
+    );
+
+    client.submit_order(&limit_order("run-1")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.order_status(FIRST_ID).unwrap().status != OrderState::Held {
+        assert!(Instant::now() < deadline, "the status never showed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A completed order of another account, or in another symbol, with our reference.
@@ -973,7 +1071,7 @@ fn a_lookup_does_not_mix_finished_orders() {
         COMPLETED_ORDERS => {
             gw.completed_order_with("twice", "Filled", 100, "1");
             gw.completed_order_with("twice", "Cancelled", 0, "2");
-            gw.completed_order_with("late-fill", "Cancelled", 0, "3");
+            gw.completed_order(52, "late-fill", "Cancelled", 0);
             gw.send("102|");
         }
         _ => {}
@@ -984,6 +1082,37 @@ fn a_lookup_does_not_mix_finished_orders() {
     let found = client.find_order(&aapl(), "late-fill").unwrap().unwrap();
     assert_eq!(found.status, OrderState::Filled);
     assert_eq!((found.filled_quantity, found.remaining_quantity), (100, 0));
+}
+
+/// IBKR's own number tells two orders with one client order id apart.
+#[test]
+fn a_lookup_refuses_orders_that_share_a_client_order_id() {
+    let (client, _) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            gw.open_order(CLIENT_ID, 61, "DU1", "open", "Submitted");
+            gw.open_order(CLIENT_ID + 1, 61, "DU1", "open", "Submitted");
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            gw.execution(CLIENT_ID, 62, "f1.01.01", 100, "fills");
+            gw.execution(CLIENT_ID, 63, "f2.01.01", 100, "fills");
+            gw.execution(CLIENT_ID, 64, "f3.01.01", 100, "fill-and-end");
+            gw.execution(CLIENT_ID, 66, "f4.01.01", 40, "one");
+            gw.execution(CLIENT_ID, 66, "f5.01.01", 60, "one");
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            gw.completed_order(65, "fill-and-end", "Cancelled", 0);
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    for shared in ["open", "fills", "fill-and-end"] {
+        let error = client.find_order(&aapl(), shared).unwrap_err();
+        assert!(error.to_string().contains("2 orders in AAPL"), "{error}");
+    }
+    let one = client.find_order(&aapl(), "one").unwrap().unwrap();
+    assert_eq!(one.filled_quantity, 100);
 }
 
 #[test]
@@ -1024,4 +1153,16 @@ fn an_error_of_the_library_does_not_show_the_account() {
     let error = client.all_open_orders().unwrap_err().to_string();
     assert!(error.contains("<account>"), "{error}");
     assert!(!error.contains("DU1234567"), "{error}");
+}
+
+#[test]
+fn a_failed_reconnect_is_a_lost_connection() {
+    let (client, _, port) = connect_times(2, |_, _| {});
+    drop(client);
+    let mut broker = IbkrBroker::new("127.0.0.1", port, CLIENT_ID);
+    broker.connect().unwrap();
+    assert!(broker.is_connected());
+    // The server takes no third connection.
+    assert!(broker.reconnect().is_err());
+    assert!(!broker.is_connected());
 }

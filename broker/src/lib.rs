@@ -135,8 +135,8 @@ pub trait Broker {
     /// Get every live order of the account, also those that this connection
     /// cannot cancel: IBKR ties an order to the API client that sent it.
     ///
-    /// An order in this list can still fill, also with the state `Rejected`:
-    /// IBKR reports an order that it holds as inactive in this way.
+    /// The list has the orders that the broker keeps without working them too
+    /// ([`OrderState::Held`]).
     ///
     /// # Errors
     ///

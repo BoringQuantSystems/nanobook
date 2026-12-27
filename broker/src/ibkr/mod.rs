@@ -107,7 +107,12 @@ impl IbkrBroker {
     /// * `Err(BrokerError)` - If reconnection or position query fails
     pub fn reconnect(&mut self) -> Result<Vec<Position>, BrokerError> {
         let client = self.client.as_mut().ok_or(BrokerError::NotConnected)?;
-        client.reconnect(&self.host, self.port, self.client_id)
+        let positions = client.reconnect(&self.host, self.port, self.client_id);
+        self.connection_state = match positions {
+            Ok(_) => ConnectionState::Connected,
+            Err(_) => ConnectionState::Disconnected,
+        };
+        positions
     }
 
     /// Check if the broker is currently connected.
@@ -172,10 +177,7 @@ impl IbkrBroker {
 
             // Attempt reconnect
             match self.reconnect() {
-                Ok(_) => {
-                    self.connection_state = ConnectionState::Connected;
-                    return Ok(());
-                }
+                Ok(_) => return Ok(()),
                 Err(e) => {
                     last_error = e.to_string();
                     // Continue to next attempt
@@ -237,10 +239,12 @@ fn diff_orders(
     }
 
     for cached in cached_orders {
-        // A finished order is not open, so the broker does not list it.
+        // A finished order is not open, so the broker does not list it. A held
+        // order that is not listed any more is finished too: when it becomes
+        // active again, a report changes its status here.
         let finished = matches!(
             orders::map_ibkr_order_status(&cached.status),
-            OrderState::Filled | OrderState::Cancelled | OrderState::Rejected
+            OrderState::Held | OrderState::Filled | OrderState::Cancelled | OrderState::Rejected
         );
         if finished {
             continue;

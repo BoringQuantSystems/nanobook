@@ -224,6 +224,26 @@ fn test_mock_broker_submit_order() {
 }
 
 #[test]
+fn a_partly_filled_mock_order_keeps_its_size() {
+    let mut broker = MockBroker::new();
+    broker.connect().unwrap();
+    let order = BrokerOrder {
+        symbol: Symbol::new("BTCUSDT"),
+        side: BrokerSide::Buy,
+        quantity: 101,
+        order_type: BrokerOrderType::Market,
+        client_order_id: None,
+    };
+    let id = broker.submit_order(&order).unwrap();
+    broker.binance().simulate_partial_fill("1").unwrap();
+    let status = broker.order_status(id).unwrap();
+    assert_eq!(
+        (status.filled_quantity, status.remaining_quantity),
+        (50, 51)
+    );
+}
+
+#[test]
 fn test_mock_broker_submit_order_with_client_order_id() {
     let mut broker = MockBroker::new();
     broker.connect().unwrap();

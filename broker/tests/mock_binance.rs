@@ -463,7 +463,7 @@ impl Broker for MockBroker {
             },
             remaining_quantity: match order.status {
                 OrderState::Filled => 0,
-                OrderState::PartiallyFilled => quantity / 2,
+                OrderState::PartiallyFilled => quantity - quantity / 2,
                 _ => quantity,
             },
             avg_fill_price_cents: 0,

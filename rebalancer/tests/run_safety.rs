@@ -283,10 +283,10 @@ fn an_open_order_in_a_symbol_of_the_run_stops_it() {
         (open_order(7, Some("A")), true),
         (open_order(8, None), true),
         (open_order(9, Some("OTHER")), false),
-        // IBKR reports an order that it holds as inactive. It can still fill.
+        // An order that the broker holds can still fill.
         (
             BrokerOrderStatus {
-                status: OrderState::Rejected,
+                status: OrderState::Held,
                 ..open_order(10, Some("A"))
             },
             true,

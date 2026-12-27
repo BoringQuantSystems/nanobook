@@ -47,6 +47,10 @@ For each order that was sent, or about to be sent, without a known end in the lo
 - The log does not say that, the broker does not know the order, and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
 - The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only.
 
+Recovery compares the log with every live order of the account, also those of TWS and of other API clients. An order that is live at the broker while the log does not know it, or says that it is over, needs a manual review.
+
+When recovery cannot connect to the broker, it reads the log only. It then never says that a restart is safe: look for open orders in the broker's own interface first.
+
 With `--dry-run`, recovery does not ask the broker about single orders and adds nothing to the log.
 
 A recovery that was interrupted can run again. It adds only what is missing.

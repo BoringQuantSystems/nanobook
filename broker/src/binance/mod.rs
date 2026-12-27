@@ -92,11 +92,7 @@ fn whole_quantities(orig: &str, executed: &str) -> Result<(u64, u64), BrokerErro
 /// Rounding would report a finished order with less than it really filled.
 fn require_whole_fill(state: OrderState, executed: &str) -> Result<(), BrokerError> {
     let filled = parse_f64(executed, "binance order.executedQty")?;
-    let is_live = matches!(
-        state,
-        OrderState::Pending | OrderState::Submitted | OrderState::PartiallyFilled
-    );
-    if !is_live && filled.fract() != 0.0 {
+    if !state.is_live() && filled.fract() != 0.0 {
         return Err(BrokerError::Other(format!(
             "the order ended with {filled} units filled, and this adapter counts whole units only"
         )));
@@ -350,9 +346,12 @@ impl BinanceBroker {
             .get(&id)
             .cloned()
             .unwrap_or_default();
-        if let Some(cached) = self.get_cached_order(id) {
-            pairs.insert(self.to_binance_symbol(&cached.symbol));
-        }
+        pairs.extend(
+            locked(&self.order_cache)
+                .all()
+                .filter(|(cached, _)| *cached == id)
+                .map(|(_, order)| self.to_binance_symbol(&order.symbol)),
+        );
         if pairs.is_empty() {
             let client = self.client.as_ref().ok_or_else(|| {
                 BrokerError::Order(format!(
@@ -455,27 +454,24 @@ impl BinanceBroker {
         side: BrokerSide,
         client_order_id: Option<String>,
     ) {
-        self.cache_order_with_binance_id(
+        self.cache_order_in_state(
             order_id,
             symbol,
             quantity,
             side,
-            order_id.0.to_string(),
+            OrderState::Submitted,
             client_order_id,
-            OffsetDateTime::now_utc(),
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn cache_order_with_binance_id(
+    fn cache_order_in_state(
         &self,
         order_id: OrderId,
         symbol: Symbol,
         quantity: i64,
         side: BrokerSide,
-        binance_order_id: String,
+        status: OrderState,
         client_order_id: Option<String>,
-        submitted_at: OffsetDateTime,
     ) {
         let mut cache = locked(&self.order_cache);
         cache.insert(
@@ -484,21 +480,29 @@ impl BinanceBroker {
                 symbol,
                 quantity,
                 side,
-                status: OrderState::Submitted,
-                binance_order_id,
+                status,
+                binance_order_id: order_id.0.to_string(),
                 client_order_id,
-                submitted_at,
+                submitted_at: OffsetDateTime::now_utc(),
             },
         );
     }
 
-    pub fn update_cached_order_status(&self, order_id: OrderId, status: OrderState) {
-        let mut cache = locked(&self.order_cache);
-        if let Some(order) = cache.orders.get_mut(&order_id) {
-            order.status = status;
-        }
+    /// Record the state of a cached order.
+    ///
+    /// Binance numbers the orders of each pair separately, so the id alone can
+    /// mean an order of another symbol.
+    pub fn update_cached_order_status(
+        &self,
+        order_id: OrderId,
+        symbol: Symbol,
+        status: OrderState,
+    ) {
+        locked(&self.order_cache).set_status(order_id, symbol, status);
     }
 
+    /// The newest cached order with this id. Its `symbol` tells the pair: an
+    /// order of another pair can have the same id.
     pub fn get_cached_order(&self, order_id: OrderId) -> Option<CachedOrder> {
         let cache = locked(&self.order_cache);
         cache.orders.get(&order_id).cloned()
@@ -703,7 +707,10 @@ impl BinanceBroker {
                 .iter()
                 .any(|(id, cached)| same(broker_order, id, cached));
             if !found {
-                discrepancies.push(Discrepancy::OrphanOrder { order_id });
+                discrepancies.push(Discrepancy::OrphanOrder {
+                    order_id,
+                    pair: broker_order.symbol.clone(),
+                });
             }
         }
 
@@ -712,7 +719,7 @@ impl BinanceBroker {
             let found = open_orders
                 .iter()
                 .any(|broker_order| same(broker_order, order_id, cached_order));
-            let live = cache::is_live(cached_order.status);
+            let live = cached_order.status.is_live();
             // An order that filled or was cancelled since is not missing.
             let finished = || {
                 client
@@ -730,6 +737,7 @@ impl BinanceBroker {
             if !found && live && !finished() {
                 discrepancies.push(Discrepancy::MissingOrder {
                     order_id: *order_id,
+                    pair: self.to_binance_symbol(&cached_order.symbol),
                 });
             }
         }
@@ -745,6 +753,7 @@ impl BinanceBroker {
                 if cached_order.status != broker_status {
                     discrepancies.push(Discrepancy::OrderStatusMismatch {
                         order_id,
+                        pair: broker_order.symbol.clone(),
                         local_status: format!("{:?}", cached_order.status),
                         broker_status,
                     });
@@ -1004,16 +1013,14 @@ impl Broker for BinanceBroker {
 
         let order_id = OrderId(resp.order_id);
         self.note_pair(order_id, &binance_sym);
-        self.cache_order_with_binance_id(
+        self.cache_order_in_state(
             order_id,
             order.symbol,
             quantity,
             order.side,
-            resp.order_id.to_string(),
+            order_state_from_binance(&resp.status),
             Some(client_order_id),
-            OffsetDateTime::now_utc(),
         );
-        self.update_cached_order_status(order_id, order_state_from_binance(&resp.status));
 
         Ok(order_id)
     }
@@ -1207,7 +1214,7 @@ mod tests {
 
     fn cache(broker: &BinanceBroker, id: u64, status: OrderState) {
         broker.cache_order(OrderId(id), Symbol::new("BTC"), 1, BrokerSide::Buy, None);
-        broker.update_cached_order_status(OrderId(id), status);
+        broker.update_cached_order_status(OrderId(id), Symbol::new("BTC"), status);
     }
 
     // ---- symbol and price helpers --------------------------------------
@@ -1342,7 +1349,8 @@ mod tests {
         assert_eq!(
             report.discrepancies,
             vec![Discrepancy::OrphanOrder {
-                order_id: OrderId(9)
+                order_id: OrderId(9),
+                pair: "BTCUSDT".into(),
             }]
         );
         assert!(report.has_critical_issues);
@@ -1363,7 +1371,8 @@ mod tests {
         assert_eq!(
             report.discrepancies,
             vec![Discrepancy::MissingOrder {
-                order_id: OrderId(3)
+                order_id: OrderId(3),
+                pair: "BTCUSDT".into(),
             }]
         );
         assert!(report.has_critical_issues);
@@ -1403,6 +1412,7 @@ mod tests {
         .zip(11u64..)
         .map(|(broker_status, id)| Discrepancy::OrderStatusMismatch {
             order_id: OrderId(id),
+            pair: "BTCUSDT".into(),
             local_status: "Submitted".to_string(),
             broker_status,
         })
@@ -1916,9 +1926,30 @@ mod tests {
         assert_eq!(
             report.discrepancies,
             [Discrepancy::OrphanOrder {
-                order_id: OrderId(3)
+                order_id: OrderId(3),
+                pair: "ETHUSDT".into(),
             }]
         );
+    }
+
+    /// Two threads can send in two pairs at once, and get the same number.
+    #[test]
+    fn a_status_goes_to_the_order_of_its_own_pair() {
+        let broker = BinanceBroker::new("key", "secret", true);
+        cache(&broker, 3, OrderState::Submitted);
+        broker.cache_order(OrderId(3), Symbol::new("ETH"), 1, BrokerSide::Buy, None);
+        // Both pairs are known, so the number alone does not name an order.
+        let error = broker.pair_of(OrderId(3)).unwrap_err();
+        assert!(error.to_string().contains("BTCUSDT"), "{error}");
+
+        broker.update_cached_order_status(OrderId(3), Symbol::new("BTC"), OrderState::Filled);
+        let eth = broker.get_cached_order(OrderId(3)).unwrap();
+        assert_eq!(
+            (eth.symbol, eth.status),
+            (Symbol::new("ETH"), OrderState::Submitted)
+        );
+        // The end of the BTC order is known, so it is not on record any more.
+        assert_eq!(locked(&broker.order_cache).all().count(), 1);
     }
 
     /// BTC order 3 and ETH order 3: the cache holds only the second one.
@@ -1963,6 +1994,7 @@ mod tests {
             let unknown = (400, api_error(-2013, "Order does not exist."));
             let missing = Discrepancy::MissingOrder {
                 order_id: OrderId(3),
+                pair: "BTCUSDT".into(),
             };
             assert_eq!(run(poll, restart, unknown).1, [missing]);
         }
@@ -1982,7 +2014,8 @@ mod tests {
         assert_eq!(
             broker.reconcile_state().unwrap().discrepancies,
             [Discrepancy::MissingOrder {
-                order_id: OrderId(3)
+                order_id: OrderId(3),
+                pair: "BTCUSDT".into(),
             }]
         );
     }
@@ -2171,7 +2204,7 @@ mod tests {
         let before = connected_to("http://127.0.0.1:1");
         let cid = Some("cid".to_string());
         before.cache_order(OrderId(42), Symbol::new("BTC"), 1, BrokerSide::Buy, cid);
-        before.update_cached_order_status(OrderId(42), OrderState::Filled);
+        before.update_cached_order_status(OrderId(42), Symbol::new("BTC"), OrderState::Filled);
         before.save_cache_to_disk(&path).unwrap();
 
         // After a restart, another pair has an open order with the same id.

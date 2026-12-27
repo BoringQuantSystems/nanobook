@@ -29,7 +29,10 @@ use crate::types::*;
 /// Map an IBKR status text to an [`OrderState`].
 ///
 /// `PendingCancel` is still live: IBKR has not confirmed the cancel, and the
-/// order can still fill. An unknown text also reads as live.
+/// order can still fill. `Inactive` is live too: IBKR uses it for an order that
+/// it refused, but also for one that it holds and can activate again. Only the
+/// refusal notice or the list of finished orders tells that it is over. An
+/// unknown text also reads as live.
 pub fn map_ibkr_order_status(status: &str) -> OrderState {
     match status {
         "Submitted" | "PreSubmitted" | "PendingSubmit" | "ApiPending" | "PendingCancel" => {
@@ -38,7 +41,7 @@ pub fn map_ibkr_order_status(status: &str) -> OrderState {
         "PartiallyFilled" => OrderState::PartiallyFilled,
         "Filled" => OrderState::Filled,
         "Cancelled" | "ApiCancelled" => OrderState::Cancelled,
-        "Inactive" => OrderState::Rejected,
+        "Inactive" => OrderState::Held,
         _ => OrderState::Submitted,
     }
 }

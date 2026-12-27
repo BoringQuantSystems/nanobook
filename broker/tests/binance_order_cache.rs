@@ -92,7 +92,7 @@ fn test_update_cached_order_status() {
     let order_id = OrderId(11);
     broker.cache_order(order_id, Symbol::new("ADA"), 99, BrokerSide::Sell, None);
 
-    broker.update_cached_order_status(order_id, OrderState::Filled);
+    broker.update_cached_order_status(order_id, Symbol::new("ADA"), OrderState::Filled);
 
     let cached = broker.get_cached_order(order_id).unwrap();
     assert_eq!(cached.status, OrderState::Filled);
@@ -128,6 +128,7 @@ fn test_cache_persistence_covers_every_side_and_status() {
         (4, BrokerSide::Sell, OrderState::Filled),
         (5, BrokerSide::Buy, OrderState::Cancelled),
         (6, BrokerSide::Sell, OrderState::Rejected),
+        (7, BrokerSide::Buy, OrderState::Held),
     ];
     let mut cache = BinanceOrderCache::new();
     for (id, side, status) in rows {
@@ -146,7 +147,7 @@ fn test_cache_persistence_covers_every_side_and_status() {
     cache.save_to_disk(&path).unwrap();
     let loaded = BinanceOrderCache::load_from_disk(&path).unwrap();
 
-    assert_eq!(loaded.orders.len(), 6);
+    assert_eq!(loaded.orders.len(), 7);
     for (id, side, status) in rows {
         let order = &loaded.orders[&OrderId(id)];
         assert_eq!(order.side, side, "order {id}");
@@ -169,7 +170,7 @@ fn test_broker_saves_and_loads_its_cache() {
         BrokerSide::Buy,
         Some("c-42".to_string()),
     );
-    broker.update_cached_order_status(OrderId(42), OrderState::PartiallyFilled);
+    broker.update_cached_order_status(OrderId(42), Symbol::new("BTC"), OrderState::PartiallyFilled);
     broker.save_cache_to_disk(&path).unwrap();
     assert!(path.exists());
 

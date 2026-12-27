@@ -42,7 +42,10 @@ fn reconcile_mock_binance(
         };
 
         if !tracked.contains(&order_id.0) {
-            discrepancies.push(Discrepancy::OrphanOrder { order_id });
+            discrepancies.push(Discrepancy::OrphanOrder {
+                order_id,
+                pair: exchange_order.symbol.clone(),
+            });
             continue;
         }
 
@@ -51,6 +54,7 @@ fn reconcile_mock_binance(
         {
             discrepancies.push(Discrepancy::OrderStatusMismatch {
                 order_id,
+                pair: exchange_order.symbol.clone(),
                 local_status: format!("{:?}", cached.status),
                 broker_status: exchange_order.status,
             });
@@ -109,7 +113,7 @@ fn test_no_double_submit_on_reconnect() {
     );
 
     exchange.simulate_partial_fill(&exchange_order_id).unwrap();
-    broker.update_cached_order_status(order_id, OrderState::PartiallyFilled);
+    broker.update_cached_order_status(order_id, Symbol::new("BTC"), OrderState::PartiallyFilled);
 
     exchange.simulate_websocket_disconnect();
     assert!(exchange.is_websocket_disconnected());
@@ -153,7 +157,11 @@ fn test_reconnect_within_30s() {
             BrokerSide::Buy,
             Some(client_order_id),
         );
-        broker.update_cached_order_status(order_id, OrderState::PartiallyFilled);
+        broker.update_cached_order_status(
+            order_id,
+            Symbol::new("BTC"),
+            OrderState::PartiallyFilled,
+        );
         tracked_order_ids.push(order_id);
     }
 
@@ -231,7 +239,7 @@ fn test_reconciliation_detects_orphan_order() {
     assert!(broker.is_reconciliation_blocked());
     assert!(
         report.discrepancies.iter().any(
-            |d| matches!(d, Discrepancy::OrphanOrder { order_id } if *order_id == orphan_order_id)
+            |d| matches!(d, Discrepancy::OrphanOrder { order_id, pair } if *order_id == orphan_order_id && pair == "ETH")
         ),
         "expected orphan order {orphan_order_id:?} in {report:?}"
     );

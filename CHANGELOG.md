@@ -78,7 +78,13 @@ prices with two decimals.
 - `positions` left out some positions without a way to see them. The new `all_positions`
   names them.
 - `find_order` mixed the fills of two finished orders with the same client order id. That
-  is now an error.
+  is now an error, also for two open orders. It no longer counts the fills of another
+  account of the same login.
+- An order that IBKR holds as inactive looked refused, although it can still fill. It now
+  has the state `OrderState::Held` and counts as live, until the broker lists it no more.
+- `cancel_order` could cancel an order of another account of the login, when an earlier
+  connection with the same client id had sent it. With `restricted_to`, that is now refused.
+- After a failed `reconnect`, the broker still said that it was connected.
 - An order could still go out when the stop request came while the call waited for the
   connection. It now returns the new error `Stopped`, and nothing is sent.
 - A cancel notice that came late could double the wait for the end of the order to 20
@@ -106,6 +112,9 @@ prices with two decimals.
 - `reconcile_state` did not check an order that a poll of the open orders no longer
   listed. It now asks Binance how that order ended.
   An end that `find_order` or `order_status` found settles such an order too.
+- The cached state of an order was found by its id alone, which can be an order of another
+  pair. `update_cached_order_status` now takes the symbol too, and `Discrepancy` names the
+  pair.
 - An order that Binance refused as a duplicate gave its sequence number free, so the next
   attempt could go out with a new id. The number now stays taken.
 - After a restart, `cancel_order` could cancel the order of another pair with the same id,
@@ -172,8 +181,12 @@ prices with two decimals.
 - `recover` could compare an order with the position from before an earlier order that was
   already settled. It also used one answer of the broker for two orders with the same id,
   also when they came from different runs. That is now a manual review.
-- `recover` could write down an end for an order that IBKR still held as inactive, when the
-  order came from another client id. It now looks at all open orders of the account.
+- `recover` could write down an end for an order that IBKR still held as inactive.
+- `recover` compared the log only with the open orders of its own client id, and could call
+  it safe to start again while an order of TWS or of another program was live. It now reads
+  every open order of the account. Without a broker, it no longer says "safe".
+- `reconcile_incomplete_intents`, called from your own code, did not know the account of the
+  orders. The recovered state now names it.
 - `recover` ignored an order that it could not read in the log, an order that the log did
   not announce, and a cancel request without an answer when a later one had its answer.
   Each of them now needs a manual review. A position that only the broker has is reported.
@@ -182,6 +195,12 @@ prices with two decimals.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
   done. `kill` now keeps the lock. When another rebalancer was faster, `kill` stops that one
   too, and only then looks for open orders.
+- `kill` could read the old process number from before a crash while a new run was starting,
+  and signal a program that has this number now. A start and a look at the runner now
+  exclude each other, with a second lock file, `rebalancer.pid.start.lock`.
+- A successful `kill` did not tell that orders of other programs were still open in the
+  account. It cannot cancel them, but it now counts them in the log and gives a warning.
+- On Windows, a part of `kill` took a live process for one that had ended.
 - The record of an order now reaches the disk before the order goes out, also in a build
   without `write_ahead_logging`.
 - `run` did not write `rebalancer.pid`, so `kill` found nothing. Two runs could also start
@@ -205,13 +224,19 @@ prices with two decimals.
 
 - you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
   new last argument `stop`;
-- you implement `Broker` and use `recover`: `all_open_orders` is new. Without it, a refused
-  order needs a manual review;
+- you implement `Broker` and use `recover`: `all_open_orders` is new. Without it, `recover`
+  ends with an error;
+- you match on `OrderState`: `Held` is new. `OrderState::is_live` tells if an order can still
+  fill;
+- you call `BinanceBroker::update_cached_order_status`: it takes the symbol too. You match on
+  `Discrepancy` of Binance: it has the new field `pair`;
+- you build a `ForcefulCancelReport`: it has the new field `orders_of_others`. A
+  `DanglingOrder` has the new field `account`;
 - you match on `BrokerError`: `OrderRejected`, `OrderUnconfirmed` and `Stopped` are new. The
   rebalancer has the new `Error::OrderUnconfirmed`;
 - you call `BinanceClient::new`: it returns a `Result`. You build an `OrderResponse` of
   Binance: it has the new field `time`;
-- you build a `RecoveredState`: it has the new fields `positions_known` and
+- you build a `RecoveredState`: it has the new fields `account`, `positions_known` and
   `unclear_orders`;
 - you build a `BrokerOrderStatus`: it has the new fields `symbol` and `client_order_id`;
 - you call `IbkrClient::execute_limit_order`: it takes the client order id and `stop`;

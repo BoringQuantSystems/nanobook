@@ -54,12 +54,15 @@ pub mod nanobook_broker::binance::types
 pub enum nanobook_broker::binance::types::Discrepancy
 pub nanobook_broker::binance::types::Discrepancy::MissingOrder
 pub nanobook_broker::binance::types::Discrepancy::MissingOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::MissingOrder::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::broker_status: nanobook_broker::OrderState
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::local_status: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrphanOrder
 pub nanobook_broker::binance::types::Discrepancy::OrphanOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::OrphanOrder::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch::broker_quantity: i64
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch::local_quantity: i64
@@ -319,12 +322,15 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::binance::Connecti
 pub enum nanobook_broker::binance::Discrepancy
 pub nanobook_broker::binance::Discrepancy::MissingOrder
 pub nanobook_broker::binance::Discrepancy::MissingOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::MissingOrder::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::broker_status: nanobook_broker::OrderState
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::local_status: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrphanOrder
 pub nanobook_broker::binance::Discrepancy::OrphanOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::OrphanOrder::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::PositionMismatch
 pub nanobook_broker::binance::Discrepancy::PositionMismatch::broker_quantity: i64
 pub nanobook_broker::binance::Discrepancy::PositionMismatch::local_quantity: i64
@@ -371,7 +377,7 @@ pub fn nanobook_broker::binance::BinanceBroker::submit_order_with_sequence(&self
 pub fn nanobook_broker::binance::BinanceBroker::switch_to_rest_mode(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::switch_to_websocket_mode(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::unblock_reconciliation(&mut self)
-pub fn nanobook_broker::binance::BinanceBroker::update_cached_order_status(&self, nanobook_broker::OrderId, nanobook_broker::OrderState)
+pub fn nanobook_broker::binance::BinanceBroker::update_cached_order_status(&self, nanobook_broker::OrderId, nanobook::types::Symbol, nanobook_broker::OrderState)
 pub fn nanobook_broker::binance::BinanceBroker::update_order_cache_from_open_orders(&self, &[nanobook_broker::binance::types::OrderInfo]) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::update_state_from_account_info(&self, &nanobook_broker::binance::types::AccountInfo) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::with_audit_log_path(self, std::path::PathBuf) -> Self
@@ -898,10 +904,13 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerSide
 pub enum nanobook_broker::types::OrderState
 pub nanobook_broker::types::OrderState::Cancelled
 pub nanobook_broker::types::OrderState::Filled
+pub nanobook_broker::types::OrderState::Held
 pub nanobook_broker::types::OrderState::PartiallyFilled
 pub nanobook_broker::types::OrderState::Pending
 pub nanobook_broker::types::OrderState::Rejected
 pub nanobook_broker::types::OrderState::Submitted
+impl nanobook_broker::OrderState
+pub fn nanobook_broker::OrderState::is_live(self) -> bool
 impl core::clone::Clone for nanobook_broker::OrderState
 pub fn nanobook_broker::OrderState::clone(&self) -> nanobook_broker::OrderState
 impl core::cmp::Eq for nanobook_broker::OrderState
@@ -1162,10 +1171,13 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerSide
 pub enum nanobook_broker::OrderState
 pub nanobook_broker::OrderState::Cancelled
 pub nanobook_broker::OrderState::Filled
+pub nanobook_broker::OrderState::Held
 pub nanobook_broker::OrderState::PartiallyFilled
 pub nanobook_broker::OrderState::Pending
 pub nanobook_broker::OrderState::Rejected
 pub nanobook_broker::OrderState::Submitted
+impl nanobook_broker::OrderState
+pub fn nanobook_broker::OrderState::is_live(self) -> bool
 impl core::clone::Clone for nanobook_broker::OrderState
 pub fn nanobook_broker::OrderState::clone(&self) -> nanobook_broker::OrderState
 impl core::cmp::Eq for nanobook_broker::OrderState

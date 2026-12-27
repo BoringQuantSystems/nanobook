@@ -494,8 +494,7 @@ fn row(status: OrderState) -> BrokerOrderStatus {
 #[cfg(feature = "write_ahead_logging")]
 #[test]
 fn recovery_can_run_again_until_the_order_is_over() {
-    // IBKR also reports an order that it holds as inactive as refused.
-    for live in [OrderState::Submitted, OrderState::Rejected] {
+    for live in [OrderState::Submitted, OrderState::Held] {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         write_log(
@@ -601,7 +600,7 @@ fn a_held_order_of_another_client_id_gets_no_end() {
     let broker = OtherClient(connected());
     broker
         .0
-        .set_open_order_statuses(vec![row(OrderState::Rejected)]);
+        .set_open_order_statuses(vec![row(OrderState::Held)]);
     assert!(is_manual_review(run_recover(
         &config,
         &spec(),
@@ -617,8 +616,156 @@ fn a_held_order_of_another_client_id_gets_no_end() {
     let mut other = row(OrderState::Submitted);
     other.client_order_id = Some("someone-else".into());
     broker.0.set_open_order_statuses(vec![other]);
-    run_recover(&config, &spec(), false, Some(&broker)).unwrap();
+    // That order is live, so the account is not ready for a restart.
+    assert!(is_manual_review(run_recover(
+        &config,
+        &spec(),
+        false,
+        Some(&broker)
+    )));
     assert!(has_end());
+    broker.0.set_open_order_statuses(Vec::new());
+    run_recover(&config, &spec(), false, Some(&broker)).unwrap();
+}
+
+/// An order of another API client, or one that the log calls over, can still
+/// change the positions.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_restart_is_not_safe_while_any_order_of_the_account_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut submitted = announced();
+    submitted["ibkr_id"] = 9.into();
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            ("order_sending", announced()),
+            ("order_submitted", submitted),
+            (
+                "order_filled",
+                serde_json::json!({"ibkr_id": 9, "client_order_id": "nb-1", "filled": 50}),
+            ),
+            ("run_completed", serde_json::json!({})),
+        ],
+    );
+    let broker = OtherClient(connected());
+    let recover = |orders: Vec<BrokerOrderStatus>| {
+        broker.0.set_open_order_statuses(orders);
+        run_recover(&config, &spec(), false, Some(&broker))
+    };
+    recover(Vec::new()).unwrap();
+    recover(vec![row(OrderState::Filled)]).unwrap();
+    // TWS and other programs number their orders on their own.
+    let mut unnamed = row(OrderState::Submitted);
+    unnamed.client_order_id = None;
+    let mut other = row(OrderState::Submitted);
+    other.client_order_id = Some("someone-else".into());
+    for live in [
+        unnamed,
+        other,
+        row(OrderState::Submitted),
+        row(OrderState::Held),
+    ] {
+        assert!(is_manual_review(recover(vec![live])));
+    }
+}
+
+/// The number of an order can belong to an order of another client. Then our
+/// order is missing at the broker, and the other one is unknown to the log.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn an_order_of_another_client_with_the_same_number_is_not_ours() {
+    use nanobook_rebalancer::recovery::{Discrepancy, compare_broker_state};
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let mut submitted = announced();
+    submitted["ibkr_id"] = 9.into();
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            ("order_sending", announced()),
+            ("order_submitted", submitted),
+        ],
+    );
+    let (state, _) = reconstruct_state(&config.audit_path()).unwrap();
+    let broker = OtherClient(connected());
+    broker
+        .0
+        .set_open_order_statuses(vec![row(OrderState::Submitted)]);
+    let report = compare_broker_state(&broker, &state).unwrap();
+    assert!(report.discrepancies.is_empty(), "{report:?}");
+
+    let mut other = row(OrderState::Submitted);
+    other.client_order_id = Some("someone-else".into());
+    broker.0.set_open_order_statuses(vec![other]);
+    let report = compare_broker_state(&broker, &state).unwrap();
+    assert!(
+        matches!(
+            report.discrepancies[..],
+            [
+                Discrepancy::OrphanOrder { .. },
+                Discrepancy::MissingOrder { .. }
+            ]
+        ),
+        "{report:?}"
+    );
+}
+
+/// One log with runs of two accounts, which used the same client order id.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn reconciling_an_account_leaves_the_records_of_the_others_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let started = |account: &str| ("run_started", serde_json::json!({"account": account}));
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            started("DU2"),
+            ("order_sending", announced()),
+            started("DU1"),
+            ("order_sending", announced()),
+        ],
+    );
+    let (state, _) = reconstruct_state(&config.audit_path()).unwrap();
+    assert_eq!(state.account.as_deref(), Some("DU1"));
+    // Another run starts before the answers are written.
+    let mut log = AuditLog::open_in(&config.audit_path(), dir.path()).unwrap();
+    let (event, data) = started("DU2");
+    log.log(event, data).unwrap();
+    drop(log);
+
+    let broker = connected();
+    let mut ended = row(OrderState::Cancelled);
+    (ended.filled_quantity, ended.remaining_quantity) = (20, 30);
+    ended.avg_fill_price_cents = 9_007_199_254_740_993;
+    broker.set_open_order_statuses(vec![ended]);
+    nanobook_rebalancer::recovery::reconcile_incomplete_intents(
+        &broker,
+        &state,
+        &config.audit_path(),
+    )
+    .unwrap();
+    let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+    let added: Vec<_> = events[5..]
+        .iter()
+        .map(|event| (event.event.as_str(), event.data["account"].as_str()))
+        .collect();
+    assert_eq!(
+        added,
+        [
+            ("order_submitted", Some("DU1")),
+            ("order_filled", Some("DU1"))
+        ]
+    );
+    // This price does not fit in an `f64`.
+    assert_eq!(events[6].data["avg_price_cents"], 9_007_199_254_740_993_i64);
 }
 
 /// An order is compared with the position from before it was sent, never with

@@ -30,7 +30,7 @@ fn test_ibkr_order_status_mapping() {
     assert_eq!(map_ibkr_order_status("Filled"), OrderState::Filled);
     assert_eq!(map_ibkr_order_status("Cancelled"), OrderState::Cancelled);
     assert_eq!(map_ibkr_order_status("ApiCancelled"), OrderState::Cancelled);
-    assert_eq!(map_ibkr_order_status("Inactive"), OrderState::Rejected);
+    assert_eq!(map_ibkr_order_status("Inactive"), OrderState::Held);
 }
 
 #[test]

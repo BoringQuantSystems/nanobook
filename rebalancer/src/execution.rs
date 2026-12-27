@@ -18,7 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::{error, info, warn};
 
 use crate::audit::{self, AuditLog};
-use crate::broker::{BrokerGateway, as_connection_error, connect_ibkr, may_still_fill};
+use crate::broker::{BrokerGateway, as_connection_error, connect_ibkr};
 use crate::config::{Config, redacted_id};
 use crate::diff::{self, Action, CurrentPosition, RebalanceOrder};
 use crate::error::{Error, Result};
@@ -864,7 +864,7 @@ fn require_prices(symbols: &[Symbol], prices: &[(Symbol, i64)]) -> Result<()> {
 fn refuse_open_orders(open_orders: &[BrokerOrderStatus], symbols: &[Symbol]) -> Result<()> {
     let conflicts: Vec<String> = open_orders
         .iter()
-        .filter(|order| may_still_fill(order))
+        .filter(|order| order.is_live())
         .filter(|order| order.symbol.is_none_or(|symbol| symbols.contains(&symbol)))
         .map(|order| {
             let symbol = order

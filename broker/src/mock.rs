@@ -154,11 +154,7 @@ impl MockBroker {
         match &self.fill_mode {
             FillMode::ImmediateFull => (OrderState::Filled, quantity, 0),
             FillMode::ImmediatePartial(frac) => {
-                let filled = if *frac >= 1.0 {
-                    quantity
-                } else {
-                    ((quantity as f64 * frac) as u64).min(quantity)
-                };
+                let filled = part_of(quantity, *frac);
                 let state = if filled == quantity {
                     OrderState::Filled
                 } else {
@@ -169,6 +165,21 @@ impl MockBroker {
             FillMode::Reject => (OrderState::Rejected, 0, 0),
         }
     }
+}
+
+/// The whole units in the part `frac` of `quantity`. 1 or more means all of it.
+fn part_of(quantity: u64, frac: f64) -> u64 {
+    /// Every whole number up to here has an exact `f64`.
+    const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+    if frac >= 1.0 {
+        return quantity;
+    }
+    if quantity <= EXACT {
+        return ((quantity as f64 * frac) as u64).min(quantity);
+    }
+    // `f64` would round a larger quantity. Count in parts of 2^-53 instead.
+    let parts = (frac * EXACT as f64) as u128;
+    ((u128::from(quantity) * parts) >> f64::MANTISSA_DIGITS) as u64
 }
 
 impl Broker for MockBroker {
@@ -351,6 +362,24 @@ mod tests {
 
     fn aapl() -> Symbol {
         Symbol::new("AAPL")
+    }
+
+    #[test]
+    fn a_part_of_a_large_quantity_is_exact() {
+        for (quantity, frac, part) in [
+            (10, 0.3, 3),
+            (11, 0.5, 5),
+            (1 << 53, 0.5, 1 << 52),
+            ((1 << 54) + 3, 0.5, (1 << 53) + 1),
+            (u64::MAX, 0.5, u64::MAX / 2),
+            (u64::MAX, 0.25, u64::MAX / 4),
+            (u64::MAX, 0.0, 0),
+            (u64::MAX, -1.0, 0),
+            (u64::MAX, 1.0, u64::MAX),
+            (7, 2.0, 7),
+        ] {
+            assert_eq!(part_of(quantity, frac), part, "{quantity} * {frac}");
+        }
     }
 
     #[test]

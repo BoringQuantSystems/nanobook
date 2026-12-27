@@ -41,6 +41,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Wait for the configured timeout.
    - If the process does not exit in time, stop it with SIGKILL. A hung runner could send more orders, and the gateway accepts a client id only once.
    - The lock on `rebalancer.pid.lock` decides if a runner is alive. A stale PID file never causes a signal to another process.
+   - A second lock, `rebalancer.pid.start.lock`, is held for a moment while a runner starts and while `kill` looks. So `kill` never sees a new runner together with the PID of an old one.
    - On Linux, both signals go through a handle of the process, so they cannot reach a program that got the same process number later. When Linux has handles but cannot give one, for example because too many files are open, `kill` sends nothing and fails with an error.
    - macOS, Linux before 5.3 and a sandbox that forbids the call have no such handle. There, `kill` checks the lock and the PID file again right before each signal. A very short gap stays.
    - When a scheduler starts the next runner during the kill, stop that one too. After five runners in a row, `kill` fails and does not ask the broker: stop the scheduler first.
@@ -53,7 +54,8 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Cancel each order and verify cancellation with retry/backoff.
    - Wait three seconds and look again: the last order of the stopped runner can arrive late.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
-   - Fail when an order remains, when a cancel is not confirmed, or when the order list cannot be read.
+   - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read.
+   - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.
 
 ## Timeout configuration
 

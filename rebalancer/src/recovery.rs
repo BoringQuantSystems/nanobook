@@ -8,9 +8,7 @@ use crate::target::TargetSpec;
 use nanobook::Symbol;
 use nanobook_broker::Broker;
 use nanobook_broker::error::BrokerError;
-use nanobook_broker::types::f64_cents_checked;
-#[cfg(feature = "write_ahead_logging")]
-use nanobook_broker::types::{BrokerOrderStatus, OrderState};
+use nanobook_broker::types::{BrokerOrderStatus, f64_cents_checked};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "write_ahead_logging")]
 use std::time::Duration;
@@ -39,6 +37,9 @@ pub struct RecoveredState {
     /// Timestamp of the last checkpoint
     #[serde(with = "crate::timestamp")]
     pub timestamp: OffsetDateTime,
+    /// The account that the state belongs to. `None` when the log names none.
+    #[serde(default)]
+    pub account: Option<String>,
     /// Current positions (as of last checkpoint)
     pub positions: Vec<CurrentPosition>,
     /// Whether the last run logged the positions. Without that, a symbol that
@@ -191,6 +192,11 @@ fn broker_unreadable(what: &str, error: &BrokerError) -> Error {
 
 /// Compare broker state with reconstructed state and generate discrepancy report.
 ///
+/// It reads every open order of the account, also those of other API clients
+/// and of TWS: each of them can still change the positions. An order that is
+/// live at the broker while the log says that it is over is an
+/// [`OrphanOrder`](Discrepancy::OrphanOrder).
+///
 /// # Errors
 ///
 /// [`Error::Recovery`] when the broker's open orders or positions cannot be read.
@@ -202,15 +208,15 @@ pub fn compare_broker_state(
 
     // Get broker open orders
     let broker_orders = broker
-        .open_orders()
+        .all_open_orders()
         .map_err(|error| broker_unreadable("open orders", &error))?;
 
     // Check for orphan orders (in broker but not in reconstructed state)
-    for broker_order in &broker_orders {
+    for broker_order in broker_orders.iter().filter(|order| order.is_live()) {
         let is_orphan = !recovered_state
             .orders
             .iter()
-            .any(|recovered_order| recovered_order.ibkr_id as u64 == broker_order.id.0);
+            .any(|recovered| recovered.has_unknown_end() && recovered.is_same_as(broker_order));
 
         if is_orphan {
             discrepancies.push(Discrepancy::OrphanOrder {
@@ -228,7 +234,7 @@ pub fn compare_broker_state(
         if recovered_order.submitted && !recovered_order.filled {
             let is_missing = !broker_orders
                 .iter()
-                .any(|broker_order| recovered_order.ibkr_id as u64 == broker_order.id.0);
+                .any(|broker_order| recovered_order.is_same_as(broker_order));
 
             if is_missing {
                 discrepancies.push(Discrepancy::MissingOrder {
@@ -440,9 +446,11 @@ fn retry_query<T>(
 
 /// Ask the broker what became of each order without a known end.
 ///
-/// The broker is asked with the client order id, which the order carried.
+/// The broker is asked with the client order id, which the order carried. Only
+/// the records of the account in `recovered_state` count, and the appended
+/// events name it: a log can hold the runs of several accounts.
 ///
-/// - The order is live: `OrderSubmitted` is appended.
+/// - The order is live, or the broker holds it: `OrderSubmitted` is appended.
 /// - The order ended: `OrderSubmitted` and `OrderFilled` are appended, with
 ///   the filled quantity.
 /// - The log has `OrderSubmitted` already: only the end is appended. A recovery
@@ -463,18 +471,6 @@ pub fn reconcile_incomplete_intents(
     recovered_state: &RecoveredState,
     audit_log_path: &std::path::Path,
 ) -> Result<()> {
-    reconcile_orders(broker, recovered_state, audit_log_path, None)
-}
-
-/// [`reconcile_incomplete_intents`] for the orders of `account`. The appended
-/// events name the account: the last run in the log can belong to another one.
-#[cfg(feature = "write_ahead_logging")]
-fn reconcile_orders(
-    broker: &dyn Broker,
-    recovered_state: &RecoveredState,
-    audit_log_path: &std::path::Path,
-    account: Option<&str>,
-) -> Result<()> {
     use crate::audit::AuditLog;
 
     let incomplete: Vec<&RecoveredOrder> = recovered_state
@@ -491,7 +487,7 @@ fn reconcile_orders(
         .ok_or_else(|| Error::Recovery("Invalid audit log path".to_string()))?;
     let mut audit = AuditLog::open_in(audit_log_path, workdir)?;
     let mut next_sequence = crate::audit::max_checkpoint_sequence(audit_log_path)? + 1;
-    audit.account = account.map(str::to_string);
+    audit.account.clone_from(&recovered_state.account);
     let mut append = |checkpoint: Checkpoint, data: serde_json::Value| -> Result<()> {
         audit.log_checkpoint(checkpoint, next_sequence, data)?;
         next_sequence += 1;
@@ -499,7 +495,7 @@ fn reconcile_orders(
     };
 
     let total = incomplete.len();
-    let reused_ids = ids_of_several_runs(audit_log_path, account)?;
+    let reused_ids = ids_of_several_runs(audit_log_path, recovered_state.account.as_deref())?;
     let mut unclear = Vec::new();
     for order in incomplete {
         let symbol = order.symbol.as_str();
@@ -563,23 +559,6 @@ fn reconcile_orders(
             status.id.0,
             status.status
         );
-        // IBKR reports a refused order and an order that it holds as inactive in
-        // the same way. The second one is in the list of open orders. The order
-        // can come from another API client, and order ids repeat between clients.
-        let ended = if status.status == OrderState::Rejected {
-            match retry_query(&mut std::thread::sleep, || broker.all_open_orders()) {
-                Ok(open) => !open.iter().any(|other| {
-                    other.symbol == Some(order.symbol)
-                        && other.client_order_id.as_deref() == Some(id)
-                }),
-                Err(error) => {
-                    unclear.push(format!("{symbol}: {error}"));
-                    continue;
-                }
-            }
-        } else {
-            !status.is_live()
-        };
         if !order.submitted {
             append(
                 Checkpoint::OrderSubmitted,
@@ -591,7 +570,7 @@ fn reconcile_orders(
                 }),
             )?;
         }
-        if ended {
+        if !status.is_live() {
             append(
                 Checkpoint::OrderFilled,
                 serde_json::json!({
@@ -600,6 +579,8 @@ fn reconcile_orders(
                     "ibkr_id": status.id.0,
                     "filled": status.filled_quantity,
                     "avg_price": status.avg_fill_price_cents as f64 / 100.0,
+                    // The dollars above are rounded when they are very large.
+                    "avg_price_cents": status.avg_fill_price_cents,
                     "status": format!("{:?}", status.status),
                     "reconciled": true,
                 }),
@@ -677,6 +658,18 @@ impl RecoveredOrder {
     pub fn has_unknown_end(&self) -> bool {
         (self.submitted || self.is_incomplete()) && !self.filled && !self.failed
     }
+
+    /// True when the broker's row shows this order.
+    ///
+    /// The client order id decides. IBKR numbers the orders of each API client
+    /// separately, so the number is used only when one side has no id.
+    fn is_same_as(&self, row: &BrokerOrderStatus) -> bool {
+        let is_named = match (&self.client_order_id, &row.client_order_id) {
+            (Some(own), Some(other)) => own == other,
+            _ => self.submitted && self.ibkr_id as u64 == row.id.0,
+        };
+        is_named && row.symbol.is_none_or(|symbol| symbol == self.symbol)
+    }
 }
 
 impl RecoveredState {
@@ -686,6 +679,7 @@ impl RecoveredState {
             checkpoint: Checkpoint::RunStarted,
             sequence_number: 0,
             timestamp: OffsetDateTime::now_utc(),
+            account: None,
             positions: Vec::new(),
             positions_known: false,
             unclear_orders: false,
@@ -1220,6 +1214,7 @@ fn reconstruct_state_for(
     }
 
     earlier.merge_into(&mut state);
+    state.account = account;
     let recovery_action = state.determine_recovery_action();
     Ok((state, recovery_action))
 }
@@ -1490,7 +1485,8 @@ pub fn run_recover(
         {
             println!("\n=== Broker Reconciliation ===");
             println!("Incomplete order intents detected - attempting broker reconciliation...");
-            if let Err(error) = reconcile_orders(broker, &recovered_state, &audit_log_path, account)
+            if let Err(error) =
+                reconcile_incomplete_intents(broker, &recovered_state, &audit_log_path)
             {
                 println!("Broker reconciliation failed: {error}");
                 println!("Manual review required to resolve incomplete intents.");
@@ -1542,8 +1538,13 @@ pub fn run_recover(
     println!("\n=== Recovery Guidance ===");
     match recovery_action {
         RecoveryAction::Restart => {
-            println!("Safe to restart the entire rebalance from the beginning.");
-            println!("No orders were submitted or all orders were filled.");
+            if broker.is_some() {
+                println!("Safe to restart the entire rebalance from the beginning.");
+                println!("The broker shows no open order in the account.");
+            } else {
+                println!("The audit log shows no order without a known end.");
+                println!("The broker was not asked. Look for open orders before you restart.");
+            }
             if !dry_run {
                 println!("Run: rebalancer run <target.json>");
             }
@@ -2002,6 +2003,7 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
@@ -2078,6 +2080,7 @@ mod tests {
         broker.submit_order(&order).unwrap();
 
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
@@ -2150,6 +2153,7 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
@@ -2359,6 +2363,7 @@ mod tests {
         broker.connect().unwrap();
 
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
@@ -2476,6 +2481,7 @@ mod tests {
     #[test]
     fn determine_recovery_action_all_resolved() {
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
@@ -2540,6 +2546,7 @@ mod tests {
     #[test]
     fn determine_recovery_action_incomplete_intent() {
         let state = RecoveredState {
+            account: None,
             positions_known: true,
             unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
@@ -2609,6 +2616,7 @@ mod tests {
         #[cfg(not(feature = "write_ahead_logging"))]
         {
             let state = RecoveredState {
+                account: None,
                 positions_known: true,
                 unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
@@ -2650,6 +2658,7 @@ mod tests {
         #[cfg(feature = "write_ahead_logging")]
         {
             let state = RecoveredState {
+                account: None,
                 positions_known: true,
                 unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,

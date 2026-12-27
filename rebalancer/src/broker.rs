@@ -8,7 +8,7 @@ use nanobook_broker::ibkr::orders;
 use nanobook_broker::{
     BrokerSide, ClientOrderId,
     error::BrokerError,
-    types::{Account, BrokerOrderStatus, OrderState, Position, Quote},
+    types::{Account, BrokerOrderStatus, Position, Quote},
 };
 
 use crate::config::Config;
@@ -18,15 +18,6 @@ pub type BrokerResult<T> = std::result::Result<T, BrokerError>;
 
 pub fn as_connection_error<T>(result: BrokerResult<T>) -> Result<T> {
     result.map_err(|e| Error::Connection(e.to_string()))
-}
-
-/// True for an entry of a broker's open-order list that can still fill.
-///
-/// IBKR reports an order as `Inactive` when it refused the order, but also when
-/// it holds an order that can become active again. The adapter maps both to
-/// [`OrderState::Rejected`], so in a list of *open* orders that state is not an end.
-pub(crate) fn may_still_fill(order: &BrokerOrderStatus) -> bool {
-    !matches!(order.status, OrderState::Filled | OrderState::Cancelled)
 }
 
 /// Refuse positions that this program would not see. The equity counts them, so
@@ -56,7 +47,6 @@ pub trait BrokerGateway {
     /// Live orders of the account in instruments that this gateway trades,
     /// from every source: this program, other API clients and manual entry.
     ///
-    /// A row with the state `Rejected` counts as live: IBKR can still hold it.
     /// Return an error when the list cannot be read in full. A run does not
     /// start while one of these orders is in a symbol that it may trade.
     fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>>;
@@ -122,7 +112,7 @@ impl BrokerGateway for IbkrClient {
         Ok(self
             .all_open_orders()?
             .into_iter()
-            .filter(|order| order.is_usd_stock && may_still_fill(&order.status))
+            .filter(|order| order.is_usd_stock && order.status.is_live())
             .map(|order| order.status)
             .collect())
     }

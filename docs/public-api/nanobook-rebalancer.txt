@@ -593,6 +593,7 @@ impl core::marker::UnsafeUnpin for nanobook_rebalancer::kill::KillWorkflow
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::kill::KillWorkflow
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::kill::KillWorkflow
 pub struct nanobook_rebalancer::kill::DanglingOrder
+pub nanobook_rebalancer::kill::DanglingOrder::account: core::option::Option<alloc::string::String>
 pub nanobook_rebalancer::kill::DanglingOrder::action: alloc::string::String
 pub nanobook_rebalancer::kill::DanglingOrder::ibkr_id: i32
 pub nanobook_rebalancer::kill::DanglingOrder::limit_price_cents: i64
@@ -614,6 +615,7 @@ pub struct nanobook_rebalancer::kill::ForcefulCancelReport
 pub nanobook_rebalancer::kill::ForcefulCancelReport::attempts: usize
 pub nanobook_rebalancer::kill::ForcefulCancelReport::cancelled_order_ids: alloc::vec::Vec<u64>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::errors: alloc::vec::Vec<alloc::string::String>
+pub nanobook_rebalancer::kill::ForcefulCancelReport::orders_of_others: core::option::Option<usize>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::remaining_order_ids: alloc::vec::Vec<u64>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::verified: bool
 impl nanobook_rebalancer::kill::ForcefulCancelReport
@@ -659,20 +661,7 @@ impl core::marker::Unpin for nanobook_rebalancer::pid_file::PidFileGuard
 impl core::marker::UnsafeUnpin for nanobook_rebalancer::pid_file::PidFileGuard
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::pid_file::PidFileGuard
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::pid_file::PidFileGuard
-pub struct nanobook_rebalancer::pid_file::RunLock
-impl core::fmt::Debug for nanobook_rebalancer::pid_file::RunLock
-pub fn nanobook_rebalancer::pid_file::RunLock::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
-impl core::ops::drop::Drop for nanobook_rebalancer::pid_file::RunLock
-pub fn nanobook_rebalancer::pid_file::RunLock::drop(&mut self)
-impl core::marker::Freeze for nanobook_rebalancer::pid_file::RunLock
-impl core::marker::Send for nanobook_rebalancer::pid_file::RunLock
-impl core::marker::Sync for nanobook_rebalancer::pid_file::RunLock
-impl core::marker::Unpin for nanobook_rebalancer::pid_file::RunLock
-impl core::marker::UnsafeUnpin for nanobook_rebalancer::pid_file::RunLock
-impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::pid_file::RunLock
-impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::pid_file::RunLock
 pub const nanobook_rebalancer::pid_file::DEFAULT_PID_FILE: &str
-pub fn nanobook_rebalancer::pid_file::lock_if_free(&std::path::Path) -> nanobook_rebalancer::error::Result<core::option::Option<nanobook_rebalancer::pid_file::RunLock>>
 pub fn nanobook_rebalancer::pid_file::lock_path(&std::path::Path) -> std::path::PathBuf
 pub fn nanobook_rebalancer::pid_file::pid_file_exists(&std::path::Path) -> bool
 pub fn nanobook_rebalancer::pid_file::read_pid_file(&std::path::Path) -> nanobook_rebalancer::error::Result<u32>
@@ -836,6 +825,7 @@ impl core::marker::UnsafeUnpin for nanobook_rebalancer::recovery::RecoveredOrder
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::recovery::RecoveredOrder
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::recovery::RecoveredOrder
 pub struct nanobook_rebalancer::recovery::RecoveredState
+pub nanobook_rebalancer::recovery::RecoveredState::account: core::option::Option<alloc::string::String>
 pub nanobook_rebalancer::recovery::RecoveredState::account_summary_intent_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::account_summary_result_logged: bool
 pub nanobook_rebalancer::recovery::RecoveredState::cancel_failed: bool

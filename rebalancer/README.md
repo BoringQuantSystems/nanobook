@@ -54,6 +54,8 @@ Known limits:
   name that position. `recover` leaves it out, with a warning in the log.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
   three seconds apart. It does not see an order that reaches the broker later than that.
+  It cancels only the orders of its own client id. Orders of TWS and of other programs
+  stay open, and `kill` gives a warning with their number.
 - Whole shares only. A fraction of a share stays in the account, is not in the plan and
   gives a warning in the log.
 
@@ -126,7 +128,7 @@ when the end of an order is unknown.
 `rebalancer kill` exits 3 when the process does not exit in time, or an order is open or
 has no known end. When no rebalancer runs, the default build also exits 3. A build with
 `guaranteed_kill_switch` then still cancels the open orders at the broker, and exits 0 when
-none is left.
+none of its own client id is left.
 
 ## PID file
 

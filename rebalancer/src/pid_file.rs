@@ -29,6 +29,10 @@
 //! The guard holds an exclusive lock on `<pid file>.lock` for its lifetime.
 //! A second start that uses the same path fails while the lock is held. A
 //! crash releases the lock. The next start then replaces the stale PID file.
+//!
+//! A start takes the lock and names itself in the PID file under a second lock,
+//! `<pid file>.start.lock`. `--kill` looks at both under that same lock. So it
+//! never takes the name that a crash left behind for the name of a new runner.
 
 use crate::error::{Error, Result};
 use fs2::FileExt;
@@ -55,9 +59,7 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
     if path.exists() {
         return retry_while_replaced(false, || overwrite_in_place(path, pid)).map_err(Error::Audit);
     }
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
+    let tmp = with_suffix(path, ".tmp");
     fs::write(&tmp, format!("{pid:<10}")).map_err(Error::Audit)?;
     if let Err(error) = retry_while_replaced(false, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
@@ -155,9 +157,23 @@ pub fn remove_pid_file(path: &Path) -> Result<()> {
 /// The lock sits on a separate file because a Windows lock also blocks reads,
 /// and `--kill` must read the PID file while the rebalancer runs.
 pub fn lock_path(pid_path: &Path) -> PathBuf {
-    let mut name = pid_path.as_os_str().to_owned();
-    name.push(".lock");
+    with_suffix(pid_path, ".lock")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
     PathBuf::from(name)
+}
+
+/// Wait for the lock that makes a start one step for `--kill`.
+///
+/// Its owner holds it for a moment only: to take the run lock and write the PID
+/// file, or to look at both.
+fn lock_start(path: &Path) -> Result<HeldLock> {
+    let lock = open_to_lock(&with_suffix(path, ".start.lock"))?;
+    lock.lock_exclusive().map_err(Error::Audit)?;
+    Ok(HeldLock { lock })
 }
 
 /// Write a PID file, hold the lock on its `.lock` file, and remove the PID file on drop.
@@ -168,13 +184,15 @@ pub struct PidFileGuard {
 }
 
 impl PidFileGuard {
-    /// Lock `<path>.lock`, then write `path` with the current process id.
+    /// Lock `<path>.lock`, then write `path` with the current process id. For
+    /// `--kill`, both are one step.
     ///
     /// The lock stays held until drop. A second guard for the same path
     /// fails. Drop removes the PID file before it releases the lock. The
     /// empty lock file stays on disk.
     pub fn create(path: PathBuf) -> Result<Self> {
-        let lock = open_lock_file(&path)?;
+        let _start = lock_start(&path)?;
+        let lock = open_to_lock(&lock_path(&path))?;
         if let Err(error) = lock.try_lock_exclusive() {
             return Err(lock_error(error, &path));
         }
@@ -186,35 +204,53 @@ impl PidFileGuard {
     }
 }
 
-/// Holds the lock on `<pid file>.lock` without writing a PID file.
+/// A lock on a lock file, until drop.
 ///
-/// While it exists, no rebalancer can start in this directory.
+/// While the one on `<pid file>.lock` exists, no rebalancer can start in this
+/// directory.
 #[derive(Debug)]
-pub struct RunLock {
+pub(crate) struct HeldLock {
     lock: File,
 }
 
-/// Take the lock on `<path>.lock`. `None` means that a live rebalancer holds it.
+/// Who has the lock on `<path>.lock`.
+#[derive(Debug)]
+pub(crate) enum RunState {
+    /// No rebalancer runs. While the lock exists, none can start.
+    Free(HeldLock),
+    /// A live rebalancer has the lock.
+    Held {
+        /// The process that the rebalancer named in the PID file. An error when
+        /// it cannot be read: the rebalancer removes the file just before it
+        /// releases the lock.
+        pid: Result<u32>,
+    },
+}
+
+/// Take the run lock, or read which rebalancer has it.
 ///
 /// The operating system releases the lock when its process ends, also after a
 /// crash. The lock therefore tells whether the process in the PID file is still
 /// a rebalancer. The PID alone does not: the system can reuse it.
-pub fn lock_if_free(path: &Path) -> Result<Option<RunLock>> {
-    let lock = open_lock_file(path)?;
+pub(crate) fn run_state(path: &Path) -> Result<RunState> {
+    let _start = lock_start(path)?;
+    let lock = open_to_lock(&lock_path(path))?;
     match lock.try_lock_exclusive() {
-        Ok(()) => Ok(Some(RunLock { lock })),
-        Err(error) if is_contended(&error) => Ok(None),
+        Ok(()) => Ok(RunState::Free(HeldLock { lock })),
+        Err(error) if is_contended(&error) => Ok(RunState::Held {
+            pid: read_pid_file(path),
+        }),
         Err(error) => Err(Error::Audit(error)),
     }
 }
 
-fn open_lock_file(path: &Path) -> Result<File> {
+fn open_to_lock(path: &Path) -> Result<File> {
     OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(lock_path(path))
+        .open(path)
         .map_err(Error::Audit)
 }
 
@@ -259,7 +295,7 @@ impl Drop for PidFileGuard {
     }
 }
 
-impl Drop for RunLock {
+impl Drop for HeldLock {
     fn drop(&mut self) {
         release(&self.lock);
     }
@@ -289,11 +325,58 @@ mod tests {
         let guard = PidFileGuard::create(path.clone()).unwrap();
         let _copy = guard.lock.as_ref().unwrap().try_clone().unwrap();
         drop(guard);
-        let lock = lock_if_free(&path).unwrap().expect("the lock is free");
+        let RunState::Free(lock) = run_state(&path).unwrap() else {
+            panic!("the lock is free");
+        };
 
         let _copy = lock.lock.try_clone().unwrap();
         drop(lock);
-        assert!(lock_if_free(&path).unwrap().is_some());
+        assert!(matches!(run_state(&path).unwrap(), RunState::Free(_)));
+    }
+
+    /// After a crash the PID file names a process that ended, and its id can
+    /// belong to another program. A new rebalancer has the lock a moment before
+    /// it writes its own name. Nobody may read the old name in between.
+    #[test]
+    fn a_start_and_a_look_at_the_runner_do_not_overlap() {
+        use std::time::Duration;
+        const OLD: &str = "2147483647";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        fs::write(&path, OLD).unwrap();
+
+        // The start is halfway: it has the lock, and the old name is there.
+        let start = lock_start(&path).unwrap();
+        let run = open_to_lock(&lock_path(&path)).unwrap();
+        run.try_lock_exclusive().unwrap();
+        let look = {
+            let path = path.clone();
+            std::thread::spawn(move || run_state(&path).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!look.is_finished(), "a look waits for the start");
+        write_pid_file(&path).unwrap();
+        drop(start);
+        let RunState::Held { pid } = look.join().unwrap() else {
+            panic!("the lock is held");
+        };
+        assert_eq!(pid.unwrap(), std::process::id());
+        release(&run);
+
+        // A start waits for a look.
+        fs::write(&path, OLD).unwrap();
+        let look = lock_start(&path).unwrap();
+        let start = {
+            let path = path.clone();
+            std::thread::spawn(move || PidFileGuard::create(path).unwrap())
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!start.is_finished(), "a start waits for the look");
+        assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
+        drop(look);
+        let _runner = start.join().unwrap();
+        let state = run_state(&path).unwrap();
+        assert!(matches!(state, RunState::Held { pid: Ok(pid) } if pid == std::process::id()));
     }
 
     #[test]

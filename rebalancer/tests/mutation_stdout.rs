@@ -209,6 +209,12 @@ fn child_recover(scenario: &str) {
     match scenario {
         "restart" | "restart_dry" => {
             std::fs::write(&audit_path, "").unwrap();
+            let mut broker = nanobook_broker::mock::MockBroker::builder().build();
+            nanobook_broker::Broker::connect(&mut broker).unwrap();
+            let _ = run_recover(&config, &spec(), dry_run, Some(&broker));
+        }
+        "restart_without_broker" => {
+            std::fs::write(&audit_path, "").unwrap();
             let _ = run_recover(&config, &spec(), dry_run, None);
         }
         #[cfg(feature = "write_ahead_logging")]
@@ -291,6 +297,17 @@ fn recover_prints_run_hint_only_when_not_a_dry_run() {
     assert!(
         dry.contains("=== Dry Run - No Action Taken ==="),
         "stdout:\n{dry}"
+    );
+
+    // The log alone does not prove that nothing is open.
+    let alone = run_child(
+        "recover_prints_run_hint_only_when_not_a_dry_run",
+        "restart_without_broker",
+    );
+    assert!(!alone.contains("Safe to restart"), "stdout:\n{alone}");
+    assert!(
+        alone.contains("The broker was not asked."),
+        "stdout:\n{alone}"
     );
 }
 
