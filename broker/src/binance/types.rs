@@ -75,6 +75,7 @@ pub enum Discrepancy {
         broker_status: OrderState,
     },
     /// Position quantity differs between local cache and broker.
+    /// `BinanceBroker::reconcile_state` does not report it: it compares orders only.
     PositionMismatch {
         symbol: Symbol,
         local_quantity: i64,

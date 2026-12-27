@@ -133,8 +133,12 @@ impl BinanceClient {
     /// key is a throwaway value.
     #[cfg(test)]
     pub(super) fn with_base_url(base_url: &str) -> Self {
+        // Reading the root certificates takes far longer than a request here.
+        static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
         Self {
-            client: http_client(Client::builder().no_proxy()).unwrap(),
+            client: CLIENT
+                .get_or_init(|| http_client(Client::builder().no_proxy()).unwrap())
+                .clone(),
             api_key: "key".to_string(),
             secret_key: throwaway_key(),
             base_url: base_url.to_string(),

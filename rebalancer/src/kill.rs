@@ -440,9 +440,67 @@ fn kill_timeout_from_parts(
     Duration::from_secs(timeout_secs)
 }
 
-#[cfg(feature = "guaranteed_kill_switch")]
-fn log_kill_phase(audit: &mut AuditLog, event: &'static str, pid: u32) -> Result<()> {
-    audit.log(event, serde_json::json!({ "pid": pid }))
+/// The audit log of a kill. An emergency stop goes on when the log cannot be
+/// written, for example on a full disk, and says so at the end.
+struct KillLog {
+    audit: Option<AuditLog>,
+    /// The first record that is missing.
+    failure: Option<Error>,
+}
+
+impl KillLog {
+    fn open(config: &Config) -> Self {
+        Self::from(AuditLog::open(&config.audit_path()).map(|mut audit| {
+            audit.account = Some(config.account.id.clone());
+            audit
+        }))
+    }
+
+    fn note(&mut self, write: impl FnOnce(&mut AuditLog) -> Result<()>) {
+        if let Some(audit) = &mut self.audit
+            && let Err(error) = write(audit)
+        {
+            warn!("The kill goes on without a record in the audit log: {error}");
+            self.failure.get_or_insert(error);
+        }
+    }
+
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn note_phase(&mut self, event: &'static str, pid: u32) {
+        self.note(|audit| audit.log(event, serde_json::json!({ "pid": pid })));
+    }
+
+    /// The result of the kill. A log with a gap is no success.
+    fn finish(self, result: Result<()>) -> Result<()> {
+        let Some(failure) = self.failure else {
+            return result;
+        };
+        let outcome = result.map_or_else(
+            |error| error.to_string(),
+            |()| "The kill is done".to_string(),
+        );
+        Err(Error::Aborted(format!(
+            "{outcome}. The audit log does not have all of it: {failure}"
+        )))
+    }
+}
+
+impl From<Result<AuditLog>> for KillLog {
+    fn from(audit: Result<AuditLog>) -> Self {
+        match audit {
+            Ok(audit) => Self {
+                audit: Some(audit),
+                failure: None,
+            },
+            Err(error) => {
+                warn!("The kill goes on without an audit log: {error}");
+                Self {
+                    audit: None,
+                    failure: Some(error),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -734,12 +792,16 @@ fn stop_all_runners(
 
 #[cfg(feature = "guaranteed_kill_switch")]
 fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
+    let mut log = KillLog::open(config);
+    log.note(|audit| log_kill_requested(audit, "two_phase", "command"));
+    let result = stop_and_cancel(&mut log, config, timeout);
+    log.finish(result)
+}
+
+#[cfg(feature = "guaranteed_kill_switch")]
+fn stop_and_cancel(log: &mut KillLog, config: &Config, timeout: Duration) -> Result<()> {
     let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
     let started = std::time::Instant::now();
-    let mut audit = AuditLog::open(&config.audit_path())?;
-    audit.account = Some(config.account.id.clone());
-    log_kill_requested(&mut audit, "two_phase", "command")?;
-
     let mut forced = false;
     // The lock stays held: no new rebalancer may start, or send orders, before
     // phase 2 ends.
@@ -750,7 +812,7 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
         lock,
     } = stop_all_runners(pid_path, |runner| {
         let stopped = stop_runner(
-            &mut audit,
+            log,
             runner.pid(),
             timeout,
             |_| signal_runner(pid_path, runner, Process::terminate),
@@ -762,7 +824,7 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
     })?;
     // Also without a runner, its orders can still be live at the broker.
     info!("{reason}. Checking the broker for open orders");
-    let result = cancel_at_broker(&mut audit, last, unclear, forced, started, || {
+    let result = cancel_at_broker(log, last, unclear, forced, started, || {
         cancel_with_ibkr(config)
     });
     drop(lock);
@@ -862,14 +924,14 @@ struct Stopped {
 /// Phase 1: end the runner. `Ok` means that the process is gone.
 #[cfg(feature = "guaranteed_kill_switch")]
 fn stop_runner(
-    audit: &mut AuditLog,
+    log: &mut KillLog,
     pid: u32,
     timeout: Duration,
     send_sigterm_fn: impl FnOnce(u32) -> Result<()>,
     wait_for_exit_fn: impl Fn(u32, Duration) -> Result<RunnerExit>,
     force_stop_fn: impl FnOnce(u32) -> Result<()>,
 ) -> Result<Stopped> {
-    log_kill_phase(audit, "kill_phase1_started", pid)?;
+    log.note_phase("kill_phase1_started", pid);
     let exit = match send_sigterm_fn(pid) {
         Ok(()) => wait_for_exit_fn(pid, timeout)?,
         // The process may have ended on its own in the meantime.
@@ -879,14 +941,14 @@ fn stop_runner(
         },
     };
     if let RunnerExit::Gone(lock) = exit {
-        log_kill_phase(audit, "kill_phase1_completed", pid)?;
+        log.note_phase("kill_phase1_completed", pid);
         return Ok(Stopped {
             lock,
             forced: false,
         });
     }
     // It hangs. While it lives it can send orders and holds the client id.
-    log_kill_phase(audit, "kill_runner_forced", pid)?;
+    log.note_phase("kill_runner_forced", pid);
     force_stop_fn(pid)?;
     match wait_for_exit_fn(pid, FORCE_STOP_WAIT)? {
         RunnerExit::Gone(lock) => Ok(Stopped { lock, forced: true }),
@@ -903,14 +965,14 @@ fn stop_runner(
 /// broker has no open order.
 #[cfg(feature = "guaranteed_kill_switch")]
 fn cancel_at_broker(
-    audit: &mut AuditLog,
+    log: &mut KillLog,
     pid: Option<u32>,
     unclear: Option<u32>,
     runner_forced: bool,
     started: std::time::Instant,
     cancel_fn: impl FnOnce() -> Result<ForcefulCancelReport>,
 ) -> Result<()> {
-    audit.log("kill_phase2_started", serde_json::json!({ "pid": pid }))?;
+    log.note(|audit| audit.log("kill_phase2_started", serde_json::json!({ "pid": pid })));
     let report = cancel_fn().unwrap_or_else(|error| ForcefulCancelReport {
         attempts: 0,
         cancelled_order_ids: Vec::new(),
@@ -919,20 +981,18 @@ fn cancel_at_broker(
         verified: false,
         orders_of_others: None,
     });
-    audit.log(
-        "kill_phase2_completed",
-        serde_json::json!({
-            "pid": pid,
-            "attempts": report.attempts,
-            "orders_cancelled_count": report.cancelled_order_ids.len(),
-            "orders_remaining_count": report.remaining_order_ids.len(),
-            "cancelled_order_ids": &report.cancelled_order_ids,
-            "remaining_order_ids": &report.remaining_order_ids,
-            "error_messages": &report.errors,
-            "verified": report.verified,
-            "orders_of_others_count": report.orders_of_others,
-        }),
-    )?;
+    let record = serde_json::json!({
+        "pid": pid,
+        "attempts": report.attempts,
+        "orders_cancelled_count": report.cancelled_order_ids.len(),
+        "orders_remaining_count": report.remaining_order_ids.len(),
+        "cancelled_order_ids": &report.cancelled_order_ids,
+        "remaining_order_ids": &report.remaining_order_ids,
+        "error_messages": &report.errors,
+        "verified": report.verified,
+        "orders_of_others_count": report.orders_of_others,
+    });
+    log.note(|audit| audit.log("kill_phase2_completed", record));
     let result = kill_result(&report, unclear);
     let method = if !runner_forced && report.succeeded() && report.cancelled_order_ids.is_empty() {
         "graceful"
@@ -941,14 +1001,16 @@ fn cancel_at_broker(
     };
     let mut messages = report.errors.clone();
     messages.extend(result.as_ref().err().map(Error::to_string));
-    log_kill_completed_with_summary(
-        audit,
-        method,
-        report.cancelled_order_ids.len(),
-        report.remaining_order_ids.len(),
-        started.elapsed().as_secs_f64(),
-        &messages,
-    )?;
+    log.note(|audit| {
+        log_kill_completed_with_summary(
+            audit,
+            method,
+            report.cancelled_order_ids.len(),
+            report.remaining_order_ids.len(),
+            started.elapsed().as_secs_f64(),
+            &messages,
+        )
+    });
     if result.is_ok() {
         match report.orders_of_others {
             Some(0) => info!("The account has no open order"),
@@ -993,14 +1055,17 @@ fn kill_result(report: &ForcefulCancelReport, unclear: Option<u32>) -> Result<()
 
 #[cfg_attr(feature = "guaranteed_kill_switch", allow(dead_code))]
 fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
-    let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
-    let audit_path = config.audit_path();
-
     info!("Starting kill switch procedure");
+    let mut log = KillLog::open(config);
+    log.note(|audit| log_kill_requested(audit, "graceful", "command"));
+    let result = stop_and_read_log(&mut log, config, timeout);
+    log.finish(result)
+}
+
+#[cfg_attr(feature = "guaranteed_kill_switch", allow(dead_code))]
+fn stop_and_read_log(log: &mut KillLog, config: &Config, timeout: Duration) -> Result<()> {
+    let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
     let started = std::time::Instant::now();
-    let mut audit = AuditLog::open(&audit_path)?;
-    audit.account = Some(config.account.id.clone());
-    log_kill_requested(&mut audit, "graceful", "command")?;
 
     // Steps 1 to 4: Find the live rebalancer, send SIGTERM, wait for its exit
     let stopped = stop_all_runners(pid_path, |runner| {
@@ -1029,32 +1094,30 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
 
     // Step 5: Verify no dangling orders
     info!("Verifying no dangling orders in audit log...");
-    let dangling = verify_no_dangling_orders(&audit_path)?;
+    let dangling = verify_no_dangling_orders(&config.audit_path())?;
 
     if !dangling.is_empty() {
         let message = format!(
             "Found {} potentially dangling orders. Manual intervention required.",
             dangling.len()
         );
-        log_kill_completed_with_summary(
-            &mut audit,
-            "graceful",
-            0,
-            dangling.len(),
-            started.elapsed().as_secs_f64(),
-            std::slice::from_ref(&message),
-        )?;
+        log.note(|audit| {
+            log_kill_completed_with_summary(
+                audit,
+                "graceful",
+                0,
+                dangling.len(),
+                started.elapsed().as_secs_f64(),
+                std::slice::from_ref(&message),
+            )
+        });
         return Err(Error::Aborted(message));
     }
 
-    log_kill_completed_with_summary(
-        &mut audit,
-        "graceful",
-        0,
-        0,
-        started.elapsed().as_secs_f64(),
-        &[],
-    )?;
+    log.note(|audit| {
+        let seconds = started.elapsed().as_secs_f64();
+        log_kill_completed_with_summary(audit, "graceful", 0, 0, seconds, &[])
+    });
     info!("Process terminated. The audit log shows no dangling orders. The broker was not asked");
     Ok(())
 }
@@ -1482,9 +1545,9 @@ timeout_secs = {timeout_secs}
     fn a_runner_that_exits_is_not_forced() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         stop_runner(
-            &mut audit,
+            &mut log,
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
@@ -1505,10 +1568,10 @@ timeout_secs = {timeout_secs}
     fn a_hung_runner_is_forced_to_stop_before_phase_2() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let forced = Cell::new(0);
         let stopped = stop_runner(
-            &mut audit,
+            &mut log,
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
@@ -1528,7 +1591,7 @@ timeout_secs = {timeout_secs}
         );
 
         let error = stop_runner(
-            &mut audit,
+            &mut log,
             4242,
             Duration::from_secs(30),
             |_| Ok(()),
@@ -1544,10 +1607,10 @@ timeout_secs = {timeout_secs}
     fn a_refused_signal_is_an_error_only_while_the_runner_lives() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         for gone in [true, false] {
             let result = stop_runner(
-                &mut audit,
+                &mut log,
                 4242,
                 Duration::from_secs(30),
                 |_| Err(Error::Aborted("no signal".into())),
@@ -1563,9 +1626,9 @@ timeout_secs = {timeout_secs}
     fn the_broker_is_checked_after_a_clean_exit() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, Some(1), None, false, started, || {
+        cancel_at_broker(&mut log, Some(1), None, false, started, || {
             Ok(report(&[], &[], true))
         })
         .unwrap();
@@ -1587,14 +1650,14 @@ timeout_secs = {timeout_secs}
     fn cancelled_orders_are_reported_as_forced() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, None, None, false, started, || {
+        cancel_at_broker(&mut log, None, None, false, started, || {
             Ok(report(&[10, 11], &[], true))
         })
         .unwrap();
         // Nothing to cancel, but the runner did not stop on its own.
-        cancel_at_broker(&mut audit, Some(1), None, true, started, || {
+        cancel_at_broker(&mut log, Some(1), None, true, started, || {
             Ok(report(&[], &[], true))
         })
         .unwrap();
@@ -1610,9 +1673,9 @@ timeout_secs = {timeout_secs}
     fn orders_that_remain_are_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
-        let error = cancel_at_broker(&mut audit, Some(1), None, false, started, || {
+        let error = cancel_at_broker(&mut log, Some(1), None, false, started, || {
             Ok(report(&[10], &[11], true))
         })
         .unwrap_err();
@@ -1647,9 +1710,9 @@ timeout_secs = {timeout_secs}
 
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
-        cancel_at_broker(&mut audit, Some(1), None, false, started, || {
+        cancel_at_broker(&mut log, Some(1), None, false, started, || {
             Ok(ForcefulCancelReport {
                 orders_of_others: Some(2),
                 ..report
@@ -1667,9 +1730,9 @@ timeout_secs = {timeout_secs}
     fn a_process_that_was_not_stopped_is_in_the_last_record() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
-        let error = cancel_at_broker(&mut audit, None, Some(4242), false, started, || {
+        let error = cancel_at_broker(&mut log, None, Some(4242), false, started, || {
             Ok(report(&[], &[], true))
         })
         .unwrap_err()
@@ -1681,20 +1744,46 @@ timeout_secs = {timeout_secs}
         assert_eq!(events[2].data["error_messages"][0], error);
     }
 
+    /// A full disk must not keep the orders at the broker.
+    #[test]
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn a_kill_without_an_audit_log_does_its_work_and_says_so() {
+        let mut log = KillLog::from(Err(Error::Aborted("no log".into())));
+        let stopped = stop_runner(
+            &mut log,
+            4242,
+            Duration::from_secs(30),
+            |_| Ok(()),
+            |_, _| Ok(exit(true)),
+            |_| Ok(()),
+        );
+        assert!(stopped.is_ok());
+        let is_asked = Cell::new(false);
+        let started = std::time::Instant::now();
+        let result = cancel_at_broker(&mut log, Some(4242), None, false, started, || {
+            is_asked.set(true);
+            Ok(report(&[7], &[], true))
+        });
+        assert!(result.is_ok() && is_asked.get());
+        let error = log.finish(result).unwrap_err().to_string();
+        assert!(error.contains("The kill is done"), "{error}");
+        assert!(error.contains("no log"), "{error}");
+    }
+
     /// Without a complete read of the open orders the kill is not a success.
     #[test]
     #[cfg(feature = "guaranteed_kill_switch")]
     fn an_unread_order_list_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
-        let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        let mut log = KillLog::from(AuditLog::open_in(&audit_path, dir.path()));
         let started = std::time::Instant::now();
         for unread in [
             Ok(report(&[], &[], false)),
             Err(Error::Connection("refused".into())),
         ] {
             let error =
-                cancel_at_broker(&mut audit, Some(1), None, false, started, || unread).unwrap_err();
+                cancel_at_broker(&mut log, Some(1), None, false, started, || unread).unwrap_err();
             assert!(error.to_string().contains("could not be read"), "{error}");
         }
         let events = crate::audit::parse_audit_events(&audit_path).unwrap();

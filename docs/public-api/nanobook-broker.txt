@@ -381,7 +381,6 @@ pub fn nanobook_broker::binance::BinanceBroker::update_state_from_account_info(&
 pub fn nanobook_broker::binance::BinanceBroker::with_audit_log_path(self, std::path::PathBuf) -> Self
 pub fn nanobook_broker::binance::BinanceBroker::with_connection_mode(self, nanobook_broker::binance::ConnectionMode) -> Self
 pub fn nanobook_broker::binance::BinanceBroker::with_quote_asset(self, &str) -> Self
-pub fn nanobook_broker::binance::BinanceBroker::with_sequence_number(self, u64) -> Self
 impl core::ops::drop::Drop for nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::drop(&mut self)
 impl nanobook_broker::Broker for nanobook_broker::binance::BinanceBroker

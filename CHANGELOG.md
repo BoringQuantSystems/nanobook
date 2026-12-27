@@ -143,6 +143,8 @@ prices with two decimals.
 - After a restart, `cancel_order` could cancel the order of another pair with the same id,
   because the loaded cache did not say in which pairs an id was used. The same could happen
   after a failed `cancel_order_in`.
+- `load_cache_from_disk` forgot the live orders that were not in the file. They now stay on
+  record.
 - Two threads could send one client order id at the same time. An id that Binance refused
   as a duplicate could be sent again.
 - An asset with a name of more than 8 bytes was missing from the positions without a
@@ -216,6 +218,11 @@ prices with two decimals.
 - The second phase of `kill` trusted one empty list of open orders. The last order of a
   stopped run could still arrive after it. `kill` now looks again after three seconds, and
   once more when it finds an order then.
+- A `kill` that could not write the audit log, for example on a full disk, ended before it
+  cancelled the orders. It now does all its work, and ends with an error that says that the
+  log is incomplete. `cancel_order_with_write_ahead` too cancels before it reports the log.
+- An order without a known end was reported as an error of the audit log when that could not
+  be written. The run now says that the order may be live or filled.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
   done. `kill` now keeps the lock. When another rebalancer was faster, `kill` stops that one
   too, and only then looks for open orders.
@@ -243,7 +250,8 @@ prices with two decimals.
 - The audit log had an average price of 0 when the broker provided none. It is now `null`.
 - `constraints.min_trade_usd` in `target.json` had no effect, and `constraints` accepted
   values without a sense, such as a negative leverage.
-- An event that was logged after a line cut off by a crash became part of that line.
+- An event that was logged after a line cut off by a crash or a full disk became part of
+  that line. Long events of a runner and of `kill` could mix in one line.
 - The id of a cron window could change with the Rust version, so a window could run twice.
   It now has a fixed definition. Windows that 0.10.2 completed are still recognised, and
   0.10.2 recognises the windows that this version completed. For that, the log gets one
@@ -277,6 +285,8 @@ prices with two decimals.
   `DanglingOrder` has the new field `account`;
 - you match on `BrokerError`: `OrderRejected`, `OrderUnconfirmed` and `Stopped` are new. The
   rebalancer has the new `Error::OrderUnconfirmed`;
+- you call `BinanceBroker::with_sequence_number`: it is gone, because it had no effect. Give
+  the number to `submit_order_with_sequence`;
 - you call `BinanceClient::new`: it returns a `Result`. You build an `OrderResponse` of
   Binance: it has the new field `time`;
 - you build a `RecoveredState`: it has the new fields `account`, `positions_known` and

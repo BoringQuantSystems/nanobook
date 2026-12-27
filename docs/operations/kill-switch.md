@@ -68,6 +68,8 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read.
    - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.
 
+In both modes, a kill goes on when it cannot write the audit log, for example on a full disk. At the end it fails with an error that says what it did and that the log is incomplete.
+
 ## Timeout configuration
 
 Timeout precedence:

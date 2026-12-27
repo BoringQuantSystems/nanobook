@@ -1217,6 +1217,9 @@ pub fn fetch_quotes_with_write_ahead(
 }
 
 /// Cancel an order with write-ahead intent/result logging.
+///
+/// The cancel goes out also when the log cannot be written. The result is an
+/// error then, after the cancel.
 #[cfg(feature = "write_ahead_logging")]
 pub fn cancel_order_with_write_ahead(
     broker: &dyn BrokerGateway,
@@ -1225,38 +1228,29 @@ pub fn cancel_order_with_write_ahead(
     order_id: u64,
     cancellation_reason: &str,
 ) -> Result<()> {
-    audit::log_cancel_intent_checkpoint(
+    let intent = audit::log_cancel_intent_checkpoint(
         audit,
         next_checkpoint_sequence(sequence_number),
         order_id,
         cancellation_reason,
         OffsetDateTime::now_utc(),
-    )?;
-
-    match broker.cancel_order(order_id) {
-        Ok(()) => {
-            audit::log_cancel_result_checkpoint(
-                audit,
-                next_checkpoint_sequence(sequence_number),
-                order_id,
-                true,
-                None,
-            )?;
-            Ok(())
-        }
-        Err(error) => {
-            audit::log_cancel_result_checkpoint(
-                audit,
-                next_checkpoint_sequence(sequence_number),
-                order_id,
-                false,
-                Some(&error.to_string()),
-            )?;
-            Err(Error::Order(format!(
-                "cancel failed for order {order_id}: {error}"
-            )))
-        }
+    );
+    // A live order must not wait for a log that cannot be written.
+    let cancelled = broker.cancel_order(order_id);
+    let refusal = cancelled.as_ref().err().map(ToString::to_string);
+    let outcome = audit::log_cancel_result_checkpoint(
+        audit,
+        next_checkpoint_sequence(sequence_number),
+        order_id,
+        cancelled.is_ok(),
+        refusal.as_deref(),
+    );
+    if let Some(error) = refusal {
+        return Err(Error::Order(format!(
+            "cancel failed for order {order_id}: {error}"
+        )));
     }
+    intent.and(outcome)
 }
 
 /// Cancel an order without write-ahead logging when the feature is disabled.
@@ -1376,15 +1370,17 @@ pub fn execute_order_with_write_ahead(
         ) {
             Ok(result) => {
                 #[cfg(feature = "write_ahead_logging")]
-                audit::log_order_submitted_checkpoint(
+                let logged = audit::log_order_submitted_checkpoint(
                     audit,
                     sequence_number.saturating_add(1),
                     order,
                     result.order_id,
-                )?;
+                );
                 #[cfg(not(feature = "write_ahead_logging"))]
-                audit::log_order_submitted(audit, order, result.order_id)?;
-                return Ok(result);
+                let logged = audit::log_order_submitted(audit, order, result.order_id);
+                return logged.map(|()| result.clone()).inspect_err(|_| {
+                    error!("The audit log does not have the end of this order: {result:?}");
+                });
             }
             Err(BrokerError::Stopped) => break None,
             Err(error) => error,
@@ -1405,7 +1401,10 @@ pub fn execute_order_with_write_ahead(
 
     if let Some(broker_error) = broker_error.as_ref().filter(|error| may_be_live(error)) {
         error!("{} has no confirmed end: {broker_error}", order.symbol);
-        audit::log_order_unconfirmed(audit, order, id, &broker_error.to_string())?;
+        // Without this record, the one before the send still asks for a recovery.
+        if let Err(e) = audit::log_order_unconfirmed(audit, order, id, &broker_error.to_string()) {
+            error!("The audit log does not have it: {e}");
+        }
         return Err(Error::OrderUnconfirmed(format!(
             "{} {} {} (client order id {id}) may be live or filled: {broker_error}. \
              No more orders are sent. Check the account, then use `rebalancer recover`",

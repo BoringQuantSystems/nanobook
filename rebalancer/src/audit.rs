@@ -13,7 +13,7 @@
 //! while alerting operators to investigate potential clock problems.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -470,6 +470,34 @@ pub fn validate_checkpoints_from_parsed(events: &[AuditEvent]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+fn write_to(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many more bytes this thread can write. `None`: no limit.
+    pub(crate) static FREE_SPACE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Write until the disk of the test is full.
+#[cfg(test)]
+fn write_to(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(free) = FREE_SPACE.get() else {
+        return file.write_all(bytes);
+    };
+    let fits = free.min(bytes.len());
+    file.write_all(&bytes[..fits])?;
+    FREE_SPACE.set(Some(free - fits));
+    if fits < bytes.len() {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
 /// Append-only audit logger.
 ///
 /// # File permissions
@@ -501,7 +529,9 @@ pub fn validate_checkpoints_from_parsed(events: &[AuditEvent]) -> Result<()> {
 #[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
-    writer: BufWriter<std::fs::File>,
+    file: std::fs::File,
+    /// A failed write can have left half a line at the end.
+    is_torn: bool,
     clock_skew_detector: ClockSkewDetector,
     /// The account that each new event belongs to.
     pub(crate) account: Option<String>,
@@ -574,12 +604,13 @@ impl AuditLog {
         // A crash can leave half a line at the end. A new event on the same line
         // would be lost with it.
         if !ends_with_newline(path)? {
-            file.write_all(b"\n")?;
+            write_to(&mut file, b"\n")?;
         }
 
         Ok(Self {
             path: path.to_path_buf(),
-            writer: BufWriter::new(file),
+            file,
+            is_torn: false,
             clock_skew_detector: detector,
             account: None,
         })
@@ -646,8 +677,11 @@ impl AuditLog {
         };
         let json = serde_json::to_string(&entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writeln!(self.writer, "{json}")?;
-        self.writer.flush()?;
+        // One write for the whole line: a kill command writes to the same file.
+        let separator = if self.is_torn { "\n" } else { "" };
+        self.is_torn = true;
+        write_to(&mut self.file, format!("{separator}{json}\n").as_bytes())?;
+        self.is_torn = false;
         Ok(())
     }
 
@@ -656,7 +690,7 @@ impl AuditLog {
     /// Order events use this in every build. They must survive a crash.
     pub fn log_durable(&mut self, event: &'static str, data: serde_json::Value) -> Result<()> {
         self.log(event, data)?;
-        self.writer.get_ref().sync_all()?;
+        self.file.sync_all()?;
         Ok(())
     }
 
@@ -680,7 +714,7 @@ impl AuditLog {
         )?;
 
         // Fsync to ensure checkpoint is durable
-        self.writer.get_ref().sync_all()?;
+        self.file.sync_all()?;
 
         Ok(())
     }
@@ -725,8 +759,6 @@ impl AuditLog {
         window_id: &str,
         account: Option<&str>,
     ) -> Result<Option<u64>> {
-        self.writer.flush()?;
-
         let mut last_sequence: Option<u64> = None;
         let mut accounts = EventAccounts::default();
         for event in parse_audit_events(&self.path)? {
@@ -755,7 +787,6 @@ impl AuditLog {
     /// * `Ok(())` - All checkpoints are valid
     /// * `Err(Error)` - Checkpoint validation failed with details
     pub fn validate_checkpoints(&mut self) -> Result<()> {
-        self.writer.flush()?;
         let events = parse_audit_events(&self.path)?;
         validate_checkpoints_from_parsed(&events)
     }
@@ -1709,7 +1740,7 @@ pub fn log_cron_completed(
         }),
     )?;
     // Without this event the window would run again.
-    audit.writer.get_ref().sync_all()?;
+    audit.file.sync_all()?;
     Ok(())
 }
 
@@ -1730,6 +1761,45 @@ pub fn log_idempotency_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_event_after_a_failed_write_gets_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+        FREE_SPACE.set(Some(20));
+        log.log_simple("kill_requested").unwrap_err();
+        FREE_SPACE.set(None);
+        log.log_simple("kill_completed").unwrap();
+        log.log_simple("run_started").unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 3, "{contents}");
+        for line in &lines[1..] {
+            parse_audit_events_from_str(line).unwrap();
+        }
+    }
+
+    /// A kill command writes while the runner writes.
+    #[test]
+    fn long_lines_of_two_programs_do_not_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+                scope.spawn(move || {
+                    for length in 0..100 {
+                        // Lengths on both sides of the usual buffer of 8 KB.
+                        let text = "x".repeat(length * 200);
+                        let data = serde_json::json!({ "writer": writer, "text": text });
+                        log.log("positions_fetched", data).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(parse_audit_events(&path).unwrap().len(), 400);
+    }
 
     /// A crash can cut a line off. The next event must not become part of it.
     #[test]

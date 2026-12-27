@@ -41,15 +41,19 @@ impl BinanceOrderCache {
     }
 
     fn keep_unsettled(&mut self, order_id: OrderId, order: CachedOrder) {
-        if order.status.is_live() {
+        let is_known = self
+            .unsettled
+            .iter()
+            .any(|(id, known)| (*id, known.symbol) == (order_id, order.symbol));
+        if order.status.is_live() && !is_known {
             self.unsettled.push((order_id, order));
         }
     }
 
-    /// Replace `orders` with a list of the open orders. An order that was live
-    /// and is not in the list stays on record until its end is known.
-    pub(super) fn replace_with(&mut self, open: Self) {
-        let earlier = std::mem::replace(self, open);
+    /// Replace `orders` with a list of the open orders, or with a saved cache. An
+    /// order that was live and is not in it stays on record until its end is known.
+    pub(super) fn replace_with(&mut self, newer: Self) {
+        let earlier = std::mem::replace(self, newer);
         for (order_id, order) in earlier.orders.into_iter().chain(earlier.unsettled) {
             if self
                 .orders

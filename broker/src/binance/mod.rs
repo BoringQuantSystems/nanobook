@@ -4,6 +4,8 @@ pub mod audit;
 pub mod auth;
 pub mod cache;
 pub mod client;
+#[cfg(test)]
+mod random_exchange;
 pub mod types;
 pub mod websocket;
 
@@ -186,9 +188,6 @@ pub struct BinanceBroker {
     /// Optional path to audit log file for idempotency tracking.
     #[zeroize(skip)]
     audit_log_path: Option<PathBuf>,
-    /// Optional sequence number for client order ID generation and audit logging.
-    #[zeroize(skip)]
-    sequence_number: Option<u64>,
     /// Flag indicating if reconciliation is blocked due to detected discrepancies.
     #[zeroize(skip)]
     reconciliation_blocked: bool,
@@ -214,7 +213,6 @@ impl BinanceBroker {
             last_orders_poll: Mutex::new(None),
             position_cache: Mutex::new(Vec::new()),
             audit_log_path: None,
-            sequence_number: None,
             reconciliation_blocked: false,
         }
     }
@@ -228,12 +226,6 @@ impl BinanceBroker {
     /// Set the audit log path for idempotency tracking.
     pub fn with_audit_log_path(mut self, path: PathBuf) -> Self {
         self.audit_log_path = Some(path);
-        self
-    }
-
-    /// Set the sequence number for client order ID generation and audit logging.
-    pub fn with_sequence_number(mut self, seq: u64) -> Self {
-        self.sequence_number = Some(seq);
         self
     }
 
@@ -597,6 +589,10 @@ impl BinanceBroker {
         Ok(())
     }
 
+    /// Read the orders that [`save_cache_to_disk`](Self::save_cache_to_disk) wrote.
+    ///
+    /// A live order that this handle knows and the file does not have stays on
+    /// record until its end is known.
     pub fn load_cache_from_disk(&self, path: &Path) -> Result<(), BrokerError> {
         let loaded = BinanceOrderCache::load_from_disk(path)?;
         // A poll replaces the cache. What was sent and where must stay known.
@@ -606,8 +602,7 @@ impl BinanceBroker {
                 self.sent_ids().insert(client_order_id.clone());
             }
         }
-        let mut cache = locked(&self.order_cache);
-        *cache = loaded;
+        locked(&self.order_cache).replace_with(loaded);
         Ok(())
     }
 
@@ -669,8 +664,9 @@ impl BinanceBroker {
 
     /// Reconcile local state with Binance account state.
     ///
-    /// Queries the open orders from Binance (`GET /api/v3/openOrders`) and compares against local order cache
-    /// to detect discrepancies such as orphan orders, missing orders, and position mismatches.
+    /// Reads the open orders from Binance (`GET /api/v3/openOrders`) and compares them with the
+    /// local order cache, to find orphan orders, missing orders and other states. It does not
+    /// compare positions.
     ///
     /// # Returns
     /// * `Ok(DiscrepancyReport)` - Report of any discrepancies found
@@ -1090,7 +1086,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    fn read_request(stream: &mut TcpStream) -> String {
+    pub(super) fn read_request(stream: &mut TcpStream) -> String {
         let mut data = Vec::new();
         let mut buf = [0u8; 1024];
         loop {
@@ -1130,7 +1126,7 @@ mod tests {
 
     /// What the clock of the test exchange shows. It is far from the clock of
     /// this computer, so a test that mixes the two fails.
-    const EXCHANGE_TIME: u64 = 1_750_000_000_000;
+    pub(super) const EXCHANGE_TIME: u64 = 1_750_000_000_000;
 
     /// Like `serve_with`. Requests for the time get `time`, use up none of
     /// `answers`, and are not among the requests seen.
@@ -1169,7 +1165,7 @@ mod tests {
         (base_url, seen)
     }
 
-    fn connected_to(base_url: &str) -> BinanceBroker {
+    pub(super) fn connected_to(base_url: &str) -> BinanceBroker {
         let mut broker = BinanceBroker::new("key", "secret", true);
         broker.client = Some(BinanceClient::with_base_url(base_url));
         broker

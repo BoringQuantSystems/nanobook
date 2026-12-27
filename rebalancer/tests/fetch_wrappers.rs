@@ -290,6 +290,22 @@ fn cancel_wrapper_maps_broker_error() {
     assert_eq!(ok.cancel_calls.get(), 1);
 }
 
+/// A live order must not wait for a log that cannot be written.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cancel_goes_out_when_the_disk_is_full() {
+    use std::path::Path;
+    let mut audit = AuditLog::open_in(Path::new("/dev/full"), Path::new("/dev")).unwrap();
+    let broker = FetchStub::ok();
+    let mut seq = 1u64;
+    let result = cancel_order_with_write_ahead(&broker, &mut audit, &mut seq, 42, "r");
+    assert_eq!(broker.cancel_calls.get(), 1);
+    #[cfg(feature = "write_ahead_logging")]
+    assert!(matches!(result, Err(Error::Audit(_))), "{result:?}");
+    #[cfg(not(feature = "write_ahead_logging"))]
+    result.unwrap();
+}
+
 #[test]
 fn execute_wrapper_maps_order_error() {
     let dir = tempfile::tempdir().unwrap();

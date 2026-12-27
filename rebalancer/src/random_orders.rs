@@ -26,7 +26,7 @@ use nanobook_broker::types::{
 };
 use nanobook_broker::{Broker, BrokerSide, ClientOrderId};
 
-use crate::audit::{EventAccounts, parse_audit_events};
+use crate::audit::{EventAccounts, FREE_SPACE, parse_audit_events};
 use crate::broker::{BrokerGateway, BrokerResult};
 use crate::config::Config;
 use crate::execution::{RunOptions, ShutdownFlag, run_with};
@@ -126,7 +126,7 @@ struct World {
     /// Events of the log that were compared with the truth. A later order can
     /// have the same client order id, so each event is compared once.
     checked: usize,
-    /// The crash left half a line in the log.
+    /// A crash or a full disk left half a line in the log.
     is_torn: bool,
     /// The first broken rule.
     broken: Option<String>,
@@ -623,14 +623,20 @@ audit_file = "audit.jsonl"
             let mut world = self.world.borrow_mut();
             world.is_mortal = true;
             world.died_at = None;
+            if world.tape.one_in(8) {
+                let free = world.tape.below(256) * 16;
+                world.tell(&format!("the disk has room for {free} bytes"));
+                FREE_SPACE.set(Some(free));
+            }
         }
         let result = catch_unwind(AssertUnwindSafe(|| action(link)));
+        let was_full = FREE_SPACE.take() == Some(0);
         let mut world = self.world.borrow_mut();
         world.is_mortal = false;
         let died_at = world.died_at.take();
         let took = world.now - started;
         world.require(took < 600_000, "a command ends within ten minutes");
-        match result {
+        let answer = match result {
             Err(payload) if !payload.is::<Crash>() => resume_unwind(payload),
             Ok(result) if died_at.is_none() => Some(result),
             _ => {
@@ -642,15 +648,18 @@ audit_file = "audit.jsonl"
                 if written > 0 {
                     let log = std::fs::OpenOptions::new().write(true).open(&world.log);
                     log.unwrap().set_len(kept + extra).unwrap();
-                    let left = std::fs::read(&world.log).unwrap();
-                    world.is_torn |= !left.is_empty() && !left.ends_with(b"\n");
                 }
                 world.tell(&format!(
                     "the log keeps {extra} of the last {written} bytes"
                 ));
                 None
             }
+        };
+        if (was_full || answer.is_none()) && world.log.exists() {
+            let left = std::fs::read(&world.log).unwrap();
+            world.is_torn |= !left.is_empty() && !left.ends_with(b"\n");
         }
+        answer
     }
 
     fn link(&self, target: BTreeMap<&'static str, i64>) -> Link<'_> {
@@ -710,6 +719,7 @@ audit_file = "audit.jsonl"
         ));
         let spec = TargetSpec::from_json(&spec.to_string()).unwrap();
         let open_before = self.open_in_log(link.account);
+        let first_new = self.world.borrow().orders.len();
         let result = self.command(&link, |link| {
             run_with(
                 &self.config(link.account, link.client),
@@ -724,6 +734,18 @@ audit_file = "audit.jsonl"
             .map_err(|error| error.to_string())
         });
         self.tell(&format!("-> {result:?}"));
+        if let Some(Err(error)) = &result
+            && !error.contains("may be live")
+        {
+            let world = self.world.borrow();
+            let is_live = |order: &TrueOrder| !order.is_over() && order.reference.is_some();
+            let live = world.orders[first_new..].iter().any(is_live);
+            drop(world);
+            self.world.borrow_mut().require(
+                !live,
+                "a run that leaves an order without an end says that it may be live",
+            );
+        }
         if result == Some(Ok(())) && !opts.dry_run {
             let open_after = self.open_in_log(link.account);
             let ends_its_orders = match (&open_before, &open_after) {
