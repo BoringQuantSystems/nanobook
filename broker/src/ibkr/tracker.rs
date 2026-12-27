@@ -673,9 +673,9 @@ fn settle(
     let end_of = |tracker: &OrderTracker| (tracker.end(), tracker.is_contradictory());
     let mut last_end = end_of(tracker);
     loop {
-        // An order that fills or ends after an early refusal has its own late
-        // reports. So has one whose executions looked complete before a
-        // correction took shares away.
+        // The wait starts again when an order fills or ends after an early
+        // refusal, or when a correction takes shares away from a full fill. The
+        // late reports of the real end are still to come.
         let end = end_of(tracker);
         if end != last_end {
             last_end = end;

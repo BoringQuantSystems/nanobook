@@ -998,6 +998,7 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
             stopped.reason
         )));
     }
+    // No `kill_completed`: nobody has looked at the orders.
     if stopped.unclear.is_some() {
         return Err(Error::Aborted(stopped.reason));
     }

@@ -714,9 +714,14 @@ audit_file = "audit.jsonl"
         if result == Some(Ok(())) && !opts.dry_run {
             let open_after = self.open_in_log(link.account);
             let ends_its_orders = match (&open_before, &open_after) {
-                (Some(before), Some(after)) => after
-                    .iter()
-                    .all(|order| before.iter().any(|old| old.timestamp == order.timestamp)),
+                (Some(before), Some(after)) => {
+                    // Each old order explains one entry only.
+                    let mut old: Vec<_> = before.iter().map(|o| format!("{o:?}")).collect();
+                    after.iter().all(|order| {
+                        let same = old.iter().position(|text| *text == format!("{order:?}"));
+                        same.map(|index| old.swap_remove(index)).is_some()
+                    })
+                }
                 _ => false,
             };
             self.world.borrow_mut().require(
