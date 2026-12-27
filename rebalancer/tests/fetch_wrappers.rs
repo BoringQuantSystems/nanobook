@@ -304,6 +304,19 @@ fn a_cancel_goes_out_when_the_disk_is_full() {
     assert!(matches!(result, Err(Error::Audit(_))), "{result:?}");
     #[cfg(not(feature = "write_ahead_logging"))]
     result.unwrap();
+
+    // The broker refuses it. Both faults are in the error.
+    #[cfg(feature = "write_ahead_logging")]
+    {
+        let broker = FetchStub {
+            cancel_ok: false,
+            ..FetchStub::ok()
+        };
+        let error = cancel_order_with_write_ahead(&broker, &mut audit, &mut seq, 42, "r");
+        let text = error.unwrap_err().to_string();
+        assert!(text.contains("boom"), "{text}");
+        assert!(text.contains("audit log does not have all"), "{text}");
+    }
 }
 
 #[test]

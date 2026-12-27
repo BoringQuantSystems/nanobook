@@ -1465,7 +1465,89 @@ pub fn execute_order_with_write_ahead(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::broker::BrokerResult;
     use nanobook_broker::error::BrokerError;
+
+    /// Fills the order. Then the disk is full.
+    struct FillsWhileTheDiskGetsFull;
+
+    impl BrokerGateway for FillsWhileTheDiskGetsFull {
+        fn account_summary(&self) -> BrokerResult<Account> {
+            unreachable!("the test sends one order only")
+        }
+
+        fn positions(&self) -> BrokerResult<Vec<Position>> {
+            unreachable!("the test sends one order only")
+        }
+
+        fn prices(&self, _: &[Symbol]) -> BrokerResult<Vec<(Symbol, i64)>> {
+            unreachable!("the test sends one order only")
+        }
+
+        fn quotes(&self, _: &[Symbol]) -> BrokerResult<Vec<Quote>> {
+            unreachable!("the test sends one order only")
+        }
+
+        fn open_orders(&self) -> BrokerResult<Vec<BrokerOrderStatus>> {
+            unreachable!("the test sends one order only")
+        }
+
+        fn execute_limit_order(
+            &self,
+            symbol: Symbol,
+            _: BrokerSide,
+            shares: u64,
+            _: i64,
+            _: Option<&ClientOrderId>,
+            _: Duration,
+            _: &dyn Fn() -> bool,
+        ) -> BrokerResult<orders::OrderResult> {
+            audit::FREE_SPACE.set(Some(0));
+            Ok(orders::OrderResult {
+                symbol,
+                order_id: 7,
+                filled_shares: shares as i64,
+                avg_fill_price: 1.0,
+                commission: 0.0,
+                status: OrderOutcome::Filled,
+            })
+        }
+
+        fn cancel_order(&self, _: u64) -> BrokerResult<()> {
+            unreachable!("the test sends one order only")
+        }
+    }
+
+    #[test]
+    fn an_order_whose_end_is_not_in_the_log_is_in_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = AuditLog::open_in(&dir.path().join("audit.jsonl"), dir.path()).unwrap();
+        let order = RebalanceOrder {
+            symbol: Symbol::new("AAPL"),
+            action: Action::Buy,
+            shares: 10,
+            limit_price_cents: 18_500,
+            notional_cents: 185_000,
+            description: "open",
+        };
+        let id = ClientOrderId::derive("scope", "AAPL", BrokerSide::Buy, 10);
+        let result = execute_order_with_write_ahead(
+            &FillsWhileTheDiskGetsFull,
+            &mut log,
+            &order,
+            &id,
+            Duration::from_secs(1),
+            1,
+            "ref",
+            &|| false,
+        );
+        audit::FREE_SPACE.set(None);
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Audit(_)), "{error}");
+        let text = error.to_string();
+        assert!(text.contains("Filled with 10 shares filled"), "{text}");
+        assert!(text.contains("rebalancer recover"), "{text}");
+    }
 
     #[test]
     fn pause_after_is_false_only_for_the_last_order() {
