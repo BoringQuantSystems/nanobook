@@ -369,7 +369,7 @@ fn check_lookup(
                         && other.reported != other.filled
                         && filled == u64::from(other.reported)
                 };
-                moments.iter().any(|moment| {
+                moments.iter().enumerate().any(|(index, moment)| {
                     let is_life_right = match found.status {
                         OrderState::Filled => moment.life == Life::Filled,
                         OrderState::Held => moment.life == Life::Held,
@@ -382,12 +382,17 @@ fn check_lookup(
                         OrderState::Rejected => moment.life == Life::Refused,
                         OrderState::Pending => false,
                     };
-                    // An open order has shares left.
-                    let is_size_right = !found.is_live() || filled < u64::from(TOTAL);
-                    is_life_right
-                        && is_size_right
-                        && (filled == u64::from(moment.filled)
-                            || moments.iter().any(is_uncorrected))
+                    // The client reads the executions before the last list of
+                    // open orders. So only for an open order, an old number can
+                    // be from an earlier moment. It counts when it is higher.
+                    let is_old_number_right = if found.is_live() {
+                        filled < u64::from(TOTAL)
+                            && filled >= u64::from(moment.filled)
+                            && moments[..=index].iter().any(is_uncorrected)
+                    } else {
+                        found.status == OrderState::Cancelled && is_uncorrected(moment)
+                    };
+                    is_life_right && (filled == u64::from(moment.filled) || is_old_number_right)
                 })
             };
             if !is_price_right {
