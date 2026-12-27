@@ -259,12 +259,12 @@ impl IbkrClient {
     /// orders of other accounts are left out. A login with several accounts
     /// must set this.
     #[must_use]
-    pub fn with_account(mut self, account: &str) -> Self {
+    pub fn restricted_to(mut self, account: &str) -> Self {
         self.account = Some(account.to_string());
         self
     }
 
-    /// The account set with [`with_account`](Self::with_account).
+    /// The account set with [`restricted_to`](Self::restricted_to).
     pub fn account_id(&self) -> Option<&str> {
         self.account.as_deref()
     }

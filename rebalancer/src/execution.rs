@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 
 use crate::audit::{self, AuditLog};
 use crate::broker::{BrokerGateway, as_connection_error, connect_ibkr, may_still_fill};
-use crate::config::Config;
+use crate::config::{Config, redacted_id};
 use crate::diff::{self, Action, CurrentPosition, RebalanceOrder};
 use crate::error::{Error, Result};
 use crate::observability::generate_correlation_id;
@@ -28,7 +28,7 @@ use crate::risk;
 use crate::target::TargetSpec;
 
 #[cfg(feature = "write_ahead_logging")]
-use chrono::Utc;
+use time::OffsetDateTime;
 
 /// Options for a rebalance run.
 pub struct RunOptions {
@@ -205,7 +205,7 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
         "rebalance_run",
         correlation_id = %correlation_id,
         target_file = %opts.target_file,
-        account = %config.account.id,
+        account = %redacted_id(&config.account),
         cron_mode = opts.cron_mode,
         dry_run = opts.dry_run,
     );
@@ -338,8 +338,9 @@ pub fn run_with_client(
     // 3. Fetch account summary
     let summary = {
         let _span =
-            tracing::info_span!("fetch_account_summary", account = %config.account.id).entered();
-        fetch_account_summary_with_write_ahead(
+            tracing::info_span!("fetch_account_summary", account = %redacted_id(&config.account))
+                .entered();
+        fetch_balances_with_write_ahead(
             client,
             &mut audit,
             &mut checkpoint_sequence,
@@ -348,7 +349,7 @@ pub fn run_with_client(
     };
     println!(
         "Account {} ({}): ${:.2} equity, ${:.2} cash",
-        config.account.id,
+        redacted_id(&config.account),
         format!("{:?}", config.account.account_type).to_lowercase(),
         summary.equity_cents as f64 / 100.0,
         summary.cash_cents as f64 / 100.0,
@@ -723,7 +724,7 @@ pub fn run_with_client(
     )?;
     let final_prices = quote_mid_prices(&final_quotes);
 
-    let final_summary = fetch_account_summary_with_write_ahead(
+    let final_summary = fetch_balances_with_write_ahead(
         client,
         &mut audit,
         &mut checkpoint_sequence,
@@ -897,7 +898,7 @@ pub fn show_positions(config: &Config) -> Result<()> {
 
     println!(
         "Account {} ({}): ${:.2} equity, ${:.2} cash\n",
-        config.account.id,
+        redacted_id(&config.account),
         format!("{:?}", config.account.account_type).to_lowercase(),
         summary.equity_cents as f64 / 100.0,
         summary.cash_cents as f64 / 100.0,
@@ -920,7 +921,7 @@ pub fn check_status(config: &Config) -> Result<()> {
     let summary = as_connection_error(client.account_summary())?;
     println!(
         "Account {}: ${:.2} equity",
-        config.account.id,
+        redacted_id(&config.account),
         summary.equity_cents as f64 / 100.0,
     );
 
@@ -1044,7 +1045,7 @@ pub fn apply_constraint_overrides(
 
 /// Fetch account summary with write-ahead intent/result logging.
 #[cfg(feature = "write_ahead_logging")]
-pub fn fetch_account_summary_with_write_ahead(
+pub fn fetch_balances_with_write_ahead(
     broker: &dyn BrokerGateway,
     audit: &mut AuditLog,
     sequence_number: &mut u64,
@@ -1053,7 +1054,7 @@ pub fn fetch_account_summary_with_write_ahead(
     audit::log_account_summary_intent_checkpoint(
         audit,
         next_checkpoint_sequence(sequence_number),
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         target_spec_reference,
     )?;
 
@@ -1071,7 +1072,7 @@ pub fn fetch_account_summary_with_write_ahead(
 
 /// Fetch account summary without write-ahead logging when the feature is disabled.
 #[cfg(not(feature = "write_ahead_logging"))]
-pub fn fetch_account_summary_with_write_ahead(
+pub fn fetch_balances_with_write_ahead(
     broker: &dyn BrokerGateway,
     _audit: &mut AuditLog,
     _sequence_number: &mut u64,
@@ -1092,7 +1093,7 @@ pub fn fetch_positions_with_write_ahead(
     audit::log_positions_intent_checkpoint(
         audit,
         next_checkpoint_sequence(sequence_number),
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         target_spec_reference,
     )?;
 
@@ -1136,7 +1137,7 @@ pub fn fetch_quotes_with_write_ahead(
         next_checkpoint_sequence(sequence_number),
         symbols,
         staleness_threshold_sec,
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         target_spec_reference,
     )?;
 
@@ -1174,7 +1175,7 @@ pub fn cancel_order_with_write_ahead(
         next_checkpoint_sequence(sequence_number),
         order_id,
         cancellation_reason,
-        Utc::now(),
+        OffsetDateTime::now_utc(),
     )?;
 
     match broker.cancel_order(order_id) {
@@ -1293,7 +1294,7 @@ pub fn execute_order_with_write_ahead(
         sequence_number,
         order,
         id,
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         target_spec,
         &format!("rebalance_run:{sequence_number}"),
     )?;

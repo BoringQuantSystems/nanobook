@@ -19,7 +19,7 @@ workspace = true
 # `--no-default-features --features "binance native-tls"`.
 default = ["rustls"]
 ibkr = ["dep:ibapi", "dep:log"]
-binance = ["dep:reqwest", "dep:hmac", "dep:hex", "dep:serde", "dep:serde_json", "dep:log", "dep:zeroize", "dep:chrono", "dep:uuid", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+binance = ["dep:reqwest", "dep:hmac", "dep:hex", "dep:serde", "dep:serde_json", "dep:log", "dep:zeroize", "dep:time", "dep:uuid", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 # reqwest 0.13 renamed `rustls-tls` to `rustls`, which now pulls in the
 # aws-lc-rs provider and rustls-platform-verifier (OS trust store) rather
 # than bundling webpki-roots.
@@ -46,7 +46,7 @@ hex = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 zeroize = { version = "1.8", features = ["zeroize_derive"], optional = true }
-chrono = { version = "0.4", features = ["serde"], optional = true }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"], optional = true }
 uuid = { version = "1.11", features = ["v4"], optional = true }
 tokio = { version = "1.0", features = ["full"], optional = true }
 tokio-tungstenite = { version = "0.30", optional = true }

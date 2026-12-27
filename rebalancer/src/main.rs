@@ -186,7 +186,7 @@ fn main() {
                 config.connection.port,
                 config.connection.client_id,
             )
-            .with_account(&config.account.id);
+            .restricted_to(&config.account.id);
             let broker_ref = match broker.connect() {
                 Ok(()) => {
                     println!("Connected to IBKR for broker state comparison.");

@@ -14,7 +14,7 @@ use nanobook_rebalancer::audit::{
 };
 use nanobook_rebalancer::broker::BrokerGateway;
 use nanobook_rebalancer::execution::{
-    cancel_order_with_write_ahead, fetch_account_summary_with_write_ahead,
+    cancel_order_with_write_ahead, fetch_balances_with_write_ahead,
 };
 use nanobook_rebalancer::recovery::{RecoveryAction, reconstruct_state};
 
@@ -127,8 +127,7 @@ fn account_summary_success_logs_intent_and_result() {
     let mut sequence = 0;
 
     let summary =
-        fetch_account_summary_with_write_ahead(&broker, &mut audit, &mut sequence, "target.json")
-            .unwrap();
+        fetch_balances_with_write_ahead(&broker, &mut audit, &mut sequence, "target.json").unwrap();
 
     assert_eq!(summary.equity_cents, 1_500_000);
     assert_eq!(broker.account_calls(), 1);
@@ -153,8 +152,7 @@ fn account_summary_failure_leaves_incomplete_intent() {
     let broker = MockBroker::with_account_error();
     let mut sequence = 0;
 
-    let result =
-        fetch_account_summary_with_write_ahead(&broker, &mut audit, &mut sequence, "target.json");
+    let result = fetch_balances_with_write_ahead(&broker, &mut audit, &mut sequence, "target.json");
 
     assert!(result.is_err());
     assert_eq!(broker.account_calls(), 1);

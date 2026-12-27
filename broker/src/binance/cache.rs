@@ -5,9 +5,9 @@ use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use nanobook::Symbol;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use super::CachedOrder;
 use crate::error::BrokerError;
@@ -149,7 +149,8 @@ struct CachedOrderRecord {
     status: String,
     binance_order_id: String,
     client_order_id: Option<String>,
-    submitted_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    submitted_at: OffsetDateTime,
 }
 
 impl CachedOrderRecord {

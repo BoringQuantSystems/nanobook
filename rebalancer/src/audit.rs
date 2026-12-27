@@ -16,8 +16,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::clock_skew::{ClockSkewDetector, SkewResult};
@@ -143,7 +143,8 @@ impl Checkpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub event: String,
-    pub ts: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub ts: OffsetDateTime,
     /// Sequence number for cron mode idempotency and crash recovery (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence_number: Option<u64>,
@@ -568,7 +569,7 @@ impl AuditLog {
         window_id: Option<String>,
         data: serde_json::Value,
     ) -> Result<()> {
-        let ts = Utc::now();
+        let ts = OffsetDateTime::now_utc();
 
         // Check for clock skew before logging
         match self.clock_skew_detector.check(ts) {
@@ -576,13 +577,13 @@ impl AuditLog {
             SkewResult::BackwardJump { duration } => {
                 warn!(
                     "Clock skew detected: backward jump of {} seconds",
-                    duration.num_seconds()
+                    duration.whole_seconds()
                 );
             }
             SkewResult::ForwardJump { duration, rate } => {
                 warn!(
                     "Clock skew detected: forward jump of {} seconds (rate: {:.2}x)",
-                    duration.num_seconds(),
+                    duration.whole_seconds(),
                     rate
                 );
             }
@@ -623,7 +624,7 @@ impl AuditLog {
         sequence_number: u64,
         data: serde_json::Value,
     ) -> Result<()> {
-        let ts = Utc::now();
+        let ts = OffsetDateTime::now_utc();
 
         // Check for clock skew before logging
         match self.clock_skew_detector.check(ts) {
@@ -631,13 +632,13 @@ impl AuditLog {
             SkewResult::BackwardJump { duration } => {
                 warn!(
                     "Clock skew detected: backward jump of {} seconds",
-                    duration.num_seconds()
+                    duration.whole_seconds()
                 );
             }
             SkewResult::ForwardJump { duration, rate } => {
                 warn!(
                     "Clock skew detected: forward jump of {} seconds (rate: {:.2}x)",
-                    duration.num_seconds(),
+                    duration.whole_seconds(),
                     rate
                 );
             }
@@ -997,7 +998,7 @@ pub fn log_order_intent(
     audit: &mut AuditLog,
     order: &crate::diff::RebalanceOrder,
     client_order_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
     execution_context: &str,
 ) -> Result<()> {
@@ -1009,7 +1010,7 @@ pub fn log_order_intent(
             "shares": order.shares,
             "limit": order.limit_price_cents as f64 / 100.0,
             "client_order_id": client_order_id,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
             "execution_context": execution_context,
         }),
@@ -1022,7 +1023,7 @@ pub fn log_order_intent_checkpoint(
     sequence_number: u64,
     order: &crate::diff::RebalanceOrder,
     client_order_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
     execution_context: &str,
 ) -> Result<()> {
@@ -1035,7 +1036,7 @@ pub fn log_order_intent_checkpoint(
             "shares": order.shares,
             "limit": order.limit_price_cents as f64 / 100.0,
             "client_order_id": client_order_id,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
             "execution_context": execution_context,
         }),
@@ -1176,13 +1177,13 @@ pub fn log_order_failed_checkpoint(
 #[cfg(feature = "write_ahead_logging")]
 pub fn log_positions_intent(
     audit: &mut AuditLog,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log(
         "positions_intent",
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1193,14 +1194,14 @@ pub fn log_positions_intent(
 pub fn log_positions_intent_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::PositionsIntent,
         sequence_number,
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1268,7 +1269,7 @@ pub fn log_quotes_intent(
     audit: &mut AuditLog,
     symbols: &[nanobook::Symbol],
     staleness_threshold_sec: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     let symbol_list: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
@@ -1278,7 +1279,7 @@ pub fn log_quotes_intent(
         serde_json::json!({
             "symbols": symbol_list,
             "staleness_threshold_sec": staleness_threshold_sec,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1291,7 +1292,7 @@ pub fn log_quotes_intent_checkpoint(
     sequence_number: u64,
     symbols: &[nanobook::Symbol],
     staleness_threshold_sec: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     let symbol_list: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
@@ -1302,7 +1303,7 @@ pub fn log_quotes_intent_checkpoint(
         serde_json::json!({
             "symbols": symbol_list,
             "staleness_threshold_sec": staleness_threshold_sec,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1317,8 +1318,7 @@ pub fn log_quotes_result(
     let quote_data: Vec<_> = quotes
         .iter()
         .map(|q| {
-            let timestamp = chrono::DateTime::<chrono::Utc>::from(q.timestamp)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let timestamp = crate::timestamp::whole_seconds(q.timestamp);
             serde_json::json!({
                 "symbol": q.symbol.as_str(),
                 "bid_cents": q.bid_cents,
@@ -1347,8 +1347,7 @@ pub fn log_quotes_result_checkpoint(
     let quote_data: Vec<_> = quotes
         .iter()
         .map(|q| {
-            let timestamp = chrono::DateTime::<chrono::Utc>::from(q.timestamp)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let timestamp = crate::timestamp::whole_seconds(q.timestamp);
             serde_json::json!({
                 "symbol": q.symbol.as_str(),
                 "bid_cents": q.bid_cents,
@@ -1372,13 +1371,13 @@ pub fn log_quotes_result_checkpoint(
 #[cfg(feature = "write_ahead_logging")]
 pub fn log_account_summary_intent(
     audit: &mut AuditLog,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log(
         "account_summary_intent",
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1389,14 +1388,14 @@ pub fn log_account_summary_intent(
 pub fn log_account_summary_intent_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::AccountSummaryIntent,
         sequence_number,
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1442,14 +1441,14 @@ pub fn log_cancel_intent(
     audit: &mut AuditLog,
     order_id: u64,
     cancellation_reason: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
 ) -> Result<()> {
     audit.log(
         "cancel_intent",
         serde_json::json!({
             "order_id": order_id,
             "cancellation_reason": cancellation_reason,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
         }),
     )
 }
@@ -1461,7 +1460,7 @@ pub fn log_cancel_intent_checkpoint(
     sequence_number: u64,
     order_id: u64,
     cancellation_reason: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::CancelIntent,
@@ -1469,7 +1468,7 @@ pub fn log_cancel_intent_checkpoint(
         serde_json::json!({
             "order_id": order_id,
             "cancellation_reason": cancellation_reason,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
         }),
     )
 }
@@ -1826,7 +1825,7 @@ mod tests {
             // Write a checkpoint with non-monotonic sequence number
             let event = AuditEvent {
                 event: "diff_computed".to_string(),
-                ts: chrono::Utc::now(),
+                ts: OffsetDateTime::now_utc(),
                 sequence_number: Some(1), // Should be > 2, not < 2
                 window_id: None,
                 checkpoint: Some("DiffComputed".to_string()),
@@ -1848,7 +1847,7 @@ mod tests {
         // Write a checkpoint without sequence number
         let event = AuditEvent {
             event: "run_started".to_string(),
-            ts: chrono::Utc::now(),
+            ts: OffsetDateTime::now_utc(),
             sequence_number: None, // Missing sequence number
             window_id: None,
             checkpoint: Some("RunStarted".to_string()),
@@ -1987,7 +1986,7 @@ mod tests {
 
         // Create detector with low threshold for testing
         let mut detector = ClockSkewDetector::with_thresholds(5, 2.0);
-        let past_ts = Utc::now() - chrono::Duration::seconds(10);
+        let past_ts = OffsetDateTime::now_utc() - time::Duration::seconds(10);
         detector.set_last_timestamp(past_ts);
 
         let mut log = AuditLog::open_in_with_detector(&path, dir.path(), detector).unwrap();
@@ -2008,7 +2007,7 @@ mod tests {
 
         // Create detector with low threshold for testing
         let mut detector = ClockSkewDetector::with_thresholds(5, 2.0);
-        let past_ts = Utc::now() - chrono::Duration::seconds(100);
+        let past_ts = OffsetDateTime::now_utc() - time::Duration::seconds(100);
         detector.set_last_timestamp(past_ts);
 
         let mut log = AuditLog::open_in_with_detector(&path, dir.path(), detector).unwrap();
@@ -2360,7 +2359,7 @@ mod tests {
             notional_cents: 1_500_000,
             description: "test order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2404,7 +2403,7 @@ mod tests {
             notional_cents: 1_500_000,
             description: "test order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2503,7 +2502,7 @@ mod tests {
             notional_cents: 1_250_000,
             description: "test sell order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2667,7 +2666,7 @@ mod tests {
     fn log_positions_intent_creates_valid_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_positions_intent.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2690,7 +2689,7 @@ mod tests {
     fn log_positions_intent_checkpoint_creates_valid_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_positions_intent_checkpoint.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2805,7 +2804,7 @@ mod tests {
     fn log_quotes_intent_creates_valid_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_quotes_intent.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
         let symbols = vec![nanobook::Symbol::new("AAPL"), nanobook::Symbol::new("MSFT")];
 
         {
@@ -2831,7 +2830,7 @@ mod tests {
     fn log_quotes_intent_checkpoint_creates_valid_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_quotes_intent_checkpoint.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
         let symbols = vec![nanobook::Symbol::new("AAPL")];
 
         {
@@ -3080,7 +3079,7 @@ mod tests {
     fn log_account_summary_intent_and_result_create_valid_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_account_summary.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -3105,7 +3104,7 @@ mod tests {
     fn log_cancel_intent_and_result_create_valid_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_cancel.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();

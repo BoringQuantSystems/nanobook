@@ -13,9 +13,8 @@ use nanobook_rebalancer::broker::BrokerGateway;
 use nanobook_rebalancer::diff::{Action, RebalanceOrder};
 use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::execution::{
-    cancel_order_with_write_ahead, execute_order_with_write_ahead,
-    fetch_account_summary_with_write_ahead, fetch_positions_with_write_ahead,
-    fetch_quotes_with_write_ahead,
+    cancel_order_with_write_ahead, execute_order_with_write_ahead, fetch_balances_with_write_ahead,
+    fetch_positions_with_write_ahead, fetch_quotes_with_write_ahead,
 };
 
 struct FetchStub {
@@ -236,8 +235,7 @@ fn fetch_account_summary_returns_broker_account_and_logs_checkpoints() {
     let mut audit = AuditLog::open_in(&path, dir.path()).unwrap();
     let stub = FetchStub::ok();
     let mut seq = 200u64;
-    let account =
-        fetch_account_summary_with_write_ahead(&stub, &mut audit, &mut seq, "ref").unwrap();
+    let account = fetch_balances_with_write_ahead(&stub, &mut audit, &mut seq, "ref").unwrap();
     assert_eq!(account.equity_cents, 100_000_000);
     assert_eq!(account.cash_cents, 100_000_000);
 

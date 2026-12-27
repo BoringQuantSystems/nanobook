@@ -213,7 +213,7 @@ fn a_filled_order_reports_price_and_commission() {
             gw.commission("e2.01.01", "0.4");
         }
     });
-    let result = buy_100(&client.with_account("DU1"), LONG).unwrap();
+    let result = buy_100(&client.restricted_to("DU1"), LONG).unwrap();
     assert_eq!(result.status, OrderOutcome::Filled);
     assert_eq!(result.order_id, FIRST_ID);
     assert_eq!(result.filled_shares, 100);
@@ -481,7 +481,7 @@ fn open_orders_separate_the_clients_and_drop_finished_ones() {
             gw.send("53|1|");
         }
     });
-    let client = client.with_account("DU1");
+    let client = client.restricted_to("DU1");
     let all = client.all_open_orders().unwrap();
     let seen: Vec<_> = all.iter().map(|o| (o.client_id, o.status.id.0)).collect();
     assert_eq!(seen, [(3, 50), (CLIENT_ID, 50), (CLIENT_ID, 53)]);
@@ -581,7 +581,7 @@ fn find_order_leaves_out_other_accounts_and_symbols() {
         }
         _ => {}
     });
-    let client = client.with_account("DU1");
+    let client = client.restricted_to("DU1");
     let msft = Symbol::try_new("MSFT").unwrap();
 
     assert!(client.find_order(&aapl(), "cid").unwrap().is_none());
@@ -674,15 +674,15 @@ fn account_values_come_from_the_chosen_account_only() {
     };
     let (client, _) = connect(server);
     assert!(client.account_summary().is_err(), "two accounts, none set");
-    let client = client.with_account("DU1");
+    let client = client.restricted_to("DU1");
     let account = client.account_summary().unwrap();
     assert_eq!(account.equity_cents, 100_050);
     assert_eq!(account.cash_cents, 40_000);
     assert_eq!(account.buying_power_cents, 80_000);
     // DU2 lacks two values, DU3 does not exist.
-    assert!(client.with_account("DU2").account_summary().is_err());
+    assert!(client.restricted_to("DU2").account_summary().is_err());
     let (client, _) = connect(server);
-    assert!(client.with_account("DU3").account_summary().is_err());
+    assert!(client.restricted_to("DU3").account_summary().is_err());
 }
 
 #[test]
@@ -718,7 +718,7 @@ fn positions_are_complete_stocks_of_one_account() {
     };
     let (client, _) = connect(server);
     assert!(client.positions().is_err(), "two accounts, none set");
-    let positions = client.with_account("DU1").positions().unwrap();
+    let positions = client.restricted_to("DU1").positions().unwrap();
     assert_eq!(positions.len(), 1);
     assert_eq!(positions[0].symbol, aapl());
     assert_eq!(

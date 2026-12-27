@@ -170,7 +170,7 @@ pub fn connect_ibkr(config: &Config) -> Result<Box<dyn BrokerGateway>> {
         config.connection.port,
         config.connection.client_id,
     )
-    .map(|client| Box::new(client.with_account(&config.account.id)) as Box<dyn BrokerGateway>)
+    .map(|client| Box::new(client.restricted_to(&config.account.id)) as Box<dyn BrokerGateway>)
     .map_err(|e| Error::Connection(e.to_string()))
 }
 

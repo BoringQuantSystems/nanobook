@@ -142,7 +142,7 @@ fn test_positions_fetch_with_write_ahead() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 2;
     let target_spec = "test_target";
 
@@ -188,7 +188,7 @@ fn test_quotes_fetch_with_write_ahead() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 3;
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL"), Symbol::new("MSFT")];
@@ -227,7 +227,7 @@ fn test_positions_fetch_failure() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 2;
     let target_spec = "test_target";
 
@@ -256,7 +256,7 @@ fn test_quotes_fetch_failure() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 3;
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL"), Symbol::new("MSFT")];
@@ -295,7 +295,7 @@ fn test_positions_intent_to_result_ratio() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let target_spec = "test_target";
 
     // Simulate successful fetch
@@ -341,7 +341,7 @@ fn test_quotes_intent_to_result_ratio() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL")];
     let staleness_threshold_sec = 30;

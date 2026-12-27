@@ -42,6 +42,19 @@ pub struct AccountConfig {
     pub account_type: AccountType,
 }
 
+/// The end of an account number, such as `*4567`, for the terminal and the logs.
+/// The audit log keeps the full number, because recovery needs it.
+pub(crate) fn redacted_id(owner: &AccountConfig) -> String {
+    const SHOWN: usize = 4;
+    let hidden = owner.id.chars().count().saturating_sub(SHOWN);
+    let end: String = owner.id.chars().skip(hidden).collect();
+    if hidden == 0 {
+        "*".into()
+    } else {
+        format!("*{end}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum AccountType {
@@ -277,6 +290,22 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_redacted_account_shows_only_its_end() {
+        for (id, shown) in [
+            ("DU1234567", "*4567"),
+            ("U1", "*"),
+            ("1234", "*"),
+            ("", "*"),
+        ] {
+            let account = AccountConfig {
+                id: id.into(),
+                account_type: AccountType::Cash,
+            };
+            assert_eq!(redacted_id(&account), shown);
+        }
+    }
 
     fn example_toml() -> &'static str {
         r#"

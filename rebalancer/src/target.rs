@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 use crate::error::{Error, Result};
 
@@ -11,7 +11,8 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetSpec {
-    pub timestamp: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::timestamp::deserialize")]
+    pub timestamp: OffsetDateTime,
     #[serde(default)]
     pub metadata: TargetMetadata,
     pub targets: Vec<TargetPosition>,
@@ -191,7 +192,7 @@ impl TargetSpec {
     /// Stable idempotency scope for broker-side client order ids.
     pub fn idempotency_scope(&self) -> String {
         if self.metadata.id.trim().is_empty() {
-            self.timestamp.to_rfc3339()
+            crate::timestamp::to_rfc3339(self.timestamp)
         } else {
             self.metadata.id.clone()
         }

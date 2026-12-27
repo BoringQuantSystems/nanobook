@@ -49,6 +49,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::thread;
 use std::time::Duration;
+use time::OffsetDateTime;
 use tracing::info;
 
 /// Represents a potentially dangling order.
@@ -65,7 +66,7 @@ pub struct DanglingOrder {
     /// Limit price in cents
     pub limit_price_cents: i64,
     /// Timestamp when the order was submitted
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: OffsetDateTime,
 }
 
 /// Verify no dangling orders remain in the audit log.
@@ -234,9 +235,7 @@ fn dangling_order_from(event: &Value) -> Result<DanglingOrder> {
         shares: event.get("shares").and_then(Value::as_i64).unwrap_or(0),
         limit_price_cents: f64_cents_checked(limit_dollars, "limit")
             .map_err(|error| Error::AuditValidation(error.to_string()))?,
-        timestamp: chrono::DateTime::parse_from_rfc3339(ts)
-            .map(|dt| dt.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|_| chrono::Utc::now()),
+        timestamp: crate::timestamp::parse(ts).unwrap_or_else(|_| OffsetDateTime::now_utc()),
     })
 }
 
@@ -714,7 +713,7 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
         config.connection.port,
         config.connection.client_id,
     )
-    .with_account(&config.account.id);
+    .restricted_to(&config.account.id);
     let mut attempt = 1;
     // The gateway can need a moment to notice that the old connection is gone.
     while let Err(error) = broker.connect() {

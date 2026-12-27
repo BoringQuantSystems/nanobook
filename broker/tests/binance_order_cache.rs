@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-use chrono::Utc;
 use nanobook::Symbol;
 use nanobook_broker::binance::{BinanceBroker, BinanceOrderCache, CachedOrder};
 use nanobook_broker::{BrokerSide, OrderId, OrderState};
@@ -58,7 +57,7 @@ fn test_cache_persistence() {
             status: OrderState::Submitted,
             binance_order_id: "7001".to_string(),
             client_order_id: Some("client-7".to_string()),
-            submitted_at: Utc::now(),
+            submitted_at: time::OffsetDateTime::now_utc(),
         },
     );
 
@@ -113,7 +112,7 @@ fn cached(
         status,
         binance_order_id: binance_order_id.to_string(),
         client_order_id: Some(format!("client-{binance_order_id}")),
-        submitted_at: Utc::now(),
+        submitted_at: time::OffsetDateTime::now_utc(),
     }
 }
 

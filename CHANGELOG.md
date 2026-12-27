@@ -52,7 +52,7 @@ prices with two decimals.
 - `cancel_order` returned success when the request was sent. It now waits for the
   confirmation.
 - Account values and positions could come from another account of the same login, in
-  another currency, or from an incomplete answer. `with_account` selects the account, and
+  another currency, or from an incomplete answer. `restricted_to` selects the account, and
   closes a connection that is open for a different one.
 - An order id could be used twice after orders of other programs were seen. A new id is
   now above every id in the reports.
@@ -190,7 +190,21 @@ prices with two decimals.
   `IbkrClient`;
 - you call `risk::check_risk` or `execute_order_with_write_ahead` of the rebalancer: they
   take more arguments;
-- you read the exit code of `rebalancer run`: an incomplete run is no longer 0.
+- you read the exit code of `rebalancer run`: an incomplete run is no longer 0;
+- you use a time of these crates, such as `TargetSpec::timestamp`, `AuditEvent::ts` or
+  `CachedOrder::submitted_at`: its type is now `time::OffsetDateTime`. The text of the times
+  in the audit log and in client order ids is the same as before. The `timestamp` in
+  `target.json` must now follow RFC 3339, such as `2026-02-08T15:30:00Z`. Looser forms, such
+  as `2026-02-08 15:30:00 UTC`, are an error;
+- you call `fetch_account_summary_with_write_ahead`: it is now
+  `fetch_balances_with_write_ahead`.
+
+#### Security
+
+- The rebalancer showed the full account number in the terminal and in its program log. It
+  now shows the last four characters. The audit log keeps the full number, because
+  `recover` needs it.
+- `chrono`, which is no longer maintained (RUSTSEC-2026-0543), is replaced by `time`.
 
 #### Added
 

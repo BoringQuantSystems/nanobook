@@ -14,6 +14,7 @@ use nanobook_broker::types::{BrokerOrderStatus, OrderState};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "write_ahead_logging")]
 use std::time::Duration;
+use time::OffsetDateTime;
 
 /// Recovery action to take after a crash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,7 +37,8 @@ pub struct RecoveredState {
     /// Sequence number of the last checkpoint
     pub sequence_number: u64,
     /// Timestamp of the last checkpoint
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub timestamp: OffsetDateTime,
     /// Current positions (as of last checkpoint)
     pub positions: Vec<CurrentPosition>,
     /// Whether the last run logged the positions. Without that, a symbol that
@@ -641,7 +643,7 @@ impl RecoveredState {
         Self {
             checkpoint: Checkpoint::RunStarted,
             sequence_number: 0,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: Vec::new(),
             positions_known: false,
             unclear_orders: false,
@@ -1962,7 +1964,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![CurrentPosition {
                 symbol: Symbol::new("AAPL"),
                 quantity: 100,
@@ -2038,7 +2040,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 1,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![CurrentPosition {
                 symbol: Symbol::new("AAPL"),
                 quantity: 100,
@@ -2110,7 +2112,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::RunCompleted,
             sequence_number: 1,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![CurrentPosition {
                 symbol: Symbol::new("AAPL"),
                 quantity: 100, // Different from broker
@@ -2319,7 +2321,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![CurrentPosition {
                 symbol: Symbol::new("AAPL"),
                 quantity: 100,
@@ -2436,7 +2438,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::OrderSubmitted,
             sequence_number: 3,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![],
             orders: vec![RecoveredOrder {
                 symbol: Symbol::new("AAPL"),
@@ -2500,7 +2502,7 @@ mod tests {
             unclear_orders: false,
             checkpoint: Checkpoint::OrderIntent,
             sequence_number: 2,
-            timestamp: chrono::Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             positions: vec![],
             orders: vec![RecoveredOrder {
                 symbol: Symbol::new("AAPL"),
@@ -2569,7 +2571,7 @@ mod tests {
                 unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
-                timestamp: chrono::Utc::now(),
+                timestamp: OffsetDateTime::now_utc(),
                 positions: vec![],
                 orders: vec![RecoveredOrder {
                     symbol: Symbol::new("AAPL"),
@@ -2610,7 +2612,7 @@ mod tests {
                 unclear_orders: false,
                 checkpoint: Checkpoint::OrderIntent,
                 sequence_number: 2,
-                timestamp: chrono::Utc::now(),
+                timestamp: OffsetDateTime::now_utc(),
                 positions: vec![],
                 orders: vec![RecoveredOrder {
                     symbol: Symbol::new("AAPL"),

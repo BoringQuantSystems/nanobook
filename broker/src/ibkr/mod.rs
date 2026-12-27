@@ -73,12 +73,12 @@ impl IbkrBroker {
         }
     }
 
-    /// Trade and read only `account`. See [`IbkrClient::with_account`].
+    /// Trade and read only `account`. See [`IbkrClient::restricted_to`].
     ///
     /// Closes an open connection when the account changes: its orders and
     /// positions belong to the earlier account. Call `connect` again.
     #[must_use]
-    pub fn with_account(mut self, account: &str) -> Self {
+    pub fn restricted_to(mut self, account: &str) -> Self {
         if self.account.as_deref() != Some(account) {
             self.account = Some(account.to_string());
             self.client = None;
@@ -267,22 +267,15 @@ fn diff_orders(
 ///
 /// Client 0 sees orders from TWS with negative ids, stored as `id as u64`.
 fn ibkr_order_id(id: OrderId) -> Result<i32, BrokerError> {
-    let narrow = id.0 as i32;
-    if narrow as u64 == id.0 {
-        Ok(narrow)
-    } else {
-        Err(BrokerError::Order(format!(
-            "order id {} is not an IBKR order id",
-            id.0
-        )))
-    }
+    i32::try_from(id.0.cast_signed())
+        .map_err(|_| BrokerError::Order(format!("order id {} is not an IBKR order id", id.0)))
 }
 
 impl Broker for IbkrBroker {
     fn connect(&mut self) -> Result<(), BrokerError> {
         let mut client = IbkrClient::connect(&self.host, self.port, self.client_id)?;
         if let Some(account) = &self.account {
-            client = client.with_account(account);
+            client = client.restricted_to(account);
         }
         self.client = Some(client);
         self.connection_state = ConnectionState::Connected;
@@ -368,13 +361,13 @@ mod tests {
 
     #[test]
     fn another_account_needs_a_new_connection() {
-        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100).with_account("DU1");
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100).restricted_to("DU1");
         broker.connection_state = ConnectionState::Connected;
 
-        let broker = broker.with_account("DU1");
+        let broker = broker.restricted_to("DU1");
         assert!(broker.is_connected());
 
-        let broker = broker.with_account("DU2");
+        let broker = broker.restricted_to("DU2");
         assert_eq!(broker.connection_state(), ConnectionState::Disconnected);
         assert_eq!(broker.account.as_deref(), Some("DU2"));
     }

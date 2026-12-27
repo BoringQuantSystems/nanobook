@@ -2440,7 +2440,7 @@ mod tests {
         let targets: Vec<(Symbol, f64)> = symbols.iter().map(|s| (*s, weight)).collect();
         let prices: Vec<(Symbol, i64)> = symbols.iter().map(|s| (*s, price)).collect();
 
-        let account_sizes = [1_000_00, 10_000_00, 100_000_00, 1_000_000_00];
+        let cash_levels = [1_000_00, 10_000_00, 100_000_00, 1_000_000_00];
         let cost_models = [
             CostModel::zero(),
             // US equities (IBKR Tiered) — ADR-0003 reference parameters.
@@ -2458,7 +2458,7 @@ mod tests {
         ];
         let steps = [Shares::SCALE, 1_000]; // whole-share, fractional 0.001
 
-        for &cash0 in &account_sizes {
+        for &cash0 in &cash_levels {
             for &model in &cost_models {
                 for &step in &steps {
                     let mut portfolio = Portfolio::with_quantity_step(cash0, model, step);

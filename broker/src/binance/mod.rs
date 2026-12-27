@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use nanobook::Symbol;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::Broker;
@@ -50,7 +50,7 @@ pub struct CachedOrder {
     pub status: OrderState,
     pub binance_order_id: String,
     pub client_order_id: Option<String>,
-    pub submitted_at: DateTime<Utc>,
+    pub submitted_at: OffsetDateTime,
 }
 
 /// Map a Binance order status string to an [`OrderState`].
@@ -482,7 +482,7 @@ impl BinanceBroker {
             side,
             order_id.0.to_string(),
             client_order_id,
-            Utc::now(),
+            OffsetDateTime::now_utc(),
         );
     }
 
@@ -495,7 +495,7 @@ impl BinanceBroker {
         side: BrokerSide,
         binance_order_id: String,
         client_order_id: Option<String>,
-        submitted_at: DateTime<Utc>,
+        submitted_at: OffsetDateTime,
     ) {
         let mut cache = self
             .order_cache
@@ -626,7 +626,7 @@ impl BinanceBroker {
                     status,
                     binance_order_id: order.order_id.to_string(),
                     client_order_id: client_id_of(&order.client_order_id),
-                    submitted_at: Utc::now(),
+                    submitted_at: OffsetDateTime::now_utc(),
                 },
             );
             if let Some(earlier) = earlier {
@@ -831,7 +831,8 @@ impl BinanceBroker {
     ///
     /// A sequence number that was used before is refused only with an audit log
     /// ([`with_audit_log_path`](Self::with_audit_log_path)). Without one, only the
-    /// client order id counts, and each call generates a new id.
+    /// client order id counts, and an order without one gets a new id at each
+    /// call.
     pub fn submit_order_with_sequence(
         &self,
         order: &BrokerOrder,
@@ -1064,7 +1065,7 @@ impl Broker for BinanceBroker {
             order.side,
             resp.order_id.to_string(),
             Some(client_order_id),
-            Utc::now(),
+            OffsetDateTime::now_utc(),
         );
         self.update_cached_order_status(order_id, order_state_from_binance(&resp.status));
 

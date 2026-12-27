@@ -4,9 +4,9 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use chrono::Utc;
 use nanobook::Symbol;
 use serde::Serialize;
+use time::OffsetDateTime;
 
 use crate::types::OrderId;
 
@@ -16,7 +16,8 @@ use crate::types::OrderId;
 enum AuditEvent {
     #[serde(rename = "order_submitted")]
     OrderSubmitted {
-        timestamp: String,
+        #[serde(with = "time::serde::rfc3339")]
+        timestamp: OffsetDateTime,
         order_id: u64,
         symbol: String,
         sequence: u64,
@@ -25,7 +26,8 @@ enum AuditEvent {
     /// Written before the order is sent.
     #[serde(rename = "order_intent")]
     OrderIntent {
-        timestamp: String,
+        #[serde(with = "time::serde::rfc3339")]
+        timestamp: OffsetDateTime,
         symbol: String,
         sequence: u64,
         client_order_id: String,
@@ -33,20 +35,23 @@ enum AuditEvent {
     /// The order was refused or never sent, so its sequence number is free again.
     #[serde(rename = "order_failed")]
     OrderFailed {
-        timestamp: String,
+        #[serde(with = "time::serde::rfc3339")]
+        timestamp: OffsetDateTime,
         sequence: u64,
         client_order_id: String,
         reason: String,
     },
     #[serde(rename = "order_filled")]
     OrderFilled {
-        timestamp: String,
+        #[serde(with = "time::serde::rfc3339")]
+        timestamp: OffsetDateTime,
         order_id: u64,
         sequence: u64,
     },
     #[serde(rename = "idempotency_rejection")]
     IdempotencyRejection {
-        timestamp: String,
+        #[serde(with = "time::serde::rfc3339")]
+        timestamp: OffsetDateTime,
         symbol: String,
         sequence: u64,
         client_order_id: String,
@@ -71,7 +76,7 @@ pub fn log_order_intent(
     append_event(
         path,
         &AuditEvent::OrderIntent {
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: OffsetDateTime::now_utc(),
             symbol: symbol.as_str().to_string(),
             sequence,
             client_order_id: client_order_id.to_string(),
@@ -82,7 +87,7 @@ pub fn log_order_intent(
 /// Log that an order was refused or never sent.
 pub fn log_order_failed(path: &Path, sequence: u64, client_order_id: &str, reason: &str) {
     let event = AuditEvent::OrderFailed {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: OffsetDateTime::now_utc(),
         sequence,
         client_order_id: client_order_id.to_string(),
         reason: reason.to_string(),
@@ -100,7 +105,7 @@ pub fn log_order_submitted(
     client_order_id: &str,
 ) {
     let event = AuditEvent::OrderSubmitted {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: OffsetDateTime::now_utc(),
         order_id: order_id.0,
         symbol: symbol.as_str().to_string(),
         sequence,
@@ -113,7 +118,7 @@ pub fn log_order_submitted(
 /// Log an order fill event to the audit log.
 pub fn log_order_filled(path: &Path, order_id: OrderId, sequence: u64) {
     let event = AuditEvent::OrderFilled {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: OffsetDateTime::now_utc(),
         order_id: order_id.0,
         sequence,
     };
@@ -130,7 +135,7 @@ pub fn log_idempotency_rejection(
     reason: &str,
 ) {
     let event = AuditEvent::IdempotencyRejection {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: OffsetDateTime::now_utc(),
         symbol: symbol.as_str().to_string(),
         sequence,
         client_order_id: client_order_id.to_string(),

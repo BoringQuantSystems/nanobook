@@ -208,7 +208,6 @@ fn log_order_submitted_writes_the_event_fields() {
 #[cfg(feature = "write_ahead_logging")]
 #[test]
 fn account_summary_and_cancel_writers_write_the_event_fields() {
-    use chrono::{TimeZone, Utc};
     use nanobook_rebalancer::audit::{
         log_account_summary_intent, log_account_summary_result, log_cancel_intent,
         log_cancel_result,
@@ -217,7 +216,7 @@ fn account_summary_and_cancel_writers_write_the_event_fields() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     let mut audit = AuditLog::open_in(&path, dir.path()).unwrap();
-    let when = Utc.with_ymd_and_hms(2026, 3, 4, 5, 6, 7).unwrap();
+    let when = time::macros::datetime!(2026-03-04 05:06:07 UTC);
 
     log_account_summary_intent(&mut audit, when, "scope-1").unwrap();
     log_account_summary_result(&mut audit, 123_456_789, 98_765).unwrap();
@@ -238,7 +237,7 @@ fn account_summary_and_cancel_writers_write_the_event_fields() {
     );
     assert!(events.iter().all(|e| e.checkpoint.is_none()));
 
-    assert_eq!(events[0].data["timestamp"], when.to_rfc3339());
+    assert_eq!(events[0].data["timestamp"], "2026-03-04T05:06:07+00:00");
     assert_eq!(events[0].data["target_spec_reference"], "scope-1");
 
     assert_eq!(events[1].data["equity"], 1_234_567.89);
@@ -246,7 +245,7 @@ fn account_summary_and_cancel_writers_write_the_event_fields() {
 
     assert_eq!(events[2].data["order_id"], 77);
     assert_eq!(events[2].data["cancellation_reason"], "operator");
-    assert_eq!(events[2].data["timestamp"], when.to_rfc3339());
+    assert_eq!(events[2].data["timestamp"], "2026-03-04T05:06:07+00:00");
 
     assert_eq!(events[3].data["order_id"], 77);
     assert_eq!(events[3].data["success"], false);
