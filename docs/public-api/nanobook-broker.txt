@@ -3,9 +3,7 @@ pub mod nanobook_broker::binance
 pub mod nanobook_broker::binance::audit
 pub fn nanobook_broker::binance::audit::check_audit_log_for_sequence(&std::path::Path, u64) -> core::result::Result<bool, core::io::error::Error>
 pub fn nanobook_broker::binance::audit::log_idempotency_rejection(&std::path::Path, nanobook::types::Symbol, u64, &str, &str)
-pub fn nanobook_broker::binance::audit::log_order_failed(&std::path::Path, u64, &str, &str)
 pub fn nanobook_broker::binance::audit::log_order_filled(&std::path::Path, nanobook_broker::OrderId, u64)
-pub fn nanobook_broker::binance::audit::log_order_intent(&std::path::Path, nanobook::types::Symbol, u64, &str) -> core::io::error::Result<()>
 pub fn nanobook_broker::binance::audit::log_order_submitted(&std::path::Path, nanobook_broker::OrderId, nanobook::types::Symbol, u64, &str)
 pub mod nanobook_broker::binance::auth
 pub fn nanobook_broker::binance::auth::sign(&str, &str) -> core::result::Result<alloc::string::String, nanobook_broker::error::BrokerError>
@@ -459,8 +457,6 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::binance::types
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::binance::types::DiscrepancyReport
 pub fn nanobook_broker::binance::check_audit_log_for_sequence(&std::path::Path, u64) -> core::result::Result<bool, core::io::error::Error>
 pub fn nanobook_broker::binance::log_idempotency_rejection(&std::path::Path, nanobook::types::Symbol, u64, &str, &str)
-pub fn nanobook_broker::binance::log_order_failed(&std::path::Path, u64, &str, &str)
-pub fn nanobook_broker::binance::log_order_intent(&std::path::Path, nanobook::types::Symbol, u64, &str) -> core::io::error::Result<()>
 pub fn nanobook_broker::binance::log_order_submitted(&std::path::Path, nanobook_broker::OrderId, nanobook::types::Symbol, u64, &str)
 pub mod nanobook_broker::error
 pub enum nanobook_broker::error::BrokerError

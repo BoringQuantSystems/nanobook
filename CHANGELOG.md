@@ -93,8 +93,11 @@ prices with two decimals.
 - Late, repeated or lost messages of IBKR gave wrong results in rare cases: a corrected fill
   was counted twice or not at all, an order was called filled while a correction was on its
   way, or a refused order lost its fills or their commission. The adapter now waits up to two
-  seconds longer when the messages do not agree, and returns `OrderUnconfirmed` when they
-  still disagree about the shares or the average price.
+  seconds for the rest when the messages do not agree, also when the final status itself
+  comes late. It returns `OrderUnconfirmed` when they still contradict each other about the
+  shares or the average price. A final status with more shares than the executions is no
+  contradiction when IBKR corrected nothing: an execution report is missing, and the shares
+  and the price of the status count.
 - An order that IBKR refused at first and then held as inactive was called refused. It is now
   cancelled, and the end is reported when IBKR confirms it.
 - An order that IBKR holds as inactive looked refused, although it can still fill. It now
@@ -134,6 +137,9 @@ prices with two decimals.
   pair.
 - An order that Binance refused as a duplicate gave its sequence number free, so the next
   attempt could go out with a new id. The number now stays taken.
+- Two brokers or programs with one audit log could both use a sequence number at the same
+  time. The first one in the file now has it, and a refused order frees only its own
+  attempt.
 - After a restart, `cancel_order` could cancel the order of another pair with the same id,
   because the loaded cache did not say in which pairs an id was used. The same could happen
   after a failed `cancel_order_in`.
@@ -208,7 +214,8 @@ prices with two decimals.
   not announce, and a cancel request without an answer when a later one had its answer.
   Each of them now needs a manual review. A position that only the broker has is reported.
 - The second phase of `kill` trusted one empty list of open orders. The last order of a
-  stopped run could still arrive after it. `kill` now looks again after three seconds.
+  stopped run could still arrive after it. `kill` now looks again after three seconds, and
+  once more when it finds an order then.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
   done. `kill` now keeps the lock. When another rebalancer was faster, `kill` stops that one
   too, and only then looks for open orders.

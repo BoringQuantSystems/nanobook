@@ -21,10 +21,8 @@ use crate::error::BrokerError;
 use crate::parse::parse_f64;
 use crate::sync::locked;
 use crate::types::*;
-pub use audit::{
-    check_audit_log_for_sequence, log_idempotency_rejection, log_order_failed, log_order_intent,
-    log_order_submitted,
-};
+pub use audit::{check_audit_log_for_sequence, log_idempotency_rejection, log_order_submitted};
+use audit::{free_sequence, take_sequence};
 pub use cache::BinanceOrderCache;
 use client::BinanceClient;
 pub use types::{Discrepancy, DiscrepancyReport};
@@ -171,9 +169,6 @@ pub struct BinanceBroker {
     /// Client order ids of every order that was sent, confirmed or not.
     #[zeroize(skip)]
     sent_client_order_ids: Mutex<HashSet<String>>,
-    /// One thread at a time checks a sequence number and takes it.
-    #[zeroize(skip)]
-    sequence_check: Mutex<()>,
     /// Trading pairs in which each order id was sent or seen. Binance numbers
     /// the orders of each pair separately, so two pairs can share an id. A poll
     /// replaces the order cache, but never removes a pair from this map.
@@ -214,7 +209,6 @@ impl BinanceBroker {
             quote_asset: "USDT".to_string(),
             order_cache: Mutex::new(BinanceOrderCache::new()),
             sent_client_order_ids: Mutex::new(HashSet::new()),
-            sequence_check: Mutex::new(()),
             pairs_by_id: Mutex::new(HashMap::new()),
             last_account_poll: Mutex::new(None),
             last_orders_poll: Mutex::new(None),
@@ -800,28 +794,6 @@ impl BinanceBroker {
             None
         };
 
-        // Two threads with one sequence number: the second must see the intent
-        // that the first one writes below.
-        let sequence_check = locked(&self.sequence_check);
-
-        // Check for duplicate in audit log if enabled
-        if let (Some(audit_path), Some(seq)) = (&self.audit_log_path, sequence_number)
-            && check_audit_log_for_sequence(audit_path, seq)
-                .map_err(|e| BrokerError::Other(format!("cannot read the audit log: {e}")))?
-        {
-            let cid_str = client_order_id.as_ref().map(|c| c.as_str()).unwrap_or("");
-            log_idempotency_rejection(
-                audit_path,
-                order.symbol,
-                seq,
-                cid_str,
-                "duplicate sequence number in audit log",
-            );
-            return Err(BrokerError::DuplicateOrder {
-                client_order_id: cid_str.to_string(),
-            });
-        }
-
         // Check for duplicate if we have a client order ID
         if let Some(ref cid) = client_order_id
             && self.check_duplicate_client_order_id(cid.as_str())
@@ -854,21 +826,28 @@ impl BinanceBroker {
             .client_order_id
             .as_ref()
             .map_or("", ClientOrderId::as_str);
+        let mut attempt = None;
         if let Some((path, seq)) = audit {
-            log_order_intent(path, order.symbol, seq, cid_str)
-                .map_err(|e| BrokerError::Other(format!("cannot write the audit log: {e}")))?;
+            attempt = take_sequence(path, order.symbol, seq, cid_str)
+                .map_err(|e| BrokerError::Other(format!("cannot use the audit log: {e}")))?;
+            if attempt.is_none() {
+                let reason = "duplicate sequence number in audit log";
+                log_idempotency_rejection(path, order.symbol, seq, cid_str, reason);
+                return Err(BrokerError::DuplicateOrder {
+                    client_order_id: cid_str.to_string(),
+                });
+            }
         }
-        drop(sequence_check);
 
         // Call the trait implementation
         let order_id = self.submit_order(&order_with_cid).inspect_err(|e| {
             // An order that may be live keeps its sequence number. "Duplicate"
             // means that an open order has this client order id already.
-            if let Some((path, seq)) = audit
+            if let (Some((path, seq)), Some(attempt)) = (audit, &attempt)
                 && !e.order_may_be_live()
                 && !matches!(e, BrokerError::DuplicateOrder { .. })
             {
-                log_order_failed(path, seq, cid_str, &e.to_string());
+                free_sequence(path, seq, cid_str, attempt, &e.to_string());
             }
         })?;
 

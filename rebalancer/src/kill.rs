@@ -289,6 +289,21 @@ impl ForcefulCancelReport {
     pub fn succeeded(&self) -> bool {
         self.verified && self.remaining_order_ids.is_empty()
     }
+
+    /// Add what a later look at the same orders found.
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn add(&mut self, later: Self) {
+        self.attempts += later.attempts;
+        for id in later.cancelled_order_ids {
+            if !self.cancelled_order_ids.contains(&id) {
+                self.cancelled_order_ids.push(id);
+            }
+        }
+        self.remaining_order_ids = later.remaining_order_ids;
+        self.errors.extend(later.errors);
+        self.verified = later.verified;
+        self.orders_of_others = later.orders_of_others;
+    }
 }
 
 fn cancellable_open_orders(orders: Vec<BrokerOrderStatus>) -> Vec<BrokerOrderStatus> {
@@ -768,29 +783,37 @@ pub(crate) fn cancel_and_look_again(
     backoff: &mut dyn FnMut(Duration),
     sleep: impl FnOnce(Duration),
 ) -> ForcefulCancelReport {
+    /// Each look but the last one found an order. The runner is gone, so more
+    /// of them are no coincidence. The orders of others are then not counted.
+    const MAX_LOOKS: usize = 5;
     let first = forceful_cancel_with(broker, &mut *backoff);
     if !first.succeeded() {
         return first;
     }
     sleep(crate::recovery::LATE_ORDER_WAIT);
-    let mut report = forceful_cancel_with(broker, backoff);
-    report.attempts += first.attempts;
-    let ids = &first.cancelled_order_ids;
-    report.cancelled_order_ids.retain(|id| !ids.contains(id));
-    report
-        .cancelled_order_ids
-        .splice(0..0, first.cancelled_order_ids);
-    report.errors.splice(0..0, first.errors);
-    if report.succeeded() {
-        // Nothing of this connection is left, so every live order is of others.
-        match broker.all_open_orders() {
-            Ok(orders) => {
-                let live = orders.iter().filter(|order| order.is_live()).count();
-                report.orders_of_others = Some(live);
+    let mut report = first;
+    for _ in 0..MAX_LOOKS {
+        // The list of the account does not tell which orders are ours. So it
+        // comes first: the look after it finds ours and cancels them. When there
+        // are none, every live order in the list is of others.
+        let of_account = broker.all_open_orders();
+        let look = forceful_cancel_with(broker, &mut *backoff);
+        let has_found_none = look.succeeded() && look.attempts == 1;
+        report.add(look);
+        if !report.succeeded() {
+            break;
+        }
+        if has_found_none {
+            match of_account {
+                Ok(orders) => {
+                    let live = orders.iter().filter(|order| order.is_live()).count();
+                    report.orders_of_others = Some(live);
+                }
+                Err(error) => report.errors.push(format!(
+                    "the orders of other clients were not read: {error}"
+                )),
             }
-            Err(error) => report.errors.push(format!(
-                "the orders of other clients were not read: {error}"
-            )),
+            break;
         }
     }
     report
@@ -1058,6 +1081,9 @@ mod tests {
         fail_cancel: Cell<bool>,
         /// Open orders that this connection cannot cancel. `None`: unreadable.
         of_others: RefCell<Option<Vec<BrokerOrderStatus>>>,
+        /// Orders of this connection that arrive one by one, each right before
+        /// the list of the account is read.
+        arriving: RefCell<Vec<u64>>,
     }
 
     impl TestBroker {
@@ -1090,6 +1116,7 @@ mod tests {
                 open_calls: Cell::new(0),
                 fail_cancel: Cell::new(false),
                 of_others: RefCell::new(Some(Vec::new())),
+                arriving: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1147,6 +1174,10 @@ mod tests {
         }
 
         fn all_open_orders(&self) -> std::result::Result<Vec<BrokerOrderStatus>, BrokerError> {
+            if let Some(id) = self.arriving.borrow_mut().pop() {
+                let order = Self::with_orders(&[id]).orders.into_inner();
+                self.orders.borrow_mut().extend(order);
+            }
             let others = self.of_others.borrow().clone();
             let others = others.ok_or_else(|| BrokerError::Connection("no list".into()))?;
             Ok([self.orders.borrow().clone(), others].concat())
@@ -1944,6 +1975,33 @@ timeout_secs = {timeout_secs}
         assert!(report.succeeded());
         assert_eq!(report.cancelled_order_ids, [7, 8]);
         assert!(broker.orders.borrow().is_empty());
+    }
+
+    /// The list of the account shows it, and does not say whose it is.
+    #[test]
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn an_order_that_only_the_last_list_shows_is_cancelled_too() {
+        let broker = TestBroker::with_orders(&[]);
+        broker.arriving.borrow_mut().extend([9, 8]);
+        let report = cancel_and_look_again(&broker, &mut |_| {}, |_| {});
+        assert!(report.succeeded());
+        assert!(broker.orders.borrow().is_empty());
+        assert_eq!(report.cancelled_order_ids, [8, 9]);
+        assert_eq!(report.orders_of_others, Some(0));
+
+        // They do not end. The number of the others is then not known.
+        broker.arriving.borrow_mut().extend(10..30);
+        let report = cancel_and_look_again(&broker, &mut |_| {}, |_| {});
+        assert!(broker.orders.borrow().is_empty());
+        assert_eq!(report.orders_of_others, None);
+
+        // It cannot be cancelled.
+        let broker = TestBroker::with_orders(&[]);
+        broker.arriving.borrow_mut().push(8);
+        broker.fail_cancel.set(true);
+        let report = cancel_and_look_again(&broker, &mut |_| {}, |_| {});
+        assert!(!report.succeeded());
+        assert_eq!(report.remaining_order_ids, [8]);
     }
 
     #[test]

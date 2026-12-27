@@ -49,6 +49,8 @@ Limits of the adapters:
   log. A number whose order has no known end stays taken, also when the order was perhaps
   never sent: look the order up first. Version 0.10.1 and older ignore such orders in the
   log, so settle all of them with Binance before you go back to an older version.
+  Programs that share one audit log must have it on a local disk: a network disk can mix
+  up the order of the lines.
 - The Binance websocket client is a small building block, not a complete order feed:
   it reads one message for each call and does not log in to the account.
 

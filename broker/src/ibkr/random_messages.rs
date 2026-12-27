@@ -17,6 +17,8 @@ const TOTAL: i64 = 100;
 const TIMEOUT_MS: u64 = 4_000;
 /// The tracker waits 2 s for late reports. A slower message counts as lost.
 const SLOWEST_MS: usize = 1_500;
+/// It waits 10 s after the first cancel request for the final status.
+const SLOWEST_FINAL_STATUS_MS: u64 = 8_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Life {
@@ -52,11 +54,13 @@ struct Market<'a> {
     /// The connection is gone.
     is_cut_off: bool,
     last_word_due: u64,
+    /// No message arrives before this time.
+    held_until: u64,
     /// The next messages arrive in any case.
     is_sure: bool,
     lost_at: Option<u64>,
     stop_at: Option<u64>,
-    cancels: usize,
+    first_cancel_at: Option<u64>,
     story: String,
 }
 
@@ -77,10 +81,11 @@ impl<'a> Market<'a> {
             has_lost_message: false,
             is_cut_off: false,
             last_word_due: 0,
+            held_until: 0,
             is_sure: false,
             lost_at,
             stop_at,
-            cancels: 0,
+            first_cancel_at: None,
             story: String::new(),
         }
     }
@@ -119,7 +124,7 @@ impl<'a> Market<'a> {
             .tape
             .one_in(10)
             .then(|| self.tape.below(80) as u64 * 100);
-        let mut due = self.now + self.delay();
+        let mut due = self.now.max(self.held_until) + self.delay();
         // One connection keeps the order of its messages, so a status or a notice
         // never overtakes an older one. A repeat can come at any later time.
         if matches!(event, OrderEvent::Status { .. } | OrderEvent::Notice { .. }) {
@@ -259,18 +264,7 @@ impl<'a> Market<'a> {
                 }
             }
             8 if !self.executions.is_empty() => {
-                let index = self.tape.below(self.executions.len());
-                let open = TOTAL - self.filled();
-                let execution = &mut self.executions[index];
-                execution.revision += 1;
-                let most = execution.shares + open - 1;
-                execution.shares = 1 + self.tape.below(most.max(1) as usize) as i64;
-                execution.price = 10 + self.tape.below(3) as i64;
-                let text = format!(
-                    "correction of e{index}: {} at {}",
-                    execution.shares, execution.price
-                );
-                self.tell(&text);
+                let index = self.correct();
                 // Only a status can show a correction that never comes.
                 if !self.has_lost_message && self.tape.one_in(8) {
                     self.has_lost_message = true;
@@ -300,11 +294,41 @@ impl<'a> Market<'a> {
         }
     }
 
+    /// IBKR corrects an execution. The order stays below its full size.
+    fn correct(&mut self) -> usize {
+        let index = self.tape.below(self.executions.len());
+        let open = TOTAL - self.filled();
+        let execution = &mut self.executions[index];
+        execution.revision += 1;
+        let most = execution.shares + open - 1;
+        execution.shares = 1 + self.tape.below(most.max(1) as usize) as i64;
+        execution.price = 10 + self.tape.below(3) as i64;
+        let text = format!(
+            "correction of e{index}: {} at {}",
+            execution.shares, execution.price
+        );
+        self.tell(&text);
+        index
+    }
+
     fn end_with_cancel(&mut self) {
         self.life = Life::Cancelled;
         let notice_first = self.tape.one_in(2);
         if notice_first {
             self.send_notice(202);
+            let latest = self.first_cancel_at.map(|at| at + SLOWEST_FINAL_STATUS_MS);
+            if let Some(latest) = latest.filter(|latest| *latest > self.now)
+                && self.tape.one_in(4)
+            {
+                // The rest comes much later, together with a last correction.
+                let steps = (latest - self.now) as usize / 100;
+                self.held_until = self.now + self.tape.below(steps + 1) as u64 * 100;
+                self.tell(&format!("nothing more before {} ms", self.held_until));
+                if !self.executions.is_empty() && self.tape.one_in(2) {
+                    let index = self.correct();
+                    self.send_execution(index);
+                }
+            }
         }
         self.send_status("Cancelled");
         if !notice_first && self.tape.one_in(2) {
@@ -407,7 +431,7 @@ impl OrderWire for Market<'_> {
     }
 
     fn cancel(&mut self) -> Result<(), BrokerError> {
-        self.cancels += 1;
+        self.first_cancel_at.get_or_insert(self.now);
         self.tell("cancel request");
         if self.tape.one_in(30) {
             self.has_fault = true;

@@ -72,6 +72,8 @@ struct TrueOrder {
     life: Life,
     /// The broker lists only the orders of the current day.
     is_of_today: bool,
+    /// The broker has listed it as open.
+    is_listed: bool,
 }
 
 impl TrueOrder {
@@ -270,10 +272,13 @@ impl Link<'_> {
 
     fn list(&self, keep: impl Fn(&TrueOrder) -> bool) -> Vec<BrokerOrderStatus> {
         let mut world = self.world.borrow_mut();
-        let orders = world.orders.iter();
+        let orders = world.orders.iter_mut();
         let list: Vec<_> = orders
             .filter(|order| order.account == self.account && order.is_open() && keep(order))
-            .map(TrueOrder::status)
+            .map(|order| {
+                order.is_listed = true;
+                order.status()
+            })
             .collect();
         let ids: Vec<_> = list.iter().map(|order| order.id.0).collect();
         world.tell(&format!("  open: {ids:?}"));
@@ -374,6 +379,7 @@ impl BrokerGateway for Link<'_> {
             held_before: world.held(self.account, symbol_name),
             life: Life::Working,
             is_of_today: true,
+            is_listed: false,
         };
         world.check_send(&order, self.target.get(symbol_name).copied());
         world.tell(&format!("sent: {order:?}"));
@@ -784,12 +790,40 @@ audit_file = "audit.jsonl"
             "== kill for {} as client {}",
             link.account, link.client
         ));
+        // No wait is long enough for each order that is on its way. One that
+        // comes later than the wait is missed, but only while no list shows it.
+        let mut late = None;
+        {
+            let mut world = self.world.borrow_mut();
+            let is_ours =
+                |order: &TrueOrder| order.account == link.account && order.client == link.client;
+            let on_its_way = world
+                .orders
+                .iter()
+                .position(|order| is_ours(order) && matches!(order.life, Life::OnItsWay { .. }));
+            if let Some(index) = on_its_way
+                && world.tape.one_in(2)
+            {
+                let arrives = world.now + SLOWEST_ORDER_MS + world.tape.below(200) as u64 * 10;
+                world.orders[index].life = Life::OnItsWay { arrives };
+                world.tell(&format!("the order on its way arrives only at {arrives}"));
+                late = Some(index);
+            }
+        }
         let report = self.command(&link, |link| {
             crate::kill::cancel_and_look_again(link, &mut |delay| self.sleep(delay), |delay| {
                 self.sleep(delay);
             })
         });
         self.tell(&format!("-> {report:?}"));
+        let missed = late.filter(|&index| {
+            let world = self.world.borrow();
+            !world.orders[index].is_over() && !world.orders[index].is_listed
+        });
+        if let Some(index) = missed {
+            self.tell("the late order is cancelled by hand");
+            self.world.borrow_mut().orders[index].life = Life::Cancelled;
+        }
         let Some(report) = report.filter(|report| report.succeeded()) else {
             return;
         };
@@ -944,6 +978,7 @@ fn play(tape: &mut Tape) -> Result<(), String> {
                     held_before: world.held(account, symbol),
                     life: Life::Working,
                     is_of_today: true,
+                    is_listed: false,
                 };
                 world.tell(&format!("another program sends {order:?}"));
                 world.orders.push(order);

@@ -63,7 +63,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders, including those that IBKR holds as inactive.
    - Cancel each order and verify cancellation with retry/backoff.
-   - Wait three seconds and look again: the last order of the stopped runner can arrive late.
+   - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
    - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read.
    - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.

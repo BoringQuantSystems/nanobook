@@ -7,6 +7,7 @@ use std::path::Path;
 use nanobook::Symbol;
 use serde::Serialize;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::types::OrderId;
 
@@ -31,14 +32,18 @@ enum AuditEvent {
         symbol: String,
         sequence: u64,
         client_order_id: String,
+        /// Two attempts can share the sequence number and the client order id.
+        attempt: String,
     },
-    /// The order was refused or never sent, so its sequence number is free again.
+    /// The order was refused or never sent, so this attempt no longer needs its
+    /// sequence number.
     #[serde(rename = "order_failed")]
     OrderFailed {
         #[serde(with = "time::serde::rfc3339")]
         timestamp: OffsetDateTime,
         sequence: u64,
         client_order_id: String,
+        attempt: String,
         reason: String,
     },
     #[serde(rename = "order_filled")]
@@ -59,20 +64,31 @@ enum AuditEvent {
     },
 }
 
-/// Log that an order is about to be sent.
+/// Take a sequence number for an order that is about to be sent.
 ///
-/// A crash after this line leaves the sequence number taken, so the order cannot
+/// Returns the id of this attempt, or `None` when an order or another attempt
+/// has the number. That can be an attempt of another thread, broker or program
+/// that writes to the same file: each one writes its intent and then reads the
+/// file, and the first open intent in the file has the number. The file must be
+/// on a local disk, because a network disk can lose the order of the lines.
+///
+/// A crash after this call leaves the sequence number taken, so the order cannot
 /// be sent twice.
 ///
 /// # Errors
 ///
-/// Returns an error when the line is not on disk. Do not send the order then.
-pub fn log_order_intent(
+/// Returns an error when the file cannot be read or the line is not on disk. Do
+/// not send the order then.
+pub(crate) fn take_sequence(
     path: &Path,
     symbol: Symbol,
     sequence: u64,
     client_order_id: &str,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<String>> {
+    if holder_of(path, sequence)?.is_some() {
+        return Ok(None);
+    }
+    let attempt = Uuid::new_v4().simple().to_string();
     append_event(
         path,
         &AuditEvent::OrderIntent {
@@ -80,16 +96,31 @@ pub fn log_order_intent(
             symbol: symbol.as_str().to_string(),
             sequence,
             client_order_id: client_order_id.to_string(),
+            attempt: attempt.clone(),
         },
-    )
+    )?;
+    let holder = holder_of(path, sequence);
+    if matches!(&holder, Ok(Some(Holder::Attempt(first))) if *first == attempt) {
+        return Ok(Some(attempt));
+    }
+    let reason = "another attempt has the sequence number";
+    free_sequence(path, sequence, client_order_id, &attempt, reason);
+    holder.map(|_| None)
 }
 
-/// Log that an order was refused or never sent.
-pub fn log_order_failed(path: &Path, sequence: u64, client_order_id: &str, reason: &str) {
+/// Log that the order of an attempt was refused or never sent.
+pub(crate) fn free_sequence(
+    path: &Path,
+    sequence: u64,
+    client_order_id: &str,
+    attempt: &str,
+    reason: &str,
+) {
     let event = AuditEvent::OrderFailed {
         timestamp: OffsetDateTime::now_utc(),
         sequence,
         client_order_id: client_order_id.to_string(),
+        attempt: attempt.to_string(),
         reason: reason.to_string(),
     };
 
@@ -177,21 +208,33 @@ fn append_event(path: &Path, event: &AuditEvent) -> std::io::Result<()> {
 /// Check if a sequence number is already used in the audit log.
 ///
 /// A number is used by an order that was submitted, and by an order whose
-/// outcome is not known: an `order_intent` without a later `order_failed`.
-/// Handles file not found as false (no audit log = no duplicate).
+/// outcome is not known: an `order_intent` without an `order_failed` of the same
+/// attempt. Handles file not found as false (no audit log = no duplicate).
 ///
 /// # Errors
 ///
 /// Returns an error when the file cannot be read. Do not send the order then.
 pub fn check_audit_log_for_sequence(path: &Path, sequence: u64) -> Result<bool, std::io::Error> {
+    Ok(holder_of(path, sequence)?.is_some())
+}
+
+/// Who has a sequence number.
+enum Holder {
+    /// An order that was submitted.
+    Order,
+    /// The first attempt whose outcome is not known.
+    Attempt(String),
+}
+
+fn holder_of(path: &Path, sequence: u64) -> std::io::Result<Option<Holder>> {
     // A crash can cut a line off in the middle of a character. That line counts
     // as torn. It must not make the other lines unreadable.
     let content = match std::fs::read(path) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut intent_open = false;
+    let mut open_attempts = Vec::new();
     for line in content.lines() {
         // A torn line is an intent that never got as far as the send.
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -200,15 +243,17 @@ pub fn check_audit_log_for_sequence(path: &Path, sequence: u64) -> Result<bool, 
         if value.get("sequence").and_then(|v| v.as_u64()) != Some(sequence) {
             continue;
         }
-        match value.get("event_type").and_then(|v| v.as_str()) {
-            Some("order_submitted") => return Ok(true),
-            Some("order_intent") => intent_open = true,
-            Some("order_failed") => intent_open = false,
+        let text_of = |name| value.get(name).and_then(|v| v.as_str()).unwrap_or_default();
+        let attempt = text_of("attempt");
+        match text_of("event_type") {
+            "order_submitted" => return Ok(Some(Holder::Order)),
+            "order_intent" => open_attempts.push(attempt.to_string()),
+            "order_failed" => open_attempts.retain(|open| open != attempt),
             _ => {}
         }
     }
 
-    Ok(intent_open)
+    Ok(open_attempts.into_iter().next().map(Holder::Attempt))
 }
 
 #[cfg(test)]
@@ -216,14 +261,20 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn take(path: &Path, sequence: u64, client_order_id: &str) -> String {
+        take_sequence(path, Symbol::new("BTC"), sequence, client_order_id)
+            .unwrap()
+            .expect("the number is free")
+    }
+
     #[test]
     fn a_record_after_a_torn_line_can_be_read() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         std::fs::write(&path, r#"{"event_type"#).unwrap();
 
-        log_order_intent(&path, Symbol::new("BTC"), 7, "cid-7").unwrap();
-        log_order_intent(&path, Symbol::new("BTC"), 8, "cid-8").unwrap();
+        take(&path, 7, "cid-7");
+        take(&path, 8, "cid-8");
 
         assert!(check_audit_log_for_sequence(&path, 7).unwrap());
         assert!(check_audit_log_for_sequence(&path, 8).unwrap());
@@ -234,14 +285,14 @@ mod tests {
     fn a_line_cut_off_inside_a_character_hides_nothing() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
-        log_order_intent(&path, Symbol::new("BTC"), 7, "cid-7").unwrap();
+        take(&path, 7, "cid-7");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"{\"client_order_id\":\"\xc3");
         std::fs::write(&path, bytes).unwrap();
 
         assert!(check_audit_log_for_sequence(&path, 7).unwrap());
         assert!(!check_audit_log_for_sequence(&path, 8).unwrap());
-        log_order_intent(&path, Symbol::new("BTC"), 8, "cid-8").unwrap();
+        take(&path, 8, "cid-8");
         assert!(check_audit_log_for_sequence(&path, 8).unwrap());
     }
 
@@ -274,16 +325,60 @@ mod tests {
     fn an_intent_takes_the_sequence_until_the_order_failed() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.log");
-        log_order_intent(&path, Symbol::new("BTC"), 4, "cid").unwrap();
+        let attempt = take(&path, 4, "cid");
         assert!(check_audit_log_for_sequence(&path, 4).unwrap());
         assert!(!check_audit_log_for_sequence(&path, 5).unwrap());
 
-        log_order_failed(&path, 4, "cid", "refused");
+        free_sequence(&path, 4, "cid", &attempt, "refused");
         assert!(!check_audit_log_for_sequence(&path, 4).unwrap());
 
         // A later try that was sent keeps the number.
-        log_order_intent(&path, Symbol::new("BTC"), 4, "cid-2").unwrap();
+        take(&path, 4, "cid-2");
         assert!(check_audit_log_for_sequence(&path, 4).unwrap());
+    }
+
+    /// Two brokers that passed the first check at the same time.
+    #[test]
+    fn a_refused_attempt_does_not_free_the_number_of_another_one() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        // Also when both use the same client order id.
+        for (sequence, second) in [(1, "cid-b"), (2, "cid-a")] {
+            let unclear = take(&path, sequence, "cid-a");
+            let late = AuditEvent::OrderIntent {
+                timestamp: OffsetDateTime::now_utc(),
+                symbol: "BTC".into(),
+                sequence,
+                client_order_id: second.into(),
+                attempt: "late".into(),
+            };
+            append_event(&path, &late).unwrap();
+            free_sequence(&path, sequence, second, "late", "refused");
+            assert!(check_audit_log_for_sequence(&path, sequence).unwrap());
+
+            free_sequence(&path, sequence, "cid-a", &unclear, "refused");
+            assert!(!check_audit_log_for_sequence(&path, sequence).unwrap());
+        }
+    }
+
+    #[test]
+    fn one_of_many_attempts_at_the_same_time_gets_the_number() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        for sequence in 0..40 {
+            let start = std::sync::Barrier::new(4);
+            let try_once = || {
+                start.wait();
+                take_sequence(&path, Symbol::new("BTC"), sequence, "cid").unwrap()
+            };
+            let taken = std::thread::scope(|scope| {
+                let tries: Vec<_> = (0..4).map(|_| scope.spawn(try_once)).collect();
+                let results = tries.into_iter().map(|attempt| attempt.join().unwrap());
+                results.flatten().count()
+            });
+            assert_eq!(taken, 1, "sequence {sequence}");
+            assert!(check_audit_log_for_sequence(&path, sequence).unwrap());
+        }
     }
 
     #[test]
@@ -291,7 +386,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         // A directory exists but cannot be read as a file.
         assert!(check_audit_log_for_sequence(dir.path(), 1).is_err());
-        assert!(log_order_intent(dir.path(), Symbol::new("BTC"), 1, "cid").is_err());
+        assert!(take_sequence(dir.path(), Symbol::new("BTC"), 1, "cid").is_err());
     }
 
     #[test]

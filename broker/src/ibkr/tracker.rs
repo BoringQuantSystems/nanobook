@@ -682,15 +682,16 @@ fn request_cancel(wire: &mut impl OrderWire, order_id: i32) {
 }
 
 /// Collect the fills and commissions that follow the final report. The time to
-/// wait for a status after a cancel counts from the first cancel request.
+/// wait for a status after a cancel counts from the first cancel request. Each
+/// change of the end gives the late reports of that end their own time.
 fn settle(
     wire: &mut impl OrderWire,
     tracker: &mut OrderTracker,
     order_id: i32,
     cancelled_at: Option<Duration>,
 ) -> Result<(), BrokerError> {
-    let first = wire.elapsed();
-    let mut start = first;
+    let mut start = wire.elapsed();
+    let limit = start + CANCEL_CONFIRM;
     let end_of = |tracker: &OrderTracker| {
         let has_final_status = tracker.final_figures.is_some();
         (tracker.end(), tracker.is_contradictory(), has_final_status)
@@ -704,10 +705,10 @@ fn settle(
         let end = end_of(tracker);
         if end != last_end {
             last_end = end;
-            start = wire.elapsed().min(first + SETTLE);
+            start = wire.elapsed().min(limit);
         }
         let deadline = if tracker.is_over_without_status() && !tracker.is_rejected() {
-            cancelled_at.unwrap_or(start) + CANCEL_CONFIRM
+            cancelled_at.map_or(limit, |first| first + CANCEL_CONFIRM)
         } else {
             start + SETTLE
         };
@@ -998,6 +999,44 @@ mod tests {
         assert_eq!(
             (report.outcome, report.filled),
             (OrderOutcome::Filled, 100.0)
+        );
+    }
+
+    /// The notice of a cancel comes long before the status. The correction that
+    /// the status counts already is a little later still.
+    #[test]
+    fn a_late_final_status_gives_its_corrections_their_time() {
+        let shares = 40.0;
+        for end in [4_000, 6_000, 9_800] {
+            let mut s = script(vec![
+                (100, exec("a.1.01", shares, 10.0)),
+                (100, fee("a.1.01", 0.4)),
+                (200, notice(202, "cancelled")),
+                (end, status("Cancelled", shares, 11.0)),
+                (end + 1_500, exec("a.1.02", shares, 11.0)),
+                (end + 1_500, fee("a.1.02", 0.5)),
+            ]);
+            let report = s.run(100.0, 30_000).unwrap();
+            assert_eq!((report.filled, report.avg_price), (shares, 11.0));
+            assert_eq!(report.commission, 0.5);
+        }
+    }
+
+    /// The order fills after the notice of the cancel. A status can still show
+    /// that a correction is missing.
+    #[test]
+    fn a_full_fill_after_the_notice_of_a_cancel_waits_for_a_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 40.0, 10.0)),
+            (200, notice(202, "cancelled")),
+            (6_000, exec("b.1.01", 60.0, 10.0)),
+            (7_000, status("Cancelled", 90.0, 10.0)),
+            (7_500, exec("a.1.02", 30.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(
+            (report.outcome, report.filled),
+            (OrderOutcome::PartialFill, 90.0)
         );
     }
 
