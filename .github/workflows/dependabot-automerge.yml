@@ -13,13 +13,15 @@ on:  # zizmor: ignore[dangerous-triggers]
 
     types: [completed]
 permissions:
-  contents: write
-  pull-requests: write
-  checks: read
-  statuses: read
-  actions: write
+  contents: read
 jobs:
   auto-merge:
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: write
     if: >
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
