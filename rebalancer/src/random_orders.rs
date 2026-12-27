@@ -113,6 +113,8 @@ struct World {
     orders: Vec<TrueOrder>,
     /// Shares by account and symbol.
     positions: BTreeMap<(&'static str, &'static str), i64>,
+    /// What each read of the positions in this step showed.
+    shown: Vec<BTreeMap<(&'static str, &'static str), i64>>,
     next_ids: BTreeMap<i32, i32>,
     log: PathBuf,
     /// The program may die in this step.
@@ -314,6 +316,10 @@ impl BrokerGateway for Link<'_> {
 
     fn positions(&self) -> BrokerResult<Vec<Position>> {
         self.call("read the positions")?;
+        let mut world = self.world.borrow_mut();
+        let positions = world.positions.clone();
+        world.shown.push(positions);
+        drop(world);
         Ok(self.held())
     }
 
@@ -411,7 +417,8 @@ impl BrokerGateway for Link<'_> {
                 });
             }
             13 => {
-                let arrives = world.now + world.tape.below(SLOWEST_ORDER_MS as usize / 10) as u64;
+                let delay = world.tape.below(SLOWEST_ORDER_MS as usize / 10) as u64 * 10;
+                let arrives = world.now + delay;
                 world.orders[index].life = Life::OnItsWay { arrives };
                 world.tell("connection lost");
                 return Err(BrokerError::ConnectionLost {
@@ -610,6 +617,7 @@ audit_file = "audit.jsonl"
             let mut world = self.world.borrow_mut();
             world.is_mortal = true;
             world.died_at = None;
+            world.shown.clear();
         }
         let result = catch_unwind(AssertUnwindSafe(|| action(link)));
         let mut world = self.world.borrow_mut();
@@ -880,8 +888,11 @@ audit_file = "audit.jsonl"
                 // of another program can hide the fill there.
                 let filled = meant
                     .find(|order| {
-                        let held = world.held(order.account, order.symbol);
-                        order.filled > 0 && (order.is_of_today || held != order.held_before)
+                        let place = (order.account, order.symbol);
+                        let was_hidden = world.shown.iter().any(|positions| {
+                            positions.get(&place).copied().unwrap_or(0) == order.held_before
+                        });
+                        order.filled > 0 && (order.is_of_today || !was_hidden)
                     })
                     .cloned();
                 world.require(

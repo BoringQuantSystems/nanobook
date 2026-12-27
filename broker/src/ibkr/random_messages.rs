@@ -49,6 +49,8 @@ struct Market<'a> {
     /// A message or a request got lost. Then "I do not know" is a good answer.
     has_fault: bool,
     has_lost_message: bool,
+    /// The connection is gone.
+    is_cut_off: bool,
     last_word_due: u64,
     /// The next messages arrive in any case.
     is_sure: bool,
@@ -73,6 +75,7 @@ impl<'a> Market<'a> {
             is_accepted: false,
             has_fault: false,
             has_lost_message: false,
+            is_cut_off: false,
             last_word_due: 0,
             is_sure: false,
             lost_at,
@@ -268,7 +271,14 @@ impl<'a> Market<'a> {
                     execution.shares, execution.price
                 );
                 self.tell(&text);
-                self.send_execution(index);
+                // Only a status can show a correction that never comes.
+                if !self.has_lost_message && self.tape.one_in(8) {
+                    self.has_lost_message = true;
+                    self.has_fault = true;
+                    self.tell("lost: the correction and its commission");
+                } else {
+                    self.send_execution(index);
+                }
                 self.send_status("Submitted");
             }
             9 => self.send_notice(399),
@@ -338,8 +348,9 @@ impl<'a> Market<'a> {
                     report.filled == self.filled() as f64,
                     "the report has the filled shares",
                 )?;
+                // The status with a corrected price can be lost with the connection.
                 require(
-                    self.has_fault
+                    self.is_cut_off
                         || self.filled() == 0
                         || (report.avg_price - self.average()).abs() < 1e-6,
                     "the report has the average price",
@@ -381,6 +392,7 @@ impl OrderWire for Market<'_> {
             self.now = self.now.max(due);
             if self.lost_at.is_some_and(|lost| lost <= self.now) {
                 self.has_fault = true;
+                self.is_cut_off = true;
                 return Poll::Lost("lost".into());
             }
             if message == Some(due) {

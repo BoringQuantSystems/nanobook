@@ -529,6 +529,10 @@ impl IbkrClient {
     /// [`restricted_to`](Self::restricted_to). Without that account, this client
     /// id's orders in every account of the login count.
     ///
+    /// The client reads the list of open orders to find such an order. While IBKR
+    /// does not answer that request, the order cannot be cancelled here, because
+    /// it could belong to another account. Cancel it in TWS then.
+    ///
     /// # Errors
     ///
     /// [`BrokerError::CancelReject`] when the order is not an open order of this
@@ -571,6 +575,12 @@ impl IbkrClient {
                     // connection did not send.
                     Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
                         Err(BrokerError::CancelReject { order_id, reason })
+                    }
+                    // The order is over. Only its price is not sure.
+                    Err(BrokerError::OrderUnconfirmed { .. })
+                        if order_tracker.shares_are_final() =>
+                    {
+                        Ok(())
                     }
                     Ok(_) | Err(BrokerError::OrderRejected { .. }) => Ok(()),
                     Err(e) => Err(e),
@@ -1116,6 +1126,8 @@ impl IbkrClient {
     /// for that period.
     ///
     /// An average price of 0 means that IBKR did not list all the executions.
+    /// While IBKR corrects an execution, the quantity and the price can be those
+    /// from before the correction, unless a completed record names the quantity.
     ///
     /// Compare `filled_quantity` with the size of the order: when IBKR lists
     /// executions but no completed record, the state is `Cancelled` even if the
@@ -1124,7 +1136,8 @@ impl IbkrClient {
     /// # Errors
     ///
     /// Also when the order was open during the look and IBKR does not tell how it
-    /// ended, and when several orders carry the client order id and one answer cannot
+    /// ended, when the executions hold more shares than an open order or a completed
+    /// record can have, and when several orders carry the client order id and one answer cannot
     /// describe them: several open ones, several finished ones, or executions
     /// whose order IBKR does not name next to an order that it names.
     pub fn find_order(
@@ -1189,8 +1202,16 @@ impl IbkrClient {
                 has_reread = true;
                 continue;
             }
+            // IBKR corrects an execution by a new report. Until it comes, the
+            // executions can hold more shares than the order.
+            if open.is_none() && recorded > 0.0 && fills.filled() > recorded {
+                continue;
+            }
             let found = match open {
-                Some(open) => Some(with_executions(open.status, &fills)),
+                Some(open) => match with_executions(open.status, &fills) {
+                    Some(open) => Some(open),
+                    None => continue,
+                },
                 None => finished_order(symbol, client_order_id, &fills, completed),
             };
             // "No such order" is wrong for an order that was open a moment ago.
@@ -1653,23 +1674,28 @@ fn recorded_fill(completed: &OrderData) -> f64 {
 
 /// Add the executions that the last status of an open order does not count yet.
 /// When both count the same shares, the executions have the corrected price.
-fn with_executions(open: BrokerOrderStatus, fills: &OrderTracker) -> BrokerOrderStatus {
+///
+/// `None` when the executions name the full size: an open order has shares left,
+/// so the list or an execution is old.
+fn with_executions(open: BrokerOrderStatus, fills: &OrderTracker) -> Option<BrokerOrderStatus> {
     let executed = fills.filled().round() as u64;
     if executed == 0 || executed < open.filled_quantity {
-        return open;
+        return Some(open);
     }
     let total = open.filled_quantity + open.remaining_quantity;
-    BrokerOrderStatus {
+    if executed >= total {
+        return None;
+    }
+    Some(BrokerOrderStatus {
         status: match open.status {
-            _ if executed >= total => OrderState::Filled,
             OrderState::Held => OrderState::Held,
             _ => OrderState::PartiallyFilled,
         },
         filled_quantity: executed,
-        remaining_quantity: total.saturating_sub(executed),
+        remaining_quantity: total - executed,
         avg_fill_price_cents: average_cents(fills),
         ..open
-    }
+    })
 }
 
 fn average_cents(fills: &OrderTracker) -> i64 {
@@ -2107,16 +2133,18 @@ mod tests {
                     price,
                 });
             }
-            let found = with_executions(open.clone(), &fills);
+            let found = with_executions(open.clone(), &fills)?;
             assert_eq!(found.status, OrderState::PartiallyFilled);
-            (found.filled_quantity, found.avg_fill_price_cents)
+            Some((found.filled_quantity, found.avg_fill_price_cents))
         };
         let first = ("1.1.01", 40.0, 100.0);
-        assert_eq!(look(&[first, ("1.1.02", 40.0, 99.0)]), (40, 9_900));
+        assert_eq!(look(&[first, ("1.1.02", 40.0, 99.0)]), Some((40, 9_900)));
         // Fewer shares than the status counts: an execution is missing.
-        assert_eq!(look(&[("1.1.01", 30.0, 99.0)]), (40, 10_000));
-        assert_eq!(look(&[]), (40, 10_000));
-        assert_eq!(look(&[first, ("2.1.01", 20.0, 103.0)]), (60, 10_100));
+        assert_eq!(look(&[("1.1.01", 30.0, 99.0)]), Some((40, 10_000)));
+        assert_eq!(look(&[]), Some((40, 10_000)));
+        assert_eq!(look(&[first, ("2.1.01", 20.0, 103.0)]), Some((60, 10_100)));
+        // The full size, but the order is open: neither number is sure.
+        assert_eq!(look(&[first, ("2.1.01", 60.0, 103.0)]), None);
     }
 
     #[test]

@@ -2,9 +2,9 @@
 //!
 //! [`World`] knows the truth about a few orders: ours and those of another
 //! account, another API client and an option, with order numbers and references
-//! that repeat. Between two requests an order can arrive, fill, wait or end, and
-//! its completed record comes late. Every answer of the client must have been
-//! true at some moment of the lookup.
+//! that repeat. Between two requests an order can arrive, fill, wait or end. Its
+//! completed record comes late, and so does the report of a corrected fill. Every
+//! answer of the client must have been true at some moment of the lookup.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -33,6 +33,24 @@ enum Life {
     Refused,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Fill {
+    shares: u32,
+    /// The list of executions shows this number until the correction arrives.
+    reported: u32,
+    revision: u32,
+}
+
+/// The state of an order at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Moment {
+    life: Life,
+    filled: u32,
+    /// The shares in the list of executions.
+    reported: u32,
+    is_recorded: bool,
+}
+
 #[derive(Debug)]
 struct TrueOrder {
     perm: i32,
@@ -44,23 +62,34 @@ struct TrueOrder {
     reference: &'static str,
     life: Life,
     /// Its states since the lookup began.
-    recent: Vec<Life>,
-    fills: Vec<u32>,
+    recent: Vec<Moment>,
+    fills: Vec<Fill>,
     /// The list of completed orders shows it.
     is_recorded: bool,
 }
 
 impl TrueOrder {
     fn filled(&self) -> u32 {
-        self.fills.iter().sum()
+        self.fills.iter().map(|fill| fill.shares).sum()
+    }
+
+    fn moment(&self) -> Moment {
+        Moment {
+            life: self.life,
+            filled: self.filled(),
+            reported: self.fills.iter().map(|fill| fill.reported).sum(),
+            is_recorded: self.is_recorded,
+        }
+    }
+
+    /// It moved during the lookup, or a correction is still on its way.
+    fn is_unsettled(&self) -> bool {
+        let now = self.moment();
+        self.recent.len() > 1 || now.filled != now.reported
     }
 
     fn is_open(&self) -> bool {
         matches!(self.life, Life::Working | Life::Held)
-    }
-
-    fn is_over(&self) -> bool {
-        matches!(self.life, Life::Filled | Life::Cancelled | Life::Refused)
     }
 
     /// Our account, and a US stock. The reference decides the rest.
@@ -98,13 +127,21 @@ impl World {
             // Two clients can use the same number.
             let free = |id| !orders.iter().any(|o| (o.client, o.id) == (client, id));
             let id = (first_id..).find(|id| free(*id)).unwrap();
+            // The first order is one that a lookup can find.
+            let mut pick = |usual, other| {
+                if tape.one_in(4) && n > 0 {
+                    other
+                } else {
+                    usual
+                }
+            };
             orders.push(TrueOrder {
                 perm: first_id + n,
                 client,
                 id,
-                account: ["DU1", "DU1", "DU1", "DU2"][tape.below(4)],
-                kind: ["STK", "STK", "STK", "OPT"][tape.below(4)],
-                symbol: ["AAPL", "AAPL", "AAPL", "MSFT"][tape.below(4)],
+                account: pick("DU1", "DU2"),
+                kind: pick("STK", "OPT"),
+                symbol: pick("AAPL", "MSFT"),
                 reference: REFERENCES[tape.below(2)],
                 life: Life::Sent,
                 recent: Vec::new(),
@@ -117,7 +154,7 @@ impl World {
             orders,
             ..Self::default()
         };
-        for _ in 0..world.tape.below(8) {
+        for _ in 0..world.tape.below(24) {
             world.step();
         }
         world
@@ -129,10 +166,24 @@ impl World {
 
     /// One order takes one step.
     fn step(&mut self) {
-        let index = self.tape.below(self.orders.len());
+        // The first order has the longest story.
+        let index = match self.tape.one_in(2) {
+            true => self.tape.below(self.orders.len()),
+            false => 0,
+        };
         let choice = self.tape.below(8);
-        let shares = 1 + self.tape.below(TOTAL as usize) as u32;
+        // Small fills too, so that an order has several of them.
+        let most = [TOTAL, 20, 40, 60][self.tape.below(4)];
+        let shares = 1 + self.tape.below(most as usize) as u32;
+        // With an old number, the executions can seem to fill the whole order.
+        let is_full = self.tape.one_in(2);
         let order = &mut self.orders[index];
+        let now = order.moment();
+        let shares = if is_full && now.filled < now.reported && now.reported < TOTAL {
+            TOTAL - now.reported
+        } else {
+            shares
+        };
         match (order.life, choice) {
             (Life::Sent, 0) => order.life = Life::Refused,
             (Life::Sent, _) => order.life = Life::Working,
@@ -140,9 +191,29 @@ impl World {
             (Life::Working, 1) => order.life = Life::Held,
             (Life::Held, 1) => order.life = Life::Working,
             (Life::Held, 2) => order.life = Life::Refused,
+            // IBKR corrects the last fill. The new report comes later.
+            (Life::Working | Life::Held, 3) if !order.fills.is_empty() => {
+                let free = TOTAL - order.filled();
+                let fill = order.fills.last_mut().unwrap();
+                // One share stays open, so the correction does not end the order.
+                fill.shares = shares.min(fill.shares + free - 1);
+            }
+            (_, 4) if order.moment().filled != order.moment().reported => {
+                for fill in &mut order.fills {
+                    if fill.reported != fill.shares {
+                        fill.reported = fill.shares;
+                        fill.revision += 1;
+                    }
+                }
+            }
             (Life::Working | Life::Held, _) => {
                 order.life = Life::Working;
-                order.fills.push(shares.min(TOTAL - order.filled()));
+                let shares = shares.min(TOTAL - order.filled());
+                order.fills.push(Fill {
+                    shares,
+                    reported: shares,
+                    revision: 1,
+                });
                 if order.filled() == TOTAL {
                     order.life = Life::Filled;
                 }
@@ -150,7 +221,7 @@ impl World {
             _ if order.is_recorded => return,
             _ => order.is_recorded = true,
         }
-        order.recent.push(order.life);
+        order.recent.push(order.moment());
         self.moves += 1;
         let text = format!("{:?}", self.orders[index]);
         self.tell(&text);
@@ -178,8 +249,8 @@ impl World {
             }
             EXECUTIONS => {
                 for order in &self.orders {
-                    for (n, shares) in order.fills.iter().enumerate() {
-                        send_fill(gateway, order, n, *shares);
+                    for (n, fill) in order.fills.iter().enumerate() {
+                        send_fill(gateway, order, n, *fill);
                     }
                 }
                 gateway.send(&format!("55|1|{}|", request[2]));
@@ -230,7 +301,7 @@ fn send_open(gateway: &mut Gateway, order: &TrueOrder) {
     ));
 }
 
-fn send_fill(gateway: &mut Gateway, order: &TrueOrder, n: usize, shares: u32) {
+fn send_fill(gateway: &mut Gateway, order: &TrueOrder, n: usize, fill: Fill) {
     let TrueOrder {
         perm,
         client,
@@ -241,8 +312,9 @@ fn send_fill(gateway: &mut Gateway, order: &TrueOrder, n: usize, shares: u32) {
         reference,
         ..
     } = order;
+    let (shares, revision) = (fill.reported, fill.revision);
     gateway.send(&format!(
-        "11|-1|{id}|1|{symbol}|{kind}||0.0|||ISLAND|USD|{symbol}|NMS|p{perm}f{n}.1.01|\
+        "11|-1|{id}|1|{symbol}|{kind}||0.0|||ISLAND|USD|{symbol}|NMS|p{perm}f{n}.1.{revision:02}|\
          20260102  12:04:56|{account}|ISLAND|BOT|{shares}|50.5|{perm}|{client}|0|{shares}|50.5|\
          {reference}||||2|"
     ));
@@ -264,21 +336,18 @@ fn send_record(gateway: &mut Gateway, order: &TrueOrder) {
     gateway.send(&fields.join("|"));
 }
 
-/// What a lookup can show of the orders, taken before it and after it.
+/// An order that the lookup is about, as it was before the lookup.
 struct Seen {
     perm: i32,
     was_visible: bool,
-    filled: u32,
 }
 
 fn check_lookup(
     world: &World,
     before: &[Seen],
-    moves: usize,
     found: &Result<Option<BrokerOrderStatus>, String>,
 ) -> Result<(), &'static str> {
     let now = |seen: &Seen| world.orders.iter().find(|o| o.perm == seen.perm).unwrap();
-    let is_quiet = world.moves == moves;
     match found {
         Ok(None) if before.iter().any(|seen| seen.was_visible) => {
             Err("an order that some list shows is found")
@@ -288,29 +357,42 @@ fn check_lookup(
             if before.iter().filter(|seen| seen.was_visible).count() > 1 {
                 return Err("one answer never describes two orders");
             }
+            let filled = found.filled_quantity;
+            let is_price_right = [0, 5_050].contains(&found.avg_fill_price_cents)
+                && (filled > 0 || found.avg_fill_price_cents == 0);
             let fits = |seen: &&Seen| {
-                let order = now(seen);
-                let filled = found.filled_quantity;
-                let is_fill_possible =
-                    (u64::from(seen.filled)..=u64::from(order.filled())).contains(&filled);
-                let is_state_possible = match found.status {
-                    OrderState::Filled => order.filled() == TOTAL,
-                    OrderState::Held => order.recent.contains(&Life::Held),
-                    OrderState::Submitted => order.recent.contains(&Life::Working) && filled == 0,
-                    OrderState::PartiallyFilled => {
-                        order.recent.contains(&Life::Working) && filled > 0
-                    }
-                    // Its size is not known without a record.
-                    OrderState::Cancelled => order.is_over() && filled == u64::from(order.filled()),
-                    OrderState::Rejected => {
-                        order.life == Life::Refused && filled == u64::from(order.filled())
-                    }
-                    OrderState::Pending => false,
+                let moments = &now(seen).recent;
+                // Until the correction arrives, IBKR shows the old number of a
+                // fill. The record of a finished order has the right one.
+                let is_uncorrected = |other: &Moment| {
+                    !other.is_recorded
+                        && other.reported != other.filled
+                        && filled == u64::from(other.reported)
                 };
-                let is_price_right = [0, 5_050].contains(&found.avg_fill_price_cents)
-                    && (filled > 0 || found.avg_fill_price_cents == 0);
-                is_fill_possible && is_state_possible && is_price_right
+                moments.iter().any(|moment| {
+                    let is_life_right = match found.status {
+                        OrderState::Filled => moment.life == Life::Filled,
+                        OrderState::Held => moment.life == Life::Held,
+                        OrderState::Submitted => moment.life == Life::Working && filled == 0,
+                        OrderState::PartiallyFilled => moment.life == Life::Working && filled > 0,
+                        // Its size is not known without a record.
+                        OrderState::Cancelled => {
+                            matches!(moment.life, Life::Filled | Life::Cancelled | Life::Refused)
+                        }
+                        OrderState::Rejected => moment.life == Life::Refused,
+                        OrderState::Pending => false,
+                    };
+                    // An open order has shares left.
+                    let is_size_right = !found.is_live() || filled < u64::from(TOTAL);
+                    is_life_right
+                        && is_size_right
+                        && (filled == u64::from(moment.filled)
+                            || moments.iter().any(is_uncorrected))
+                })
             };
+            if !is_price_right {
+                return Err("the answer has the price of the fills");
+            }
             if before.iter().filter(fits).count() == 0 {
                 return Err("the answer fits an order");
             }
@@ -320,7 +402,7 @@ fn check_lookup(
             // Before, now, or at any moment of the lookup.
             let is_visible = |seen: &&Seen| {
                 let order = now(seen);
-                let was_open = |life: &Life| matches!(life, Life::Held | Life::Working);
+                let was_open = |m: &Moment| matches!(m.life, Life::Held | Life::Working);
                 seen.was_visible || order.is_visible() || order.recent.iter().any(was_open)
             };
             if before.iter().filter(is_visible).count() < 2 {
@@ -328,20 +410,29 @@ fn check_lookup(
             }
             Ok(())
         }
-        Err(error) if error.contains("no settled record") && !is_quiet => Ok(()),
+        Err(error)
+            if error.contains("no settled record")
+                && before.iter().any(|seen| now(seen).is_unsettled()) =>
+        {
+            Ok(())
+        }
         Err(_) => Err("a lookup of a quiet order has an answer, and no other error exists"),
     }
 }
 
 fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
-    let (reference, before, moves) = {
+    let (reference, before) = {
         let mut world = shared.lock().unwrap();
         world.tell("lookup");
         world.is_first_request = true;
-        let reference = REFERENCES[world.tape.below(2)];
+        world.moves = 0;
+        let reference = match world.tape.one_in(4) {
+            true => REFERENCES[world.tape.below(2)],
+            false => world.orders[0].reference,
+        };
         let wanted = |o: &&TrueOrder| o.is_ours() && o.symbol == "AAPL" && o.reference == reference;
         for order in &mut world.orders {
-            order.recent = vec![order.life];
+            order.recent = vec![order.moment()];
         }
         let before: Vec<Seen> = world
             .orders
@@ -350,10 +441,9 @@ fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
             .map(|o| Seen {
                 perm: o.perm,
                 was_visible: o.is_visible(),
-                filled: o.filled(),
             })
             .collect();
-        (reference, before, world.moves)
+        (reference, before)
     };
     let found = client
         .find_order(&aapl(), reference)
@@ -361,7 +451,7 @@ fn play(client: &IbkrClient, shared: &Mutex<World>) -> Result<(), String> {
     let mut world = shared.lock().unwrap();
     let text = format!("{reference}: {found:?}");
     world.tell(&text);
-    let rule = check_lookup(&world, &before, moves, &found);
+    let rule = check_lookup(&world, &before, &found);
     let story = world.story.clone();
     drop(world);
     rule.map_err(|rule| format!("{rule}\n{story}"))?;
@@ -432,7 +522,7 @@ fn play_as(worker: u8) {
     });
     let client = client.restricted_to("DU1");
     let next_id = AtomicI32::new(1_000);
-    play_all(worker, 4, 120, |tape| {
+    play_all(worker, 4, 250, |tape| {
         let first_id = next_id.fetch_add(10, Ordering::Relaxed);
         *shared.lock().unwrap() = World::new(std::mem::take(tape), first_id);
         play(&client, &shared)

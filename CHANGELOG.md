@@ -28,7 +28,9 @@ Known limits: two runs for one account from two different directories do not see
 other, so always start the rebalancer in the same directory. A fraction of a share is not
 in the plan. `recover` and `run` wait three seconds for an order that an earlier program
 sent last, and so does `kill` with the `guaranteed_kill_switch` feature. They do not see
-it when it reaches the broker later. The websocket client for Binance is a building
+it when it reaches the broker later. With `restricted_to`, `cancel_order` of the IBKR
+client cannot cancel an order that this connection did not send or list while IBKR does
+not answer the request for the open orders. The websocket client for Binance is a building
 block, not a complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
@@ -84,14 +86,15 @@ prices with two decimals.
   arrived, filled or ended during the lookup got a wrong or an old answer. The lookup now
   reads the open orders before and after the other lists, and reads all again when the
   order moved. When not every execution is known, the average price is 0, not that of a part.
-  An open order whose price IBKR corrected gets the corrected price.
+  An open order whose price IBKR corrected gets the corrected price. An order that IBKR
+  lists as open is never called filled because of its executions alone.
 - A fill that came after a first refusal did not overrule it. The adapter then reported a
   partly filled order as ended while the rest was live.
 - Late, repeated or lost messages of IBKR gave wrong results in rare cases: a corrected fill
   was counted twice or not at all, an order was called filled while a correction was on its
   way, or a refused order lost its fills or their commission. The adapter now waits up to two
   seconds longer when the messages do not agree, and returns `OrderUnconfirmed` when they
-  still disagree.
+  still disagree about the shares or the average price.
 - An order that IBKR refused at first and then held as inactive was called refused. It is now
   cancelled, and the end is reported when IBKR confirms it.
 - An order that IBKR holds as inactive looked refused, although it can still fill. It now
@@ -230,6 +233,7 @@ prices with two decimals.
 - Trades that close a position had a limit price on the wrong side of the middle price,
   and a limit of 0 when no price was known.
 - `recover` and `kill` read prices in the audit log as cents. They are dollars.
+- An average price that the broker did not tell was 0 in the audit log. It is now `null`.
 - `constraints.min_trade_usd` in `target.json` had no effect, and `constraints` accepted
   values without a sense, such as a negative leverage.
 - An event that was logged after a line cut off by a crash became part of that line.

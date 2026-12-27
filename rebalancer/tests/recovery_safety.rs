@@ -784,7 +784,7 @@ fn reconciling_an_account_leaves_the_records_of_the_others_alone() {
     let mut ended = row(OrderState::Cancelled);
     (ended.filled_quantity, ended.remaining_quantity) = (20, 30);
     ended.avg_fill_price_cents = 9_007_199_254_740_993;
-    broker.set_open_order_statuses(vec![ended]);
+    broker.set_open_order_statuses(vec![ended.clone()]);
     nanobook_rebalancer::recovery::reconcile_incomplete_intents(
         &broker,
         &state,
@@ -805,6 +805,20 @@ fn reconciling_an_account_leaves_the_records_of_the_others_alone() {
     );
     // This price does not fit in an `f64`.
     assert_eq!(events[6].data["avg_price_cents"], 9_007_199_254_740_993_i64);
+
+    // The broker tells the shares, but not the price of all of them.
+    ended.avg_fill_price_cents = 0;
+    broker.set_open_order_statuses(vec![ended]);
+    nanobook_rebalancer::recovery::reconcile_incomplete_intents(
+        &broker,
+        &state,
+        &config.audit_path(),
+    )
+    .unwrap();
+    let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+    let last = &events.last().unwrap().data;
+    assert_eq!(last["filled"], 20);
+    assert!(last["avg_price"].is_null() && last["avg_price_cents"].is_null());
 }
 
 /// An order is compared with the position from before it was sent, never with

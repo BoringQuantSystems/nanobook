@@ -37,6 +37,8 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 /// Share quantities closer than this are equal.
 const QTY_EPS: f64 = 1e-6;
+/// The error of an average that was computed in another order.
+const PRICE_EPS: f64 = 1e-6;
 
 /// One broker report about one order.
 #[derive(Debug, Clone, PartialEq)]
@@ -125,6 +127,11 @@ pub(super) struct OrderTracker {
     /// The shares and the average price of the highest status that was too low.
     /// It counts once a correction explains it.
     doubted: Option<(f64, f64)>,
+    /// The shares in the last status, final or not.
+    last_status: f64,
+    /// A status named fewer shares than the executions. It is old, or a
+    /// correction is on its way. Only the final status tells.
+    is_denied: bool,
     /// `status_filled` is a status plus a later correction. No status named it.
     is_status_estimated: bool,
     /// The broker held the order as `Inactive` before it refused it.
@@ -183,6 +190,8 @@ impl OrderTracker {
             is_status_doubtful: false,
             unexplained_drop: 0.0,
             doubted: None,
+            last_status: 0.0,
+            is_denied: false,
             is_status_estimated: false,
             was_held: false,
             final_figures: None,
@@ -218,6 +227,10 @@ impl OrderTracker {
                 {
                     rejection.has_status = true;
                 }
+                if filled.is_finite() {
+                    self.last_status = *filled;
+                    self.is_denied |= self.executed() > filled + QTY_EPS;
+                }
                 if is_final && filled.is_finite() {
                     let is_repeat = !self.is_corrected
                         && self.final_figures.is_some_and(|(known, _)| known > *filled);
@@ -252,7 +265,8 @@ impl OrderTracker {
                     .is_none_or(|known| revision >= split_execution_id(&known.id).1);
                 if newer && shares.is_finite() && price.is_finite() {
                     self.overrule_refusal();
-                    let gap = self.status_filled - self.executed();
+                    let executed = self.executed();
+                    let gap = self.status_filled - executed;
                     let earlier = self.fills.insert(
                         base.to_string(),
                         Fill {
@@ -286,6 +300,9 @@ impl OrderTracker {
                         }
                         self.trust_an_explained_status();
                     }
+                    // A status that waits for a fill names the sum with it.
+                    let is_passed = executed + QTY_EPS < self.last_status;
+                    self.is_denied |= is_passed && self.executed() > self.last_status + QTY_EPS;
                 }
             }
             OrderEvent::Commission {
@@ -451,11 +468,13 @@ impl OrderTracker {
     }
 
     /// True when the final status names another average price than the
-    /// executions: the correction of a price is on its way. IBKR can round the
-    /// average to a cent.
+    /// executions: the correction of a price is on its way, or the status is
+    /// older than one. IBKR can round the average to a cent.
     fn price_differs_from_the_end(&self) -> bool {
         self.final_figures.is_some_and(|(_, price)| {
-            price > 0.0 && !self.fills.is_empty() && (price - self.avg_price()).abs() > 0.005
+            price > 0.0
+                && !self.fills.is_empty()
+                && (price - self.avg_price()).abs() > 0.005 + PRICE_EPS
         })
     }
 
@@ -512,6 +531,8 @@ impl OrderTracker {
         status_is_above_a_correction
             || differs_from_the_end
             || is_too_much
+            // The final status decides about the older ones.
+            || self.final_figures.is_none() && self.is_denied
             || self.unexplained_drop > QTY_EPS
             || self.misses_a_correction()
     }
@@ -670,12 +691,16 @@ fn settle(
 ) -> Result<(), BrokerError> {
     let first = wire.elapsed();
     let mut start = first;
-    let end_of = |tracker: &OrderTracker| (tracker.end(), tracker.is_contradictory());
+    let end_of = |tracker: &OrderTracker| {
+        let has_final_status = tracker.final_figures.is_some();
+        (tracker.end(), tracker.is_contradictory(), has_final_status)
+    };
     let mut last_end = end_of(tracker);
     loop {
         // The wait starts again when an order fills or ends after an early
-        // refusal, or when a correction takes shares away from a full fill. The
-        // late reports of the real end are still to come.
+        // refusal, when a correction takes shares away from a full fill, or when
+        // the final status comes. The late reports of the real end are still to
+        // come.
         let end = end_of(tracker);
         if end != last_end {
             last_end = end;
@@ -743,8 +768,19 @@ fn finish(
             filled_quantity: filled.round() as u64,
             reason: format!(
                 "the reports disagree: the last status names {} shares, the executions {}",
-                tracker.named().0,
+                tracker.last_status,
                 tracker.executed()
+            ),
+        });
+    }
+    if tracker.price_differs_from_the_end() {
+        return Err(BrokerError::OrderUnconfirmed {
+            order_id: u64::try_from(order_id).ok(),
+            filled_quantity: filled.round() as u64,
+            reason: format!(
+                "the reports disagree: the last status names the average price {}, the executions {}",
+                tracker.named().1,
+                tracker.avg_price()
             ),
         });
     }
@@ -943,6 +979,92 @@ mod tests {
         let report = s.run(100.0, 30_000).unwrap();
         assert_eq!(report.outcome, OrderOutcome::Filled);
         assert!((report.commission - 1.0).abs() < 1e-9, "{report:?}");
+    }
+
+    /// Before the correction of `a`, two executions make a full fill. The wait
+    /// for the last execution starts at the final status.
+    #[test]
+    fn the_wait_starts_again_at_the_final_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 23.0, 10.0)),
+            (100, status("Submitted", 23.0, 10.0)),
+            (200, status("Submitted", 18.0, 10.0)),
+            (400, exec("b.1.01", 77.0, 10.0)),
+            (1_300, status("Filled", 100.0, 10.0)),
+            (1_400, exec("a.1.02", 18.0, 10.0)),
+            (2_800, exec("c.1.01", 5.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(
+            (report.outcome, report.filled),
+            (OrderOutcome::Filled, 100.0)
+        );
+    }
+
+    /// IBKR does not send a status for every fill. But a status with fewer
+    /// shares, after the executions, can mean that a correction is missing.
+    #[test]
+    fn a_full_fill_by_executions_needs_no_status_but_no_status_may_deny_it() {
+        let play = |events: Vec<(u64, Poll)>| {
+            let mut all = vec![
+                (50, status("Submitted", 0.0, 0.0)),
+                (100, exec("a.1.01", 99.0, 10.0)),
+                (100, fee("a.1.01", 0.9)),
+                (250, exec("b.1.01", 1.0, 10.0)),
+                (250, fee("b.1.01", 0.1)),
+            ];
+            all.extend(events);
+            script(all).run(100.0, 30_000)
+        };
+        assert_eq!(play(vec![]).unwrap().outcome, OrderOutcome::Filled);
+        let error = play(vec![(300, status("Submitted", 80.0, 10.0))]).unwrap_err();
+        assert!(
+            matches!(&error, BrokerError::OrderUnconfirmed { reason, .. }
+                if reason.contains("names 80 shares, the executions 100")),
+            "{error:?}"
+        );
+        // The status waits for a fill of 64, and one of 95 comes.
+        let mut s = script(vec![
+            (100, exec("a.1.01", 5.0, 10.0)),
+            (200, status("Submitted", 69.0, 10.0)),
+            (300, exec("b.1.01", 95.0, 10.0)),
+        ]);
+        assert!(s.run(100.0, 30_000).is_err());
+        // An old status, and then the final one.
+        let late = play(vec![
+            (300, status("Submitted", 99.0, 10.0)),
+            (400, status("Filled", 100.0, 10.0)),
+        ]);
+        assert_eq!(late.unwrap().outcome, OrderOutcome::Filled);
+    }
+
+    /// The correction of the price never comes. Which price is the old one?
+    #[test]
+    fn a_final_status_with_another_price_is_unconfirmed() {
+        for (shares, last) in [(40.0, "Cancelled"), (100.0, "Filled")] {
+            let play = |price: f64, more: Option<(u64, Poll)>| {
+                let mut events = vec![
+                    (100, exec("a.1.01", shares, 10.0)),
+                    (100, fee("a.1.01", 0.4)),
+                    (200, status(last, shares, price)),
+                ];
+                events.extend(more);
+                script(events).run(100.0, 30_000)
+            };
+            let error = play(11.0, None).unwrap_err();
+            assert!(
+                matches!(&error, BrokerError::OrderUnconfirmed { filled_quantity, reason, .. }
+                    if *filled_quantity == shares as u64 && reason.contains("price 11")),
+                "{error:?}"
+            );
+            // The connection breaks before the correction.
+            let lost = play(11.0, Some((300, Poll::Lost("closed".into()))));
+            assert!(matches!(lost, Err(BrokerError::OrderUnconfirmed { .. })));
+            // The correction comes, or the status is only rounded.
+            let corrected = play(11.0, Some((900, exec("a.1.02", shares, 11.0))));
+            assert_eq!(corrected.unwrap().avg_price, 11.0);
+            assert_eq!(play(10.005, None).unwrap().avg_price, 10.0);
+        }
     }
 
     #[test]

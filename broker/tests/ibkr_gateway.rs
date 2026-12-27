@@ -1223,6 +1223,47 @@ fn find_moving(
     client.find_order(&aapl(), "moving")
 }
 
+/// IBKR has corrected the fill of 60 to 50, but the report of it comes later.
+/// Until then, the executions seem to fill the whole order.
+#[test]
+fn a_lookup_waits_for_a_correction_that_the_order_shows_already() {
+    let uncorrected = |gw: &mut Gateway, _: usize| {
+        gw.execution(CLIENT_ID, 71, "f1.01.01", 60, "moving");
+        gw.execution(CLIENT_ID, 71, "f2.01.01", 40, "moving");
+    };
+    let corrected = |gw: &mut Gateway, round: usize| {
+        gw.execution(CLIENT_ID, 71, "f1.01.01", 60, "moving");
+        gw.execution(CLIENT_ID, 71, "f2.01.01", 40, "moving");
+        if round > 0 {
+            gw.execution(CLIENT_ID, 71, "f1.01.02", 50, "moving");
+        }
+    };
+    let open = |gw: &mut Gateway, _: usize| {
+        gw.open_order(CLIENT_ID, 71, "DU1", "moving", "Submitted");
+        gw.status(71, "Submitted", 90, 10);
+    };
+    let ended = |gw: &mut Gateway, _: usize| gw.completed_order(71, "moving", "Cancelled", 90);
+
+    let found = find_moving(open, corrected, |_, _| {}).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::PartiallyFilled);
+    assert_eq!((found.filled_quantity, found.remaining_quantity), (90, 10));
+    let found = find_moving(|_, _| {}, corrected, ended).unwrap().unwrap();
+    assert_eq!(found.status, OrderState::Cancelled);
+    assert_eq!((found.filled_quantity, found.remaining_quantity), (90, 10));
+
+    // The correction does not come, so nobody knows the state.
+    for (open, ended) in [
+        (
+            open as fn(&mut Gateway, usize),
+            (|_, _| {}) as fn(&mut Gateway, usize),
+        ),
+        (|_, _| {}, ended),
+    ] {
+        let error = find_moving(open, uncorrected, ended).unwrap_err();
+        assert!(error.to_string().contains("no settled record"), "{error}");
+    }
+}
+
 /// One read each of the open orders, the executions and the completed orders
 /// can miss an order that moves from one to the other.
 #[test]

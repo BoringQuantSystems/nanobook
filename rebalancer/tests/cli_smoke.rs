@@ -1,6 +1,6 @@
 //! G29 CLI entry and S2 exit codes.
 
-#[path = "../../broker/src/test_port.rs"]
+#[path = "../src/test_port.rs"]
 mod test_port;
 
 use std::process::Command;

@@ -587,6 +587,8 @@ fn reconcile_with(
             )?;
         }
         if !status.is_live() {
+            // 0 means that the broker does not tell the price of all the shares.
+            let cents = Some(status.avg_fill_price_cents).filter(|cents| *cents != 0);
             append(
                 Checkpoint::OrderFilled,
                 serde_json::json!({
@@ -594,9 +596,9 @@ fn reconcile_with(
                     "client_order_id": id,
                     "ibkr_id": status.id.0,
                     "filled": status.filled_quantity,
-                    "avg_price": status.avg_fill_price_cents as f64 / 100.0,
+                    "avg_price": cents.map(|cents| cents as f64 / 100.0),
                     // The dollars above are rounded when they are very large.
-                    "avg_price_cents": status.avg_fill_price_cents,
+                    "avg_price_cents": cents,
                     "status": format!("{:?}", status.status),
                     "reconciled": true,
                 }),

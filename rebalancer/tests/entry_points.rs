@@ -1,6 +1,6 @@
 //! G12: run, positions, status and reconcile against a closed port.
 
-#[path = "../../broker/src/test_port.rs"]
+#[path = "../src/test_port.rs"]
 mod test_port;
 
 use std::sync::mpsc;
