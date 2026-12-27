@@ -113,7 +113,7 @@ struct World {
     orders: Vec<TrueOrder>,
     /// Shares by account and symbol.
     positions: BTreeMap<(&'static str, &'static str), i64>,
-    /// What each read of the positions in this step showed.
+    /// What each read of the positions showed since the log was last compared.
     shown: Vec<BTreeMap<(&'static str, &'static str), i64>>,
     next_ids: BTreeMap<i32, i32>,
     log: PathBuf,
@@ -617,7 +617,6 @@ audit_file = "audit.jsonl"
             let mut world = self.world.borrow_mut();
             world.is_mortal = true;
             world.died_at = None;
-            world.shown.clear();
         }
         let result = catch_unwind(AssertUnwindSafe(|| action(link)));
         let mut world = self.world.borrow_mut();
@@ -861,6 +860,7 @@ audit_file = "audit.jsonl"
         };
         let mut accounts = EventAccounts::default();
         let checked = std::mem::replace(&mut world.checked, events.len());
+        let shown = std::mem::take(&mut world.shown);
         for (index, event) in events.into_iter().enumerate() {
             let owner = accounts.owner_of(&event.event, &event.data);
             if index < checked {
@@ -889,7 +889,7 @@ audit_file = "audit.jsonl"
                 let filled = meant
                     .find(|order| {
                         let place = (order.account, order.symbol);
-                        let was_hidden = world.shown.iter().any(|positions| {
+                        let was_hidden = shown.iter().any(|positions| {
                             positions.get(&place).copied().unwrap_or(0) == order.held_before
                         });
                         order.filled > 0 && (order.is_of_today || !was_hidden)

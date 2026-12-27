@@ -233,7 +233,7 @@ prices with two decimals.
 - Trades that close a position had a limit price on the wrong side of the middle price,
   and a limit of 0 when no price was known.
 - `recover` and `kill` read prices in the audit log as cents. They are dollars.
-- An average price that the broker did not tell was 0 in the audit log. It is now `null`.
+- The audit log had an average price of 0 when the broker provided none. It is now `null`.
 - `constraints.min_trade_usd` in `target.json` had no effect, and `constraints` accepted
   values without a sense, such as a negative leverage.
 - An event that was logged after a line cut off by a crash became part of that line.

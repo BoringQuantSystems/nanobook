@@ -587,7 +587,7 @@ fn reconcile_with(
             )?;
         }
         if !status.is_live() {
-            // 0 means that the broker does not tell the price of all the shares.
+            // 0 means that the broker provided no average price for all the shares.
             let cents = Some(status.avg_fill_price_cents).filter(|cents| *cents != 0);
             append(
                 Checkpoint::OrderFilled,

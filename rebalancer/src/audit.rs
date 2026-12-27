@@ -1550,12 +1550,12 @@ pub fn log_cancel_result_checkpoint(
     )
 }
 
-/// A price of 0 means that the broker did not tell it.
+/// A price of 0 means that the broker provided no average price.
 fn known_price(price: f64) -> Option<f64> {
     Some(price).filter(|price| *price != 0.0)
 }
 
-/// Convenience: log order fill. A price that the broker did not tell is `null`.
+/// Convenience: log order fill. The price is `null` when the broker provided none.
 pub fn log_order_filled(
     audit: &mut AuditLog,
     result: &nanobook_broker::ibkr::orders::OrderResult,
@@ -1573,8 +1573,8 @@ pub fn log_order_filled(
     )
 }
 
-/// Convenience: log order fill as a checkpoint. A price that the broker did not
-/// tell is `null`.
+/// Convenience: log order fill as a checkpoint. The price is `null` when the broker
+/// provided none.
 pub fn log_order_filled_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
