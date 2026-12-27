@@ -152,7 +152,8 @@ prices with two decimals.
 - `kill` could signal a process that has nothing to do with the rebalancer when the PID
   file was old, and reported success when the broker could not be read. With
   `guaranteed_kill_switch`, it now always checks the broker, also after a clean exit and
-  without a runner. A runner that hangs is stopped by force first.
+  without a runner. A runner that hangs is stopped by force first. On Linux, the signal
+  goes to that process only, also when its process number was given to another program.
 - `recover` matched an order at the broker by its quantity. It now uses the client order
   id. It reports an error when the broker does not answer or the position changed.
   An order of an earlier run without a known end stays in view until a later run of the
@@ -167,15 +168,18 @@ prices with two decimals.
   window for the second account. Every record in the log now names its account, and each
   account counts only its own orders and windows.
 - `recover` could compare an order with the position from before an earlier order that was
-  already settled. It also used one answer of the broker for two orders with the same id.
-  That is now a manual review.
+  already settled. It also used one answer of the broker for two orders with the same id,
+  also when they came from different runs. That is now a manual review.
+- `recover` could write down an end for an order that IBKR still held as inactive, when the
+  order came from another client id. It now looks at all open orders of the account.
 - `recover` ignored an order that it could not read in the log, an order that the log did
   not announce, and a cancel request without an answer when a later one had its answer.
   Each of them now needs a manual review. A position that only the broker has is reported.
 - The second phase of `kill` trusted one empty list of open orders. The last order of a
   stopped run could still arrive after it. `kill` now looks again after three seconds.
 - `kill` waited for the rebalancer to end, but another one could start before the kill was
-  done. `kill` now keeps the lock, and fails when another rebalancer has it.
+  done. `kill` now keeps the lock. When another rebalancer was faster, `kill` stops that one
+  too, and only then looks for open orders.
 - The record of an order now reaches the disk before the order goes out, also in a build
   without `write_ahead_logging`.
 - `run` did not write `rebalancer.pid`, so `kill` found nothing. Two runs could also start
@@ -187,7 +191,9 @@ prices with two decimals.
   values without a sense, such as a negative leverage.
 - An event that was logged after a line cut off by a crash became part of that line.
 - The id of a cron window could change with the Rust version, so a window could run twice.
-  It now has a fixed definition. Windows that 0.10.2 completed are still recognised.
+  It now has a fixed definition. Windows that 0.10.2 completed are still recognised, and
+  0.10.2 recognises the windows that this version completed. For that, the log gets one
+  `cron_completed` record for each of the two ids.
 
 #### Fixed: risk
 
@@ -197,6 +203,8 @@ prices with two decimals.
 
 - you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
   new last argument `stop`;
+- you implement `Broker` and use `recover`: `all_open_orders` is new. Without it, a refused
+  order needs a manual review;
 - you match on `BrokerError`: `OrderRejected`, `OrderUnconfirmed` and `Stopped` are new. The
   rebalancer has the new `Error::OrderUnconfirmed`;
 - you call `BinanceClient::new`: it returns a `Result`. You build an `OrderResponse` of

@@ -627,6 +627,22 @@ fn a_window_that_an_older_version_completed_does_not_run_again() {
     assert!(sim.sent().is_empty());
 }
 
+/// After a return to an older version, the window must not run again either.
+/// That version looks for `cron_completed` with its own window id.
+#[test]
+fn an_older_version_finds_the_window_that_this_version_completed() {
+    let mut run = Run::new();
+    run.opts.cron_mode = true;
+    run.go(&Sim::new(), &target(BUY_A)).unwrap();
+
+    let spec = TargetSpec::from_json(&target(BUY_A)).unwrap();
+    let mut log = AuditLog::open_in(&run.config().audit_path(), run.dir.path()).unwrap();
+    for id in [spec.legacy_window_id(), spec.window_id()] {
+        let done = log.check_window_already_complete(&id).unwrap();
+        assert!(done.is_some(), "{id}");
+    }
+}
+
 /// Two accounts can follow one target and share one audit log.
 #[test]
 fn a_window_that_another_account_completed_still_runs() {
@@ -647,6 +663,10 @@ fn a_window_that_another_account_completed_still_runs() {
         matches!(again, Err(Error::IdempotencyRejection { .. })),
         "{again:?}"
     );
+    let events = parse_audit_events(&run.config().audit_path()).unwrap();
+    let refusal = events.last().unwrap();
+    assert_eq!(refusal.event, "idempotency_rejection");
+    assert_eq!(refusal.data["account"], run.config().account.id.as_str());
 }
 
 /// The request can come after the loop looked and before the order goes out.

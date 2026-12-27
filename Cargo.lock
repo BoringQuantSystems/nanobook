@@ -1247,6 +1247,7 @@ dependencies = [
  "nanobook-risk",
  "nix",
  "rustc-hash",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

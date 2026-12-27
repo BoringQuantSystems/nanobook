@@ -294,6 +294,10 @@ impl Broker for MockBroker {
             .collect())
     }
 
+    fn all_open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        self.open_orders()
+    }
+
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
         if !self.connected {
             return Err(BrokerError::NotConnected);

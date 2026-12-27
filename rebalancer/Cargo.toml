@@ -41,6 +41,9 @@ nix = { version = "0.32", features = ["signal", "user"] }
 signal-hook = "0.4"
 fs2 = "0.4"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [features]
 default = []
 write_ahead_logging = []

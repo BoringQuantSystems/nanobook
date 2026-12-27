@@ -16,6 +16,7 @@ pub mod execution;
 pub mod kill;
 pub mod observability;
 pub mod pid_file;
+mod process;
 pub mod reconcile;
 pub mod recovery;
 pub mod risk;

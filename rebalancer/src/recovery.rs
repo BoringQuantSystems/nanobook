@@ -499,12 +499,13 @@ fn reconcile_orders(
     };
 
     let total = incomplete.len();
+    let reused_ids = ids_of_several_runs(audit_log_path, account)?;
     let mut unclear = Vec::new();
     for order in incomplete {
         let symbol = order.symbol.as_str();
         let id = order.client_order_id.as_deref().unwrap_or_default();
         let same_id = |other: &&RecoveredOrder| other.client_order_id.as_deref() == Some(id);
-        if recovered_state.orders.iter().filter(same_id).count() > 1 {
+        if reused_ids.contains(id) || recovered_state.orders.iter().filter(same_id).count() > 1 {
             unclear.push(format!(
                 "{symbol}: two orders have the id {id}, so an answer of the broker can mean either"
             ));
@@ -563,10 +564,14 @@ fn reconcile_orders(
             status.status
         );
         // IBKR reports a refused order and an order that it holds as inactive in
-        // the same way. The second one is in the list of open orders.
+        // the same way. The second one is in the list of open orders. The order
+        // can come from another API client, and order ids repeat between clients.
         let ended = if status.status == OrderState::Rejected {
-            match retry_query(&mut std::thread::sleep, || broker.open_orders()) {
-                Ok(open) => open.iter().all(|other| other.id != status.id),
+            match retry_query(&mut std::thread::sleep, || broker.all_open_orders()) {
+                Ok(open) => !open.iter().any(|other| {
+                    other.symbol == Some(order.symbol)
+                        && other.client_order_id.as_deref() == Some(id)
+                }),
                 Err(error) => {
                     unclear.push(format!("{symbol}: {error}"));
                     continue;
@@ -616,6 +621,38 @@ fn reconcile_orders(
             unclear.join("; ")
         )))
     }
+}
+
+/// The client order ids that more than one run of the account announced.
+///
+/// Two runs for one target use the same ids. The recovered state shows only the
+/// orders that still matter, but the broker also knows those that are over.
+#[cfg(feature = "write_ahead_logging")]
+fn ids_of_several_runs(
+    audit_log_path: &std::path::Path,
+    account: Option<&str>,
+) -> Result<std::collections::HashSet<String>> {
+    let mut accounts = crate::audit::EventAccounts::default();
+    let mut run = 0_usize;
+    let mut first_runs = std::collections::HashMap::<String, usize>::new();
+    let mut reused = std::collections::HashSet::new();
+    for event in crate::audit::parse_audit_events(audit_log_path)? {
+        let owner = accounts.owner_of(&event.event, &event.data);
+        if !crate::audit::same_account(owner.as_deref(), account) {
+            continue;
+        }
+        let is_announcement = event.event == crate::audit::ORDER_SENDING_EVENT
+            || Checkpoint::from_event_name(&event.event) == Some(Checkpoint::OrderIntent);
+        if Checkpoint::from_event_name(&event.event) == Some(Checkpoint::RunStarted) {
+            run += 1;
+        } else if is_announcement && let Some(id) = event.data["client_order_id"].as_str() {
+            // One run can announce an order twice: before each attempt.
+            if *first_runs.entry(id.to_string()).or_insert(run) != run {
+                reused.insert(id.to_string());
+            }
+        }
+    }
+    Ok(reused)
 }
 
 #[cfg(feature = "write_ahead_logging")]

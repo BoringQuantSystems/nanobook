@@ -132,6 +132,23 @@ pub trait Broker {
     /// An error means that the open orders are unknown, never that there are none.
     fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError>;
 
+    /// Get every live order of the account, also those that this connection
+    /// cannot cancel: IBKR ties an order to the API client that sent it.
+    ///
+    /// An order in this list can still fill, also with the state `Rejected`:
+    /// IBKR reports an order that it holds as inactive in this way.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the list is not complete. The default
+    /// implementation always does, because
+    /// [`open_orders`](Self::open_orders) can be a part of the list only.
+    fn all_open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        Err(BrokerError::Other(
+            "this broker adapter cannot list the open orders of the whole account".into(),
+        ))
+    }
+
     /// Cancel an order. `Ok` means that the broker confirmed that the order is
     /// no longer live: it is cancelled, or it filled before the cancel.
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError>;

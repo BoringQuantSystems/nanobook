@@ -242,8 +242,9 @@ impl TargetSpec {
 
     /// The window id that versions before 0.11 wrote to the audit log.
     ///
-    /// Only for reading: a window that such a version completed must not run a
-    /// second time after an upgrade. New entries use [`Self::window_id`].
+    /// A window that such a version completed must not run a second time after an
+    /// upgrade, nor the other way round after a return to such a version. So a
+    /// completed window goes to the log under both ids.
     pub fn legacy_window_id(&self) -> String {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};

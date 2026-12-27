@@ -41,6 +41,7 @@ use crate::broker::may_still_fill;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::pid_file::{self, pid_file_exists, read_pid_file};
+use crate::process::Process;
 use nanobook_broker::Broker;
 #[cfg(feature = "guaranteed_kill_switch")]
 use nanobook_broker::ibkr::IbkrBroker;
@@ -50,7 +51,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tracing::info;
+use tracing::{info, warn};
 
 /// Represents a potentially dangling order.
 #[derive(Debug, Clone)]
@@ -445,6 +446,7 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<bool> {
 }
 
 /// What a wait for the runner found.
+#[derive(Debug)]
 enum RunnerExit {
     Alive,
     /// The lock is `None` when another rebalancer has it already.
@@ -473,23 +475,6 @@ fn wait_for_runner_exit(pid_path: &Path, pid: u32, timeout: Duration) -> Result<
     }
 }
 
-/// Wait for the end of the runner and keep its lock until the kill is done.
-/// `None` means that the runner is still alive after `timeout`.
-fn take_over_from_runner(
-    pid_path: &Path,
-    pid: u32,
-    timeout: Duration,
-) -> Result<Option<pid_file::RunLock>> {
-    match wait_for_runner_exit(pid_path, pid, timeout)? {
-        RunnerExit::Alive => Ok(None),
-        RunnerExit::Gone(Some(lock)) => Ok(Some(lock)),
-        RunnerExit::Gone(None) => Err(Error::Aborted(format!(
-            "Process {pid} ended, but another rebalancer started during the kill. \
-             The broker was not asked for open orders. Run the kill again"
-        ))),
-    }
-}
-
 /// Send SIGTERM to a process by PID.
 ///
 /// # Errors
@@ -500,77 +485,21 @@ fn take_over_from_runner(
 /// - Other system errors occur
 /// - The program runs on Windows, which has no SIGTERM
 pub fn send_sigterm(pid: u32) -> Result<()> {
-    info!("Sending SIGTERM to process {}", pid);
-
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{self, Signal};
-        use nix::unistd::Pid;
-
-        let nix_pid = Pid::from_raw(pid as i32);
-        signal::kill(nix_pid, Signal::SIGTERM).map_err(|e| match e {
-            nix::errno::Errno::ESRCH => Error::Aborted(format!("Process {} does not exist", pid)),
-            nix::errno::Errno::EPERM => Error::Aborted(format!(
-                "Permission denied to send signal to process {}",
-                pid
-            )),
-            _ => Error::Aborted(format!("Failed to send SIGTERM to process {}: {}", pid, e)),
-        })?;
-    }
-
-    #[cfg(windows)]
-    {
-        // On Windows there is no SIGTERM. A console event (or better,
-        // TerminateProcess) would be the route, but neither is implemented, so
-        // this arm reports the gap rather than pretending to kill anything.
-        //
-        // This block previously opened with a `use windows::Win32::...` import
-        // for symbols it never referenced, and the `windows` crate was never a
-        // dependency — so nanobook-rebalancer did not compile on Windows at
-        // all. CI only ever built the root crate, which is why that went
-        // unnoticed.
-
-        // Refuse loudly and tell the operator what to do by hand. Half of an
-        // emergency stop is worse than none: reporting success here would let
-        // the audit log claim a runner was stopped while it kept placing
-        // orders. See docs/operations/kill-switch.md.
-        return Err(Error::Aborted(format!(
-            "Kill switch is not supported on Windows: the rebalancer stops the \
-             runner with SIGTERM, which Windows has no equivalent for. Stop \
-             process {pid} manually (`taskkill /PID {pid} /F`) and then cancel \
-             any open orders in your broker's interface — this command has \
-             cancelled nothing."
-        )));
-    }
-
-    info!("Successfully sent SIGTERM to process {}", pid);
-    Ok(())
+    Process::open(pid)?.terminate()
 }
 
 #[cfg(feature = "guaranteed_kill_switch")]
 const FORCE_STOP_WAIT: Duration = Duration::from_secs(5);
 
-/// End a process that does not react to SIGTERM.
+/// End a runner that does not react to SIGTERM.
 #[cfg(feature = "guaranteed_kill_switch")]
-fn force_stop(pid: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use nix::sys::signal::{self, Signal};
-        use nix::unistd::Pid;
-
-        match signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL) {
-            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
-            Err(error) => Err(Error::Aborted(format!(
-                "Failed to force process {pid} to stop: {error}"
-            ))),
-        }
+fn force_stop(pid_path: &Path, runner: &Process) -> Result<()> {
+    // The runner can have ended a moment ago, and its id can belong to another
+    // program by now.
+    if !runner.is_pinned() && !is_runner(pid_path, runner.pid())? {
+        return Ok(());
     }
-    #[cfg(windows)]
-    {
-        Err(Error::Aborted(format!(
-            "Kill switch is not supported on Windows: stop process {pid} by hand"
-        )))
-    }
+    runner.kill()
 }
 
 /// Run the kill switch: stop the rebalancer, then look for orders that are left.
@@ -601,7 +530,7 @@ pub fn run_kill_with_timeout(config: &Config, cli_timeout_secs: Option<u64>) -> 
 /// The rebalancer that a kill command found.
 enum Runner {
     /// A live rebalancer holds the lock.
-    Alive(u32),
+    Alive(Process),
     /// No rebalancer runs. `reason` says how that was found. While `lock`
     /// exists, none can start.
     Gone {
@@ -616,20 +545,35 @@ enum Runner {
 /// The lock decides, not the PID: after a crash the system can give the PID in
 /// the file to another program, and that program must not be stopped.
 fn find_runner(pid_path: &Path) -> Result<Runner> {
-    if let Some(lock) = pid_file::lock_if_free(pid_path)? {
-        let reason = if !pid_file_exists(pid_path) {
-            format!("PID file not found at {}", pid_path.display())
-        } else {
-            match read_pid_file(pid_path) {
-                Ok(pid) => format!(
-                    "Process {pid} does not exist as a rebalancer: {} is stale",
-                    pid_path.display()
-                ),
-                Err(error) => error.to_string(),
-            }
-        };
-        return Ok(Runner::Gone { reason, lock });
+    /// A rebalancer that just took the lock writes its PID a moment later.
+    const NAME_WAIT: Duration = Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(lock) = pid_file::lock_if_free(pid_path)? {
+            let reason = if !pid_file_exists(pid_path) {
+                format!("PID file not found at {}", pid_path.display())
+            } else {
+                match read_pid_file(pid_path) {
+                    Ok(pid) => format!(
+                        "Process {pid} does not exist as a rebalancer: {} is stale",
+                        pid_path.display()
+                    ),
+                    Err(error) => error.to_string(),
+                }
+            };
+            return Ok(Runner::Gone { reason, lock });
+        }
+        match open_named_runner(pid_path) {
+            Ok(runner) => return Ok(Runner::Alive(runner)),
+            Err(error) if started.elapsed() >= NAME_WAIT => return Err(error),
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
     }
+}
+
+/// Open the process in the PID file, and make sure that it is the rebalancer
+/// that holds the lock.
+fn open_named_runner(pid_path: &Path) -> Result<Process> {
     if !pid_file_exists(pid_path) {
         return Err(Error::Aborted(format!(
             "PID file not found at {}, but a rebalancer holds the lock. \
@@ -637,7 +581,74 @@ fn find_runner(pid_path: &Path) -> Result<Runner> {
             pid_path.display()
         )));
     }
-    read_pid_file(pid_path).map(Runner::Alive)
+    let runner = Process::open(read_pid_file(pid_path)?)?;
+    // The process from the file can have ended before it was opened. The check
+    // comes after the opening, so it is about the process that was opened.
+    if is_runner(pid_path, runner.pid())? {
+        Ok(runner)
+    } else {
+        Err(Error::Aborted(format!(
+            "The rebalancer changed while its PID was read from {}. Try again",
+            pid_path.display()
+        )))
+    }
+}
+
+/// True while a rebalancer holds the lock and the PID file names `pid`.
+fn is_runner(pid_path: &Path, pid: u32) -> Result<bool> {
+    let is_locked = pid_file::lock_if_free(pid_path)?.is_none();
+    Ok(is_locked && read_pid_file(pid_path).is_ok_and(|named| named == pid))
+}
+
+/// No rebalancer runs, and none can start while this exists.
+struct AllStopped {
+    /// The rebalancer that was stopped last. `None`: none was running.
+    last: Option<u32>,
+    /// How the end was found.
+    reason: String,
+    #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
+    lock: pid_file::RunLock,
+}
+
+/// Stop the rebalancer of this directory with `stop`, which returns the lock
+/// that the runner held, or `None` when another rebalancer took it already.
+///
+/// A scheduler can start the next rebalancer at the moment the first one ends.
+/// It would trade on, so it is stopped too.
+fn stop_all_runners(
+    pid_path: &Path,
+    mut stop: impl FnMut(&Process) -> Result<Option<pid_file::RunLock>>,
+) -> Result<AllStopped> {
+    /// So many starts in a row are no coincidence.
+    const MAX_RUNNERS: usize = 5;
+    let mut last = None;
+    for _ in 0..MAX_RUNNERS {
+        let found = find_runner(pid_path).map_err(|error| match last {
+            None => error,
+            Some(pid) => Error::Aborted(format!(
+                "Process {pid} ended, but another rebalancer started during the kill and \
+                 could not be stopped: {error}. The broker was not asked for open orders. \
+                 Run the kill again"
+            )),
+        })?;
+        let runner = match found {
+            Runner::Alive(runner) => runner,
+            Runner::Gone { reason, lock } => return Ok(AllStopped { last, reason, lock }),
+        };
+        let pid = runner.pid();
+        info!("Found PID {pid} in {}", pid_path.display());
+        last = Some(pid);
+        if let Some(lock) = stop(&runner)? {
+            let reason = format!("Process {pid} has exited");
+            return Ok(AllStopped { last, reason, lock });
+        }
+        warn!("Process {pid} ended and another rebalancer started. Stopping that one too");
+    }
+    Err(Error::Aborted(format!(
+        "{MAX_RUNNERS} rebalancers were stopped and another one started each time. \
+         Stop the program that starts them, then run the kill again. \
+         The broker was not asked for open orders"
+    )))
 }
 
 #[cfg(feature = "guaranteed_kill_switch")]
@@ -645,36 +656,38 @@ fn run_two_phase_kill(config: &Config, timeout: Duration) -> Result<()> {
     let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
     let started = std::time::Instant::now();
     let mut audit = AuditLog::open(&config.audit_path())?;
+    audit.account = Some(config.account.id.clone());
     log_kill_requested(&mut audit, "two_phase", "command")?;
 
-    match find_runner(pid_path)? {
-        Runner::Alive(pid) => {
-            // No new rebalancer may start, or send orders, before phase 2 ends.
-            let stopped = stop_runner(
-                &mut audit,
-                pid,
-                timeout,
-                send_sigterm,
-                |pid, timeout| take_over_from_runner(pid_path, pid, timeout),
-                force_stop,
-            )?;
-            cancel_at_broker(&mut audit, Some(pid), stopped.forced, started, || {
-                cancel_with_ibkr(config)
-            })
-        }
-        // Without a runner, its orders can still be live at the broker.
-        Runner::Gone { reason, lock } => {
-            info!("{reason}. Checking the broker for open orders");
-            let result = cancel_at_broker(&mut audit, None, false, started, || {
-                cancel_with_ibkr(config)
-            });
-            drop(lock);
-            result.map_err(|error| match error {
-                Error::Aborted(message) => Error::Aborted(format!("{reason}. {message}")),
-                error => Error::Aborted(format!("{reason}. {error}")),
-            })
-        }
-    }
+    let mut forced = false;
+    // The lock stays held: no new rebalancer may start, or send orders, before
+    // phase 2 ends.
+    let AllStopped { last, reason, lock } = stop_all_runners(pid_path, |runner| {
+        let stopped = stop_runner(
+            &mut audit,
+            runner.pid(),
+            timeout,
+            |_| runner.terminate(),
+            |pid, timeout| match wait_for_runner_exit(pid_path, pid, timeout)? {
+                RunnerExit::Alive => Ok(None),
+                RunnerExit::Gone(lock) => Ok(Some(lock)),
+            },
+            |_| force_stop(pid_path, runner),
+        )?;
+        forced |= stopped.forced;
+        Ok(stopped.lock)
+    })?;
+    // Also without a runner, its orders can still be live at the broker.
+    info!("{reason}. Checking the broker for open orders");
+    let result = cancel_at_broker(&mut audit, last, forced, started, || {
+        cancel_with_ibkr(config)
+    });
+    drop(lock);
+    result.map_err(|error| match (last, error) {
+        (Some(_), error) => error,
+        (None, Error::Aborted(message)) => Error::Aborted(format!("{reason}. {message}")),
+        (None, error) => Error::Aborted(format!("{reason}. {error}")),
+    })
 }
 
 /// Cancel the open orders, wait, and look again.
@@ -733,7 +746,7 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
 #[derive(Debug)]
 struct Stopped<Lock> {
     /// Held until the kill is done, so that no other rebalancer starts.
-    _lock: Lock,
+    lock: Lock,
     /// True when SIGTERM was not enough.
     forced: bool,
 }
@@ -759,7 +772,7 @@ fn stop_runner<Lock>(
     if let Some(lock) = lock {
         log_kill_phase(audit, "kill_phase1_completed", pid)?;
         return Ok(Stopped {
-            _lock: lock,
+            lock,
             forced: false,
         });
     }
@@ -767,10 +780,7 @@ fn stop_runner<Lock>(
     log_kill_phase(audit, "kill_runner_forced", pid)?;
     force_stop_fn(pid)?;
     if let Some(lock) = wait_for_exit_fn(pid, FORCE_STOP_WAIT)? {
-        Ok(Stopped {
-            _lock: lock,
-            forced: true,
-        })
+        Ok(Stopped { lock, forced: true })
     } else {
         Err(Error::Aborted(format!(
             "Process {pid} is still alive after a forced stop. Its open orders were not \
@@ -850,33 +860,29 @@ fn run_graceful_kill(config: &Config, timeout: Duration) -> Result<()> {
     info!("Starting kill switch procedure");
     let started = std::time::Instant::now();
     let mut audit = AuditLog::open(&audit_path)?;
+    audit.account = Some(config.account.id.clone());
     log_kill_requested(&mut audit, "graceful", "command")?;
 
-    // Steps 1 and 2: Find the live rebalancer
-    let pid = match find_runner(pid_path)? {
-        Runner::Alive(pid) => pid,
-        Runner::Gone { reason, .. } => {
-            return Err(Error::Aborted(format!(
-                "{reason}. No rebalancer runs here, so nothing was stopped. \
-                 The broker was not asked for open orders"
-            )));
+    // Steps 1 to 4: Find the live rebalancer, send SIGTERM, wait for its exit
+    let stopped = stop_all_runners(pid_path, |runner| {
+        runner.terminate()?;
+        match wait_for_runner_exit(pid_path, runner.pid(), timeout)? {
+            RunnerExit::Gone(lock) => Ok(lock),
+            RunnerExit::Alive => Err(Error::Aborted(format!(
+                "Process {} did not exit within {} seconds timeout",
+                runner.pid(),
+                timeout.as_secs()
+            ))),
         }
-    };
-    info!("Found PID {} in {}", pid, pid_path.display());
-
-    // Step 3: Send SIGTERM to the process
-    send_sigterm(pid)?;
-
-    // Step 4: Wait for process to exit (with timeout)
-    info!("Waiting for process {} to exit...", pid);
-    let Some(_lock) = take_over_from_runner(pid_path, pid, timeout)? else {
+    })?;
+    if stopped.last.is_none() {
         return Err(Error::Aborted(format!(
-            "Process {} did not exit within {} seconds timeout",
-            pid,
-            timeout.as_secs()
+            "{}. No rebalancer runs here, so nothing was stopped. \
+             The broker was not asked for open orders",
+            stopped.reason
         )));
-    };
-    info!("Process {} has exited", pid);
+    }
+    info!("{}", stopped.reason);
 
     // Step 5: Verify no dangling orders
     info!("Verifying no dangling orders in audit log...");
@@ -1996,6 +2002,14 @@ timeout_secs = {timeout_secs}
             Error::Aborted(m) => assert!(m.contains("PID file not found")),
             other => panic!("expected Aborted, got {other:?}"),
         }
+        let events = crate::audit::parse_audit_events(&config.audit_path()).unwrap();
+        assert!(!events.is_empty());
+        assert!(
+            events
+                .iter()
+                .all(|event| event.data["account"] == config.account.id.as_str()),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -2206,13 +2220,13 @@ timeout_secs = {timeout_secs}
             .unwrap();
         let pid = child.id();
         let runner = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
-        let alive = take_over_from_runner(&pid_path, pid, Duration::ZERO).unwrap();
-        assert!(alive.is_none());
+        let look = || wait_for_runner_exit(&pid_path, pid, Duration::ZERO).unwrap();
+        assert!(matches!(look(), RunnerExit::Alive));
 
         drop(runner);
-        let lock = take_over_from_runner(&pid_path, pid, Duration::ZERO)
-            .unwrap()
-            .expect("the lock is free");
+        let RunnerExit::Gone(Some(lock)) = look() else {
+            panic!("the lock is free");
+        };
         assert!(pid_file::PidFileGuard::create(pid_path.clone()).is_err());
         drop(lock);
 
@@ -2220,7 +2234,90 @@ timeout_secs = {timeout_secs}
         let _successor = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
-        let error = take_over_from_runner(&pid_path, pid, Duration::ZERO).unwrap_err();
-        assert!(error.to_string().contains("another rebalancer"), "{error}");
+        assert!(matches!(look(), RunnerExit::Gone(None)));
+    }
+
+    /// The process id of a runner that ended can belong to another program.
+    #[test]
+    #[cfg(all(unix, feature = "guaranteed_kill_switch"))]
+    fn a_forced_stop_does_not_reach_a_process_that_is_no_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("rebalancer.pid");
+        let mut other = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let process = Process::unpinned(other.id()).unwrap();
+        let mut is_alive = || {
+            // A signal needs a moment to end the process.
+            thread::sleep(Duration::from_millis(300));
+            other.try_wait().unwrap().is_none()
+        };
+
+        // The runner ended and left its file.
+        std::fs::write(&pid_path, process.pid().to_string()).unwrap();
+        force_stop(&pid_path, &process).unwrap();
+        assert!(is_alive());
+        // The next runner holds the lock and names itself.
+        let runner = pid_file::PidFileGuard::create(pid_path.clone()).unwrap();
+        force_stop(&pid_path, &process).unwrap();
+        assert!(is_alive());
+
+        // This process is the runner.
+        std::fs::write(&pid_path, process.pid().to_string()).unwrap();
+        force_stop(&pid_path, &process).unwrap();
+        assert!(!other.wait().unwrap().success());
+        drop(runner);
+    }
+
+    /// A runner that a scheduler starts during the kill would trade on.
+    #[test]
+    #[cfg(unix)]
+    fn a_runner_that_starts_during_the_kill_is_stopped_too() {
+        let _lock = match process_state_lock().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = CwdGuard(std::env::current_dir().unwrap());
+        std::env::set_current_dir(dir.path()).unwrap();
+        let pid_path = Path::new(pid_file::DEFAULT_PID_FILE);
+
+        // `starts` more runners follow the first one.
+        let kill = |starts: usize| {
+            let mut child = spawn_runner();
+            let mut started = 0;
+            let mut stopped = Vec::new();
+            let result = stop_all_runners(pid_path, |runner| {
+                assert_eq!(runner.pid(), child.id());
+                runner.terminate()?;
+                child.wait().unwrap();
+                stopped.push(runner.pid());
+                if started < starts {
+                    started += 1;
+                    child = spawn_runner();
+                }
+                match wait_for_runner_exit(pid_path, runner.pid(), Duration::from_secs(5))? {
+                    RunnerExit::Alive => panic!("the runner has ended"),
+                    RunnerExit::Gone(lock) => Ok(lock),
+                }
+            });
+            let _ = child.kill();
+            let _ = child.wait();
+            (result, stopped)
+        };
+
+        let (result, stopped) = kill(2);
+        let result = result.unwrap();
+        assert_eq!(stopped.len(), 3);
+        assert_eq!(result.last, stopped.last().copied());
+        assert!(pid_file::PidFileGuard::create(pid_path.into()).is_err());
+        drop(result);
+
+        // Something starts them again and again: that is for the operator.
+        let (result, stopped) = kill(usize::MAX);
+        let error = result.err().expect("a runner is still alive");
+        assert!(error.to_string().contains("another one started"), "{error}");
+        assert_eq!(stopped.len(), 5);
     }
 }

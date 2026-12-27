@@ -956,6 +956,7 @@ impl Broker for BinanceBroker {
             Some(cid) => cid.as_str().to_string(),
             None => self.generate_client_order_id(0),
         };
+        let sent_at = client::current_timestamp_ms()?;
         // Take the id before the send, so that two threads cannot both send it.
         if self.check_duplicate_client_order_id(&client_order_id)
             || !self.sent_ids().insert(client_order_id.clone())
@@ -963,7 +964,6 @@ impl Broker for BinanceBroker {
             return Err(BrokerError::DuplicateOrder { client_order_id });
         }
 
-        let sent_at = client::current_timestamp_ms()?;
         let sent = client.submit_order(
             &binance_sym,
             side,
@@ -982,14 +982,14 @@ impl Broker for BinanceBroker {
         }
         let resp = match sent {
             // Ask for the order. "Not found" is no proof: it can still arrive.
-            // Binance accepts an id again after its order ended, so an older
-            // order is no proof either. Its clock is at most one second behind
-            // ours: it refuses a request from further in the future.
+            // Binance accepts an id again after its order ended, so an order
+            // from before the send is no proof either. When our clock is ahead
+            // of the exchange, our own order can look older and stays
+            // unconfirmed. When it is behind, an order of another program from
+            // that short time is not told apart.
             Err(BrokerError::OrderUnconfirmed { reason, .. }) => {
                 match client.order_by_client_id(&binance_sym, &client_order_id) {
-                    Ok(Some(found)) if found.time.is_some_and(|time| time + 1_000 >= sent_at) => {
-                        found
-                    }
+                    Ok(Some(found)) if found.time.is_some_and(|time| time >= sent_at) => found,
                     Ok(_) | Err(_) => {
                         return Err(BrokerError::OrderUnconfirmed {
                             order_id: None,
@@ -1044,6 +1044,11 @@ impl Broker for BinanceBroker {
                 })
             })
             .collect()
+    }
+
+    /// Binance lists the orders of the account, whoever sent them.
+    fn all_open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        self.open_orders()
     }
 
     fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
@@ -1547,7 +1552,8 @@ mod tests {
 
     #[test]
     fn an_order_without_an_answer_is_looked_up_not_failed() {
-        let created = client::current_timestamp_ms().unwrap();
+        // The exchange creates the order after the request went out.
+        let created = client::current_timestamp_ms().unwrap() + 1_000;
         let found = order_json(5, "NEW", "0")
             .replace(r#""status""#, &format!(r#""time":{created},"status""#));
         let (url, seen) = serve_with(vec![(0, String::new()), (200, found)]);
@@ -1566,7 +1572,9 @@ mod tests {
     fn an_older_order_does_not_confirm_a_new_one() {
         let without_time = order_json(5, "FILLED", "2.0");
         let old = without_time.replace(r#""status""#, r#""time":1700000000000,"status""#);
-        for found in [old, without_time] {
+        let just_before = client::current_timestamp_ms().unwrap() - 500;
+        let just_before = old.replace("1700000000000", &just_before.to_string());
+        for found in [old, just_before, without_time] {
             let (url, _) = serve_with(vec![(0, String::new()), (200, found.clone())]);
             let broker = connected_to(&url);
             let error = broker.submit_order(&buy_one("cid")).unwrap_err();

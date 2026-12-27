@@ -4,6 +4,11 @@ use nanobook::Symbol;
 use nanobook_broker::Broker;
 use nanobook_broker::mock::MockBroker;
 use nanobook_broker::types::{BrokerOrderStatus, OrderId, OrderState};
+#[cfg(feature = "write_ahead_logging")]
+use nanobook_broker::{
+    error::BrokerError,
+    types::{Account, BrokerOrder, Position, Quote},
+};
 use nanobook_rebalancer::audit::AuditLog;
 use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::error::Error;
@@ -527,6 +532,94 @@ fn recovery_can_run_again_until_the_order_is_over() {
     }
 }
 
+/// A broker connection with another client id than the one that sent the orders:
+/// it sees them in the list of the account and cannot cancel them.
+#[cfg(feature = "write_ahead_logging")]
+struct OtherClient(MockBroker);
+
+#[cfg(feature = "write_ahead_logging")]
+impl Broker for OtherClient {
+    fn connect(&mut self) -> Result<(), BrokerError> {
+        self.0.connect()
+    }
+    fn disconnect(&mut self) -> Result<(), BrokerError> {
+        self.0.disconnect()
+    }
+    fn positions(&self) -> Result<Vec<Position>, BrokerError> {
+        self.0.positions()
+    }
+    fn account(&self) -> Result<Account, BrokerError> {
+        self.0.account()
+    }
+    fn submit_order(&self, order: &BrokerOrder) -> Result<OrderId, BrokerError> {
+        self.0.submit_order(order)
+    }
+    fn order_status(&self, id: OrderId) -> Result<BrokerOrderStatus, BrokerError> {
+        self.0.order_status(id)
+    }
+    fn open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        Ok(Vec::new())
+    }
+    fn all_open_orders(&self) -> Result<Vec<BrokerOrderStatus>, BrokerError> {
+        self.0.all_open_orders()
+    }
+    fn cancel_order(&self, id: OrderId) -> Result<(), BrokerError> {
+        self.0.cancel_order(id)
+    }
+    fn find_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<BrokerOrderStatus>, BrokerError> {
+        self.0.find_order(symbol, client_order_id)
+    }
+    fn quote(&self, symbol: &Symbol) -> Result<Quote, BrokerError> {
+        self.0.quote(symbol)
+    }
+}
+
+/// IBKR can hold an order of another client id as inactive. It is not over.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn a_held_order_of_another_client_id_gets_no_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            ("run_started", serde_json::json!({"account": "DU1"})),
+            ("order_sending", announced()),
+        ],
+    );
+    let has_end = || {
+        nanobook_rebalancer::audit::parse_audit_events(&config.audit_path())
+            .unwrap()
+            .iter()
+            .any(|event| event.event == "order_filled")
+    };
+    let broker = OtherClient(connected());
+    broker
+        .0
+        .set_open_order_statuses(vec![row(OrderState::Rejected)]);
+    assert!(is_manual_review(run_recover(
+        &config,
+        &spec(),
+        false,
+        Some(&broker)
+    )));
+    assert!(!has_end());
+
+    // The broker removes it. An order of another program that has the same
+    // number, but another client order id, says nothing about it.
+    broker.cancel_order(OrderId(9)).unwrap();
+    let mut other = row(OrderState::Submitted);
+    other.client_order_id = Some("someone-else".into());
+    broker.0.set_open_order_statuses(vec![other]);
+    run_recover(&config, &spec(), false, Some(&broker)).unwrap();
+    assert!(has_end());
+}
+
 /// An order is compared with the position from before it was sent, never with
 /// that of an earlier order in the same symbol.
 #[cfg(feature = "write_ahead_logging")]
@@ -576,6 +669,7 @@ fn a_settled_order_takes_its_position_with_it() {
         let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
         if now == 0 {
             // The purchase was never sent.
+            assert!(result.is_ok(), "{result:?}");
             assert_eq!(events.last().unwrap().event, "order_failed", "{result:?}");
         } else {
             assert!(
@@ -623,6 +717,47 @@ fn one_answer_never_settles_two_orders() {
     );
     let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
     assert_eq!(events.len(), 6, "nothing is added to the log");
+}
+
+/// The answer can mean the finished order of any run that used the id, also of
+/// one that is not the last and also when it came first.
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn an_id_that_several_runs_used_is_never_guessed() {
+    let started = || ("run_started", serde_json::json!({"account": "DU1"}));
+    let intent = || ("order_intent", announced());
+    let filled = || {
+        [
+            (
+                "order_submitted",
+                serde_json::json!({"symbol": "AAPL", "ibkr_id": 9}),
+            ),
+            (
+                "order_filled",
+                serde_json::json!({"ibkr_id": 9, "filled": 50}),
+            ),
+        ]
+    };
+    let mut open_first = vec![started(), intent(), started(), intent()];
+    open_first.extend(filled());
+    open_first.push(started());
+    let mut open_last = vec![started(), intent()];
+    open_last.extend(filled());
+    open_last.extend([started(), intent()]);
+    for log in [open_first, open_last] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        write_log(&config, dir.path(), &log);
+        let broker = connected();
+        broker.set_open_order_statuses(vec![row(OrderState::Filled)]);
+        let result = run_recover(&config, &spec(), false, Some(&broker));
+        assert!(
+            matches!(&result, Err(Error::Recovery(m)) if m.contains("nb-1") && m.contains("two")),
+            "{result:?}"
+        );
+        let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
+        assert_eq!(events.len(), log.len(), "nothing is added to the log");
+    }
 }
 
 /// The broker lists only the orders of the current day.

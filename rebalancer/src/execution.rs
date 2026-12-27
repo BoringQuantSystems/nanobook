@@ -247,13 +247,20 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
     )
 }
 
+/// The names of one rebalance window in the audit log: the one that versions
+/// before 0.11 read, and the current one.
+fn window_ids(target: &TargetSpec) -> [String; 2] {
+    [target.legacy_window_id(), target.window_id()]
+}
+
 /// Stop when the audit log shows that this account completed the window, also when an
 /// older version with another window id completed it.
 fn refuse_completed_window(audit: &mut AuditLog, target: &TargetSpec, account: &str) -> Result<()> {
+    audit.account = Some(account.to_string());
     let window_id = target.window_id();
-    let mut completed = audit.window_completed_for(&window_id, Some(account))?;
-    if completed.is_none() {
-        completed = audit.window_completed_for(&target.legacy_window_id(), Some(account))?;
+    let mut completed = None;
+    for id in window_ids(target) {
+        completed = completed.or(audit.window_completed_for(&id, Some(account))?);
     }
     let Some(sequence_number) = completed else {
         return Ok(());
@@ -699,14 +706,16 @@ pub fn run_with_client(
     // done all the same.
     let complete = partial == 0 && failed == 0 && skipped == 0;
     if complete && let Some(cron) = cron_mode {
-        audit::log_cron_completed(
-            &mut audit,
-            cron.sequence_number,
-            &target.window_id(),
-            submitted,
-            filled,
-            failed,
-        )?;
+        for window_id in window_ids(target) {
+            audit::log_cron_completed(
+                &mut audit,
+                cron.sequence_number,
+                &window_id,
+                submitted,
+                filled,
+                failed,
+            )?;
+        }
     }
 
     // 12. Reconcile

@@ -12,10 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use nanobook::Symbol;
+use nanobook_broker::Broker;
 use nanobook_broker::error::BrokerError;
+use nanobook_broker::ibkr::IbkrBroker;
 use nanobook_broker::ibkr::client::IbkrClient;
 use nanobook_broker::ibkr::orders::OrderOutcome;
-use nanobook_broker::types::{BrokerOrder, BrokerOrderType, BrokerSide, ClientOrderId, OrderState};
+use nanobook_broker::types::{
+    BrokerOrder, BrokerOrderStatus, BrokerOrderType, BrokerSide, ClientOrderId, OrderState,
+};
 
 const CLIENT_ID: i32 = 7;
 const FIRST_ID: i32 = 101;
@@ -528,6 +532,29 @@ fn open_orders_separate_the_clients_and_drop_finished_ones() {
     let own: Vec<_> = client.open_orders().unwrap();
     let own: Vec<_> = own.iter().map(|o| o.client_order_id.as_deref()).collect();
     assert_eq!(own, [Some("mine"), Some("parked")]);
+}
+
+/// The generic adapter must tell the two lists apart in the same way.
+#[test]
+fn the_broker_adapter_lists_the_orders_of_other_clients_separately() {
+    let (client, _, port) = connect_times(2, |gw, req| {
+        if req[0] == ALL_OPEN_ORDERS {
+            gw.open_order(CLIENT_ID, 50, "DU1", "mine", "Submitted");
+            gw.open_order(3, 51, "DU1", "other", "Inactive");
+            gw.send("53|1|");
+        }
+    });
+    drop(client);
+    let mut broker = IbkrBroker::new("127.0.0.1", port, CLIENT_ID).restricted_to("DU1");
+    broker.connect().unwrap();
+    let ids = |orders: Vec<BrokerOrderStatus>| -> Vec<Option<String>> {
+        orders.into_iter().map(|o| o.client_order_id).collect()
+    };
+    let own = Broker::open_orders(&broker).unwrap();
+    assert_eq!(ids(own), [Some("mine".to_string())]);
+    let mut all = ids(broker.all_open_orders().unwrap());
+    all.sort();
+    assert_eq!(all, [Some("mine".to_string()), Some("other".to_string())]);
 }
 
 #[test]
