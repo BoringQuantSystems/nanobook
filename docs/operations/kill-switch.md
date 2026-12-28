@@ -34,7 +34,13 @@ The same holds when you go back to an older version.
 - with `guaranteed_kill_switch`, run `kill` again with the configuration file of that rebalancer;
 - in the default build, run `rebalancer recover` with that file.
 
-A rebalancer that crashed leaves that file, so with `guaranteed_kill_switch` the same holds for it. The file goes away when a `kill` succeeds, or when a `run`, `recover` or `settle` ends in this directory.
+A rebalancer that crashed, or that was stopped by force, leaves `rebalancer.pid` and `rebalancer.pid.scope`. One that ended by itself leaves the second file while its audit log has an order without a known end. A crash in the middle of a start can leave the second file alone, or nothing: no order was sent then. For what is left:
+
+- `kill` with `guaranteed_kill_switch` compares them in the same way. When `rebalancer.pid.scope` is missing or cannot be read, it cannot compare, so it fails too.
+- `run`, `recover` and `settle` with another configuration refuse to start and name the one of that run. Its orders can still be open, and nothing else would say so.
+- `recover` or `settle` with the configuration of that run removes the files, when its log has an end for each order. A successful `kill` with `guaranteed_kill_switch` removes them too, and so does the next run with that configuration, when it ends with a known end for each order.
+- When a file cannot be removed, for example because the directory is read-only, the log of the program has a warning and the file stays. `kill` and a start with another configuration then fail, although nothing is open.
+- When you do not have that configuration any more, when `rebalancer.pid.scope` cannot be read, or after such a warning, look in the broker's own interface and cancel what is open there. Then remove both files by hand.
 
 A comparison of text decides: `localhost` and `127.0.0.1` count as two gateways.
 

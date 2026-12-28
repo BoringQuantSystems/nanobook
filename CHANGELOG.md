@@ -236,7 +236,12 @@ prices with two decimals.
 - A `kill` with another configuration file than the rebalancer stopped it, then looked for
   orders at its own account, gateway, client id and audit log, and could succeed while the
   orders of that rebalancer were live. The new file `rebalancer.pid.scope` says which ones
-  the rebalancer uses. `kill` still stops it, but then fails and names them.
+  the rebalancer uses. `kill` still stops it, but then fails and names them. The file
+  stays after a crash, and while the log has an order without a known end. It then stops
+  `run`, `recover` and `settle` with another configuration, because the orders of the
+  earlier run need a look first.
+- The audit log could be made outside the working directory with a path such as
+  `new/../../logs`, when `new` did not exist yet, or with a link to a missing file.
 - A `kill` that could not write the audit log, for example on a full disk, ended before it
   cancelled the orders. It now does all its work, and ends with an error that says that the
   log is incomplete. `cancel_order_with_write_ahead` too cancels before it reports the log.

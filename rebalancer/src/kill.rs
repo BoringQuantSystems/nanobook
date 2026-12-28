@@ -685,8 +685,9 @@ enum Runner {
         /// A live process that the PID file names, but that has no lock. It is
         /// another program, or a rebalancer that takes no lock (0.10.2 or older).
         unclear: Option<u32>,
-        /// The scope of a rebalancer that crashed and left its files.
-        crashed: Option<Scope>,
+        /// A rebalancer crashed and left its files. The scope is `None` when
+        /// it cannot be read, for example after a power cut.
+        crashed: Option<Option<Scope>>,
         #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
         lock: pid_file::HeldLock,
     },
@@ -725,7 +726,7 @@ fn find_runner(pid_path: &Path) -> Result<Runner> {
                 return Ok(Runner::Gone {
                     reason,
                     unclear,
-                    crashed: read_scope(pid_path),
+                    crashed: pid_file::has_leftovers(pid_path).then(|| read_scope(pid_path)),
                     lock,
                 });
             }
@@ -790,7 +791,8 @@ impl Found {
     fn compare(&mut self, of_runner: Option<Scope>, of_kill: &Result<Scope>) {
         let had = match (of_runner, of_kill) {
             (Some(runner), Ok(kill)) if runner == *kill => return,
-            (Some(runner), _) => runner.to_string(),
+            (Some(runner), Ok(kill)) => runner.told_apart_from(kill),
+            (Some(runner), Err(_)) => runner.to_string(),
             (None, _) => "a configuration that it did not name".into(),
         };
         if !self.not_checked.contains(&had) {
@@ -817,8 +819,10 @@ impl Found {
             "{before}The rebalancer that is gone did not have the configuration of this kill. It \
              had {}. So its orders were not checked and can still be open. Look in the broker's \
              own interface and cancel what is open there. {next} with the configuration file of \
-             that rebalancer",
-            self.not_checked.join("; and another one had ")
+             that rebalancer. If its orders are over and {pid} or {pid}.scope is still there, \
+             remove both files",
+            self.not_checked.join("; and another one had "),
+            pid = pid_file::DEFAULT_PID_FILE,
         )))
     }
 }
@@ -865,8 +869,8 @@ fn stop_all_runners(
                 lock,
             } => {
                 found.unclear = unclear;
-                if crashed.is_some() {
-                    found.compare(crashed, &scope);
+                if let Some(of_runner) = crashed {
+                    found.compare(of_runner, &scope);
                 }
                 return Ok(AllStopped {
                     found,
@@ -2639,7 +2643,7 @@ timeout_secs = {timeout_secs}
         let path = Path::new(pid_file::DEFAULT_PID_FILE);
         let scope = Scope::new(config, path).unwrap();
         std::fs::write(path, pid.to_string()).unwrap();
-        pid_file::write_scope(path, Some(&scope)).unwrap();
+        pid_file::write_scope(path, &scope).unwrap();
     }
 
     #[cfg(feature = "guaranteed_kill_switch")]
@@ -2675,7 +2679,8 @@ timeout_secs = {timeout_secs}
         for names_its_scope in [true, false] {
             let mut child = spawn_runner(&of_another_account(&config));
             if !names_its_scope {
-                pid_file::write_scope(Path::new(pid_file::DEFAULT_PID_FILE), None).unwrap();
+                std::fs::remove_file(pid_file::scope_path(Path::new(pid_file::DEFAULT_PID_FILE)))
+                    .unwrap();
             }
             let waiter = std::thread::spawn(move || child.wait().unwrap());
             let error = run_graceful_kill(&config, Duration::from_secs(10))
@@ -2737,6 +2742,20 @@ timeout_secs = {timeout_secs}
         );
         drop(stopped);
 
+        // A power cut can leave a file without its text.
+        let said = std::fs::read(pid_file::scope_path(pid_path)).unwrap();
+        let half = said[..said.len() / 2].to_vec();
+        for text in [Some(Vec::new()), Some(half), None] {
+            match text {
+                Some(text) => std::fs::write(pid_file::scope_path(pid_path), text).unwrap(),
+                None => std::fs::remove_file(pid_file::scope_path(pid_path)).unwrap(),
+            }
+            let stopped = stop_all_runners(&config, pid_path, stop).unwrap();
+            let error = stopped.found.with_not_checked(Ok(())).unwrap_err();
+            assert!(error.to_string().contains("did not name"), "{error}");
+        }
+        std::fs::write(pid_file::scope_path(pid_path), said).unwrap();
+
         // The kill with its configuration checks its orders and removes the file.
         let own = of_another_account(&config);
         let stopped = stop_all_runners(&own, pid_path, stop).unwrap();
@@ -2782,7 +2801,8 @@ timeout_secs = {timeout_secs}
     /// lock is free when the process ends.
     #[cfg(unix)]
     fn spawn_runner(config: &Config) -> std::process::Child {
-        let guard = pid_file::PidFileGuard::create(pid_file::DEFAULT_PID_FILE.into()).unwrap();
+        let guard =
+            pid_file::PidFileGuard::create_for(pid_file::DEFAULT_PID_FILE.into(), config).unwrap();
         drop(guard);
         let lock = std::fs::OpenOptions::new()
             .create(true)

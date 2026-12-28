@@ -156,14 +156,15 @@ the IB Gateway paper-trading account.
 A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
 when the end of an order is unknown.
 
-`rebalancer kill` exits 3 when an order is open or has no known end. In the default
-build, it also exits 3 when the process does not exit in time; a build with
+`rebalancer kill` exits 3 when an order of its own client id stays open, or when an order
+in the log has no known end. Open orders of TWS or of other programs give a warning only.
+In the default build, it also exits 3 when the process does not exit in time; a build with
 `guaranteed_kill_switch` stops such a process by force and goes on. When no rebalancer
 runs, the default build also exits 3. A build with `guaranteed_kill_switch` then still
-cancels the open orders at the broker, and exits 0 when none of its own client id is
-left and each order in the log is over. When only the broker shows the end of such an
-order, the log still does not have it: the next run then needs `rebalancer recover` (or
-`settle`) first.
+cancels the open orders at the broker, and exits 0 when none of its own client id is left
+and each order in the log is over. When only the broker shows the end of such an order,
+the log still does not have it: the next run then needs `rebalancer recover` (or `settle`)
+first.
 
 `rebalancer kill` also exits 3 when the rebalancer had another configuration file, with
 another account, gateway, client id or audit log. It stops that rebalancer, but looks for
@@ -171,12 +172,15 @@ orders only where its own configuration points.
 
 ## PID file
 
-`rebalancer run` writes `rebalancer.pid` in the working directory when it starts
-and removes that file when it exits, including after an error. A second file,
+`rebalancer run` writes `rebalancer.pid` in the working directory when it starts and
+removes that file when it exits, including after an error. A second file,
 `rebalancer.pid.scope`, has the account, gateway, client id and audit log of that run.
-`rebalancer kill` reads both, and a lock tells whether that process still is a
-rebalancer. Version 0.10.2 and older have neither, so this `kill` cannot stop them: stop
-the old rebalancer and check its open orders **before** you upgrade.
+`rebalancer kill` reads both, and a lock tells whether that process still is a rebalancer.
+After a crash both files stay, and the second one stays while the audit log has an order
+without a known end. `run`, `recover` and `settle` with another configuration then stop
+with exit code 3, until `recover` or `settle` with that configuration has found an end for
+each of its orders. Version 0.10.2 and older have neither, so this `kill` cannot stop
+them: stop the old rebalancer and check its open orders **before** you upgrade.
 
 ## Limit prices
 

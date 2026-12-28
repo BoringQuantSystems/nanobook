@@ -22,6 +22,16 @@
 //! `--kill` has a configuration of its own. It compares the two, because it
 //! looks for orders only where its own configuration points.
 //!
+//! # Life of the two files
+//!
+//! - Start: refuse when a program that crashed left files that do not have the
+//!   scope of this program. Else write the scope to the disk, then the PID.
+//! - End: remove the PID, then the scope. The scope stays while the audit log has
+//!   an order without a known end, or cannot be read.
+//! - A crash at any step leaves nothing, the scope, or both files. Each file that
+//!   is left says that the orders of that program need a look.
+//! - A `--kill` that has checked those orders at the broker removes both files.
+//!
 //! # Default Location
 //!
 //! By default, the PID file is located at `rebalancer.pid` in the working directory.
@@ -91,6 +101,19 @@ impl Scope {
     }
 }
 
+impl Scope {
+    /// The scope in words, for a reader who works with `own`. Two accounts can
+    /// end in the same characters, and no more of them is shown.
+    pub(crate) fn told_apart_from(&self, own: &Self) -> String {
+        let text = self.to_string();
+        if self != own && text == own.to_string() {
+            format!("{text}, where the account is another one that ends in the same characters")
+        } else {
+            text
+        }
+    }
+}
+
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -105,27 +128,75 @@ impl std::fmt::Display for Scope {
     }
 }
 
-fn scope_path(pid_path: &Path) -> PathBuf {
+pub(crate) fn scope_path(pid_path: &Path) -> PathBuf {
     with_suffix(pid_path, ".scope")
 }
 
-/// Say which scope the program in the PID file has. `None` removes the file: an
-/// older one is not about this program.
+/// Say which scope the program in the PID file has. The text is on the disk before
+/// the file has its name, so a power cut leaves no empty file.
 ///
 /// The caller holds the run lock and [`lock_start`], or no other program runs.
-pub(crate) fn write_scope(pid_path: &Path, scope: Option<&Scope>) -> Result<()> {
+pub(crate) fn write_scope(pid_path: &Path, scope: &Scope) -> Result<()> {
+    use std::io::Write;
+
     let path = scope_path(pid_path);
-    let Some(scope) = scope else {
-        return remove_if_there(&path).map_err(Error::Audit);
-    };
+    let tmp = with_suffix(&path, ".tmp");
     let text = serde_json::to_string(scope).map_err(|error| Error::Audit(error.into()))?;
-    replace_file(&path, &text)
+    let write = || {
+        // An old file keeps its permissions, so it goes first.
+        remove_if_there(&tmp)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // The account number is in here, as in the audit log.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)
+    };
+    write().map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        Error::Audit(error)
+    })
+}
+
+/// Refuse a start while the files that a program left say another scope, or none
+/// that can be read. Its orders can be live, and nothing else names it.
+///
+/// `scope` is the one of the program that starts. `Ok(true)`: that program itself
+/// left them.
+fn refuse_foreign_leftovers(pid_path: &Path, scope: Option<&Scope>) -> Result<bool> {
+    let had = match (scope, read_scope(pid_path)) {
+        (Some(own), Some(left)) if left == *own => return Ok(true),
+        (Some(own), Some(left)) => left.told_apart_from(own),
+        (None, Some(left)) => left.to_string(),
+        // A program without a scope takes over the PID file of another one.
+        (None, None) if !scope_path(pid_path).exists() => return Ok(false),
+        (_, None) if !has_leftovers(pid_path) => return Ok(false),
+        (_, None) => "a configuration that cannot be read".into(),
+    };
+    let pid = pid_path.display();
+    Err(Error::Aborted(format!(
+        "The last rebalancer in this directory crashed, was stopped by force, or ended with an \
+         order that has no known end. It had {had}. That is not the configuration of this command, and its orders can still be open. Run \
+         `rebalancer recover` or `rebalancer settle` with the configuration file of that \
+         rebalancer. Without that file, look in the broker's own interface, cancel what is open \
+         there, then remove {pid} and {pid}.scope"
+    )))
 }
 
 /// The scope of the program in the PID file. `None`: that program did not say it.
 pub(crate) fn read_scope(pid_path: &Path) -> Option<Scope> {
     let text = fs::read_to_string(scope_path(pid_path)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// True when a rebalancer that ended left its PID or its scope: it crashed or
+/// was stopped by force.
+pub(crate) fn has_leftovers(pid_path: &Path) -> bool {
+    pid_path.exists() || scope_path(pid_path).exists()
 }
 
 /// Remove what a rebalancer left when it crashed or was stopped by force. The
@@ -160,13 +231,8 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
     if path.exists() {
         return retry_while_replaced(false, || overwrite_in_place(path, pid)).map_err(Error::Audit);
     }
-    replace_file(path, &format!("{pid:<10}"))
-}
-
-/// Write `text` to `<path>.tmp` and rename that file over `path`.
-fn replace_file(path: &Path, text: &str) -> Result<()> {
     let tmp = with_suffix(path, ".tmp");
-    fs::write(&tmp, text).map_err(Error::Audit)?;
+    fs::write(&tmp, format!("{pid:<10}")).map_err(Error::Audit)?;
     if let Err(error) = retry_while_replaced(false, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Audit(error));
@@ -326,6 +392,7 @@ pub(crate) fn lock_kill(path: &Path) -> Result<HeldLock> {
 pub struct PidFileGuard {
     path: PathBuf,
     lock: Option<File>,
+    scope: Option<Scope>,
 }
 
 impl PidFileGuard {
@@ -337,7 +404,7 @@ impl PidFileGuard {
     /// empty lock file stays on disk.
     ///
     /// Nothing says which account this program uses. So a `--kill` that stops it
-    /// cannot report success. A program that sends orders uses
+    /// cannot report success, and `create` fails when `<path>.scope` is there. A program that sends orders uses
     /// [`PidFileGuard::create_for`].
     pub fn create(path: PathBuf) -> Result<Self> {
         Self::create_with(path, None)
@@ -346,8 +413,16 @@ impl PidFileGuard {
     /// As [`PidFileGuard::create`], for a program that works with `config`.
     ///
     /// `<path>.scope` then says which account, gateway, client id and audit log
-    /// the program uses. Drop removes that file too. A `--kill` with another configuration stops it, and
+    /// the program uses. A `--kill` with another configuration stops it, and
     /// reports that it did not check the orders of this program.
+    ///
+    /// Drop removes that file too. It stays while the audit log has an order
+    /// without a known end.
+    ///
+    /// # Errors
+    ///
+    /// Also when a program with another configuration left its files here, or when
+    /// they do not say its configuration.
     pub fn create_for(path: PathBuf, config: &Config) -> Result<Self> {
         let scope = Scope::new(config, &path)?;
         Self::create_with(path, Some(&scope))
@@ -361,16 +436,21 @@ impl PidFileGuard {
         if let Err(error) = lock.try_lock_exclusive() {
             return Err(lock_error(error, &path));
         }
-        write_pid_file(&path)?;
-        // The scope comes second. When this fails, the one that a crash left
-        // stays, and a kill still knows that nobody checked those orders.
-        if let Err(error) = write_scope(&path, scope) {
-            let _ = fs::remove_file(&path);
+        let crashed = refuse_foreign_leftovers(&path, scope)?;
+        if let Some(scope) = scope {
+            write_scope(&path, scope)?;
+        }
+        if let Err(error) = write_pid_file(&path) {
+            // Nothing was sent. Only the scope of a crash has to stay.
+            if scope.is_some() && !crashed {
+                let _ = fs::remove_file(scope_path(&path));
+            }
             return Err(error);
         }
         Ok(Self {
             path,
             lock: Some(lock),
+            scope: scope.cloned(),
         })
     }
 }
@@ -450,10 +530,18 @@ impl Drop for PidFileGuard {
         if self.lock.is_none() {
             return;
         }
+        let has_open_end = self.scope.as_ref().is_some_and(|scope| {
+            crate::settle::orders_without_an_end(Path::new(&scope.audit_log), &scope.account)
+                .map_or(true, |orders| !orders.is_empty())
+        });
         // The PID goes first: a kill that still finds it can read the scope too.
-        if let Err(error) =
-            remove_if_there(&self.path).and_then(|()| remove_if_there(&scope_path(&self.path)))
-        {
+        let removed = remove_if_there(&self.path).and_then(|()| {
+            if has_open_end {
+                return Ok(());
+            }
+            remove_if_there(&scope_path(&self.path))
+        });
+        if let Err(error) = removed {
             tracing::warn!(
                 path = %self.path.display(),
                 error = %error,
@@ -604,20 +692,150 @@ mod tests {
         drop(guard);
         assert_eq!(read_scope(&path), None);
 
-        // A crash left the scope of another program.
-        write_scope(&path, Some(&named)).unwrap();
-
-        let guard = PidFileGuard::create(path.clone()).unwrap();
-        assert_eq!(read_scope(&path), None);
-        drop(guard);
-
-        // A start that cannot say its scope is no start. It leaves no PID, and
-        // what a crash left stays.
-        write_scope(&path, Some(&named)).unwrap();
-        fs::create_dir(with_suffix(&scope_path(&path), ".tmp")).unwrap();
+        // A start that cannot say its scope is no start. It leaves no file.
+        let blocked = with_suffix(&scope_path(&path), ".tmp");
+        fs::create_dir(&blocked).unwrap();
         assert!(PidFileGuard::create_for(path.clone(), &config).is_err());
-        assert!(!path.exists());
+        assert!(!has_leftovers(&path));
+        fs::remove_dir(&blocked).unwrap();
+        // The same for one that cannot write its PID.
+        fs::create_dir(with_suffix(&path, ".tmp")).unwrap();
+        assert!(PidFileGuard::create_for(path.clone(), &config).is_err());
+        assert!(!has_leftovers(&path));
+        // After a crash of this program, its scope stays.
+        write_scope(&path, &named).unwrap();
+        assert!(PidFileGuard::create_for(path.clone(), &config).is_err());
         assert_eq!(read_scope(&path), Some(named));
+    }
+
+    /// Nothing else says that the orders of a crashed program need a look.
+    #[test]
+    fn a_start_never_takes_over_the_files_of_another_crashed_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let config = Config::load(&example).unwrap();
+        let own = Scope::new(&config, &path).unwrap();
+        let mut other = config.clone();
+        other.connection.client_id += 1;
+        let of_other = Scope::new(&other, &path).unwrap();
+        let whole = serde_json::to_string(&own).unwrap();
+        let half = &whole[..whole.len() / 2];
+        let left_by_other = serde_json::to_string(&of_other).unwrap();
+        // The text of the scope file. `None`: no such file.
+        for (text, said) in [
+            (Some(left_by_other.as_str()), of_other.to_string()),
+            (Some(""), "cannot be read".into()),
+            (Some(half), "cannot be read".into()),
+            (None, "cannot be read".into()),
+        ] {
+            for has_pid in [true, false] {
+                if text.is_none() && !has_pid {
+                    continue;
+                }
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(scope_path(&path));
+                if has_pid {
+                    fs::write(&path, "2147483647").unwrap();
+                }
+                if let Some(text) = text {
+                    fs::write(scope_path(&path), text).unwrap();
+                }
+                let error = PidFileGuard::create_for(path.clone(), &config).unwrap_err();
+                assert!(error.to_string().contains(&said), "{error}");
+                assert_eq!(path.exists(), has_pid);
+                let left = fs::read_to_string(scope_path(&path)).ok();
+                assert_eq!(left.as_deref(), text);
+                // A program that names no scope refuses the one of another.
+                if text.is_some() {
+                    assert!(PidFileGuard::create(path.clone()).is_err());
+                    assert_eq!(fs::read_to_string(scope_path(&path)).ok().as_deref(), text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_the_owner_reads_the_scope() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let config = Config::load(&example).unwrap();
+        // A crash left the temporary file, and another program opened it up.
+        let old = with_suffix(&scope_path(&path), ".tmp");
+        fs::write(&old, "old").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o666)).unwrap();
+        let _guard = PidFileGuard::create_for(path.clone(), &config).unwrap();
+        let mode = fs::metadata(scope_path(&path))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(read_scope(&path).is_some());
+    }
+
+    /// The scope is written before the directories of the log are made.
+    #[test]
+    fn the_scope_is_the_same_before_and_after_the_log_is_made() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let mut config = Config::load(&example).unwrap();
+        for logs in ["logs", "new/logs", "new/../logs", "./new/../new/./logs"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rebalancer.pid");
+            config.logging.dir = logs.into();
+            let before = Scope::new(&config, &path).unwrap();
+            let log = crate::execution::resolve_audit_path(&config, dir.path());
+            drop(crate::audit::AuditLog::open_in(&log, dir.path()).unwrap());
+            assert_eq!(Scope::new(&config, &path).unwrap(), before, "{logs}");
+            assert!(Path::new(&before.audit_log).exists(), "{logs}");
+        }
+    }
+
+    /// A program can end, or start again after a crash and end, without a look at
+    /// its orders.
+    #[test]
+    fn the_scope_stays_until_the_log_has_each_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let config = Config::load(&example).unwrap();
+        let own = Scope::new(&config, &path).unwrap();
+        let log = Path::new(&own.audit_log);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let sent = format!(
+            r#"{{"ts":"2026-12-28T10:00:00Z","event":"order_sending","account":"{}","symbol":"AAPL","client_order_id":"nb-1","action":"BUY","shares":5,"limit":10.0}}"#,
+            config.account.id
+        ) + "\n";
+        for text in [sent.as_str(), "this line cannot be read\n"] {
+            fs::write(log, text).unwrap();
+            drop(PidFileGuard::create_for(path.clone(), &config).unwrap());
+            assert!(!path.exists());
+            assert_eq!(read_scope(&path).as_ref(), Some(&own), "{text}");
+            let mut other = config.clone();
+            other.connection.client_id += 1;
+            assert!(PidFileGuard::create_for(path.clone(), &other).is_err());
+        }
+        fs::write(log, "").unwrap();
+        drop(PidFileGuard::create_for(path.clone(), &config).unwrap());
+        assert!(!has_leftovers(&path));
+    }
+
+    #[test]
+    fn two_accounts_with_the_same_end_are_told_apart() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let mut config = Config::load(&example).unwrap();
+        let path = std::env::temp_dir().join("rebalancer.pid");
+        config.account.id = "DU1114567".into();
+        let one = Scope::new(&config, &path).unwrap();
+        config.account.id = "DU2224567".into();
+        let two = Scope::new(&config, &path).unwrap();
+        let text = one.told_apart_from(&two);
+        assert!(text.contains("another one that ends in the same"), "{text}");
+        assert!(!text.contains("DU1114567"), "{text}");
+        assert_eq!(one.told_apart_from(&one), one.to_string());
     }
 
     #[test]

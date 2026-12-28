@@ -14,7 +14,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -799,44 +799,40 @@ impl AuditLog {
     }
 }
 
-/// Walk `path` upward until finding an existing ancestor that
-/// `canonicalize`s, then rejoin the unresolved suffix. This lets
-/// callers pass an audit path whose target directory doesn't exist
-/// yet (common on first run), while still resolving any symlinks
-/// present in the existing prefix.
+/// The one name of `path`, also when its last parts do not exist yet, as on a
+/// first run. It is the same before and after they are made.
+///
+/// Symlinks are followed. A `..` leaves the part before it, also a part that does
+/// not exist yet: a new directory is no link.
+///
+/// # Errors
+///
+/// A link to something that does not exist: a file made there would be elsewhere.
 pub(crate) fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
     // Fast path: whole thing exists.
     if let Ok(p) = path.canonicalize() {
         return Ok(p);
     }
 
-    // Walk ancestors. For each step up, accumulate the stripped tail
-    // so we can rejoin it to the canonical prefix once we find one.
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut cursor = path;
-    loop {
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                // Store the component we're stripping.
-                if let Some(name) = cursor.file_name() {
-                    tail.push(name);
-                }
-                if let Ok(canon) = parent.canonicalize() {
-                    let mut out = canon;
-                    for segment in tail.iter().rev() {
-                        out.push(segment);
-                    }
-                    return Ok(out);
-                }
-                cursor = parent;
+    let mut out = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
             }
-            // Reached the root (or an empty parent) without finding
-            // anything canonicalizable. Return the original path's
-            // canonicalize error so the caller sees a familiar
-            // `NotFound`.
-            _ => return path.canonicalize(),
+            Component::Normal(name) => {
+                out.push(name);
+                match out.canonicalize() {
+                    Ok(canonical) => out = canonical,
+                    Err(error) if out.symlink_metadata().is_ok() => return Err(error),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => out.push(component),
         }
     }
+    Ok(out)
 }
 
 /// Ensure `path` resolves to a filesystem location under `workdir`.
@@ -2001,6 +1997,26 @@ mod tests {
             AuditLog::open_in(&path, dir.path()).is_ok(),
             "nonexistent path under workdir must be accepted"
         );
+    }
+
+    /// A `..` counts also after a directory that does not exist yet.
+    #[test]
+    fn sandboxing_rejects_a_way_out_through_what_does_not_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("new/../../elsewhere/audit.jsonl");
+        let error = AuditLog::open_in(&path, &work).unwrap_err();
+        assert!(matches!(error, Error::AuditPathOutsideWorkdir { .. }));
+        #[cfg(unix)]
+        {
+            // The file would be made where the link points.
+            let target = root.path().join("elsewhere.jsonl");
+            std::os::unix::fs::symlink(&target, work.join("audit.jsonl")).unwrap();
+            assert!(AuditLog::open_in(&work.join("audit.jsonl"), &work).is_err());
+        }
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the working directory");
     }
 
     /// An absolute path pointing outside `workdir` is rejected with
