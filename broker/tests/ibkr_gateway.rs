@@ -482,6 +482,30 @@ fn a_submitted_order_shows_a_later_refusal() {
     }
 }
 
+/// The program asks only after all reports are there. The refusal and `Inactive`
+/// arrive in either order.
+#[test]
+fn a_refused_order_is_rejected_when_the_question_comes_late() {
+    for refusal_first in [true, false] {
+        let (client, _) = connect(move |gw, req| {
+            if req[0] == PLACE {
+                let id = req[1].parse().unwrap();
+                if refusal_first {
+                    gw.error(id, 201, "Order rejected");
+                }
+                gw.status(id, "Inactive", 0, 100);
+                if !refusal_first {
+                    gw.error(id, 201, "Order rejected");
+                }
+            }
+        });
+        client.submit_order(&limit_order("run-1")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let status = client.order_status(FIRST_ID).unwrap().status;
+        assert_eq!(status, OrderState::Rejected, "{refusal_first}");
+    }
+}
+
 #[test]
 fn a_submitted_order_has_no_known_state_after_a_lost_link() {
     // The last two look like an end, but do not say how many shares filled.
