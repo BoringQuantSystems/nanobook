@@ -599,9 +599,33 @@ pub(super) fn wait_for_end(
     order_id: i32,
     timeout: Duration,
 ) -> Result<OrderReport, BrokerError> {
-    // Time of the first and of the next cancel request.
-    let mut cancel: Option<(Duration, Duration)> = None;
+    follow(wire, tracker, order_id, timeout, None)
+}
 
+/// Send a cancel and wait until the broker reports the final state.
+///
+/// # Errors
+///
+/// Like [`wait_for_end`].
+pub(super) fn cancel_and_wait(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+) -> Result<OrderReport, BrokerError> {
+    request_cancel(wire, order_id);
+    let now = wire.elapsed();
+    let cancel = Some((now, now + CANCEL_REPEAT));
+    follow(wire, tracker, order_id, Duration::ZERO, cancel)
+}
+
+/// `cancel` is the time of the first and of the next cancel request.
+fn follow(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+    timeout: Duration,
+    mut cancel: Option<(Duration, Duration)>,
+) -> Result<OrderReport, BrokerError> {
     loop {
         if tracker.end().is_some() {
             let cancelled_at = cancel.map(|(first, _)| first);

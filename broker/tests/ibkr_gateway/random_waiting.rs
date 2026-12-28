@@ -152,7 +152,11 @@ fn play(client: &IbkrClient, told: &Mutex<Story>, tape: &mut Tape) -> Result<(),
         };
         let is_right = status.status == state && status.filled_quantity == u64::from(filled);
         let is_open = end != End::Unconfirmed || state.is_live();
-        return require(is_right && is_open, &format!("{status:?}"));
+        require(is_right && is_open, &format!("{status:?}"))?;
+        if end != End::Unconfirmed {
+            client.cancel_order(id.0 as i32).unwrap();
+        }
+        return Ok(());
     }
 
     // The first question comes before the order, the second one after it.

@@ -6,6 +6,8 @@
 //! the reports, not that a live gateway sends them in this form.
 #![cfg(feature = "ibkr")]
 
+#[path = "ibkr_gateway/random_calls.rs"]
+mod random_calls;
 #[path = "ibkr_gateway/random_lookup.rs"]
 mod random_lookup;
 #[path = "../src/random_tape.rs"]
@@ -200,11 +202,17 @@ fn serve(
     let mut gateway = Gateway { socket };
     gateway.read().unwrap(); // the version range
     gateway.send("164|20260102 12:00:00 EST|");
+    let mut is_connected = false;
     while let Some(request) = gateway.read() {
         if request[0] == "71" {
             gateway.send(&format!("9|1|{FIRST_ID}|"));
             gateway.send(&format!("15|1|{accounts}|"));
         } else if request[0] == MANAGED_ACCOUNTS {
+            // The client asks once when it connects, and later only for a test.
+            if is_connected {
+                answer(&mut gateway, &request);
+            }
+            is_connected = true;
             gateway.send(&format!("15|1|{accounts}|"));
         } else {
             log.lock().unwrap().push(request.clone());
@@ -534,6 +542,119 @@ fn a_submitted_order_is_followed_until_its_end() {
     let status = client.order_status(FIRST_ID).unwrap();
     assert_eq!(status.status, OrderState::Cancelled);
     assert_eq!(status.filled_quantity, 10);
+}
+
+/// A refusal of a held order can miss a fill, so the order counts as open until a
+/// status follows. A cancel asks IBKR for that status.
+#[test]
+fn a_cancel_of_an_order_that_shows_as_held_needs_an_answer() {
+    for answers in [true, false] {
+        let (client, requests) = connect(move |gw, req| match req[0].as_str() {
+            PLACE => {
+                gw.status(FIRST_ID, "Inactive", 0, 100);
+                gw.error(FIRST_ID, 201, "Order rejected");
+            }
+            CANCEL if answers => gw.status(FIRST_ID, "Cancelled", 40, 60),
+            _ => {}
+        });
+        client.submit_order(&limit_order("run-1")).unwrap();
+        client.inner().unwrap().managed_accounts().unwrap();
+        let state = client.order_status(FIRST_ID).unwrap().status;
+        assert_eq!(state, OrderState::Held);
+
+        let result = client.cancel_order(FIRST_ID);
+        let status = client.order_status(FIRST_ID).unwrap();
+        if answers {
+            result.unwrap();
+            assert_eq!(status.status, OrderState::Rejected);
+            assert_eq!(status.filled_quantity, 40);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, BrokerError::OrderUnconfirmed { .. }),
+                "{error}"
+            );
+            assert_eq!(status.status, OrderState::Held);
+        }
+        assert_eq!(count(&requests, CANCEL), 1);
+    }
+}
+
+/// The executions hold the full size, but a status names less: a correction is on its
+/// way, and the rest of the order can still be live.
+#[test]
+fn a_cancel_of_an_order_that_only_looks_full_is_sent() {
+    let (client, requests) = connect(|gw, req| match req[0].as_str() {
+        PLACE => {
+            gw.execution(CLIENT_ID, FIRST_ID, "e1.01.01", 100, "run-1");
+            gw.commission("e1.01.01", "1.0");
+            gw.status(FIRST_ID, "Submitted", 60, 40);
+        }
+        CANCEL => {
+            gw.execution(CLIENT_ID, FIRST_ID, "e1.01.02", 60, "run-1");
+            gw.commission("e1.01.02", "0.6");
+            gw.error(FIRST_ID, 202, "Order cancelled");
+            gw.status(FIRST_ID, "Cancelled", 60, 40);
+        }
+        _ => {}
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    client.inner().unwrap().managed_accounts().unwrap();
+    assert!(client.order_status(FIRST_ID).unwrap().is_live());
+
+    client.cancel_order(FIRST_ID).unwrap();
+    assert_eq!(count(&requests, CANCEL), 1);
+    let status = client.order_status(FIRST_ID).unwrap();
+    assert_eq!(
+        (status.status, status.filled_quantity),
+        (OrderState::Cancelled, 60)
+    );
+}
+
+/// After a lost link, a refusal without a status is no proof of the end.
+#[test]
+fn a_cancel_after_a_lost_link_needs_a_status() {
+    let (client, requests) = connect(|gw, req| {
+        if req[0] == PLACE {
+            gw.error(FIRST_ID, 110, "The price does not conform");
+            gw.error(-1, 1100, "Connectivity between IB and TWS has been lost");
+        }
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    client.inner().unwrap().managed_accounts().unwrap();
+    assert!(client.order_status(FIRST_ID).is_err());
+    assert!(client.cancel_order(FIRST_ID).is_err());
+    assert_eq!(count(&requests, CANCEL), 1);
+}
+
+/// A live status can follow a first refusal. The client must still see the notices
+/// that come after it.
+#[test]
+fn a_question_after_a_first_refusal_does_not_lose_the_next_one() {
+    let mut looks = 0;
+    let (client, _) = connect(move |gw, req| {
+        if req[0] != MANAGED_ACCOUNTS {
+            return;
+        }
+        looks += 1;
+        match looks {
+            1 => gw.error(FIRST_ID, 110, "The price does not conform"),
+            2 => gw.status(FIRST_ID, "Submitted", 0, 100),
+            _ => {
+                gw.error(FIRST_ID, 201, "Order rejected");
+                gw.status(FIRST_ID, "Inactive", 0, 100);
+            }
+        }
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    for state in [
+        OrderState::Rejected,
+        OrderState::Submitted,
+        OrderState::Rejected,
+    ] {
+        client.inner().unwrap().managed_accounts().unwrap();
+        assert_eq!(client.order_status(FIRST_ID).unwrap().status, state);
+    }
 }
 
 #[test]

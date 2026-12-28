@@ -51,8 +51,15 @@ checker now finds its use with a wheel from PyPI.
 - When several reports waited together, for example because the program was slow, broker
   0.11.0 could read the refusal of an order before older reports. For an order that IBKR
   held before, `execute_limit_order` could then return `OrderRejected`, or too few filled
-  shares, although more shares had filled. The adapter now reads all reports of an order in
-  the order in which IBKR sent them.
+  shares, although more shares had filled. The adapter now applies a refusal in its
+  true place between the statuses of the order.
+- `cancel_order` returned success, and sent no cancel, when only a notice said that the
+  order was over or when its reports disagreed. `order_status` could still show the order as
+  open. The cancel now goes out unless a status proves the end. Without such a status, the
+  result is `OrderUnconfirmed`; an order that IBKR only refused still counts as over.
+- After a first refusal, the adapter could lose the later notices of the same order. When
+  IBKR accepted the order after all and then refused it again, `order_status` could show
+  `Held` for ever.
 - When a fill arrived while earlier reports still disagreed, the adapter did not wait the
   full two seconds for the final status. The same happened after a correction of only the
   price. In very rare cases it returned `OrderUnconfirmed` too early.

@@ -610,7 +610,7 @@ impl IbkrClient {
     /// client in that account. Nothing was sent then.
     ///
     /// [`BrokerError::OrderUnconfirmed`] when the broker does not confirm within
-    /// 10 s. The order may still be live.
+    /// 10 s, or 2 s for an order that it refused. The order may still be live.
     pub fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError> {
         self.require_own_order(order_id)?;
         let updates = self.lock_updates()?;
@@ -636,26 +636,22 @@ impl IbkrClient {
             started: Instant::now(),
             stop: &|| false,
         };
-        let result = match order_tracker.end() {
-            Some(_) => Ok(()),
-            None => {
-                // A zero timeout sends the cancel at once.
-                match tracker::wait_for_end(&mut wire, &mut order_tracker, order_id, Duration::ZERO)
-                {
-                    // "Never accepted" is no proof for an order that this
-                    // connection did not send.
-                    Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
-                        Err(BrokerError::CancelReject { order_id, reason })
-                    }
-                    // The order is over. Only its price is not sure.
-                    Err(BrokerError::OrderUnconfirmed { .. })
-                        if order_tracker.shares_are_final() =>
-                    {
-                        Ok(())
-                    }
-                    Ok(_) | Err(BrokerError::OrderRejected { .. }) => Ok(()),
-                    Err(e) => Err(e),
+        let result = if order_tracker.shares_are_final() {
+            Ok(())
+        } else {
+            // Also when only a notice ended the order, or its reports disagree: a
+            // status has to tell.
+            match tracker::cancel_and_wait(&mut wire, &mut order_tracker, order_id) {
+                // "Never accepted" is no proof for an order that this connection
+                // did not send.
+                Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
+                    Err(BrokerError::CancelReject { order_id, reason })
                 }
+                // The order is over. An error is only about its price.
+                _ if order_tracker.shares_are_final() => Ok(()),
+                // No status names the end. After a lost connection, that is no proof.
+                Ok(_) | Err(BrokerError::OrderRejected { .. }) => self.require_reliable(),
+                Err(e) => Err(e),
             }
         };
         let LiveWire { notices, queue, .. } = wire;
@@ -823,7 +819,7 @@ impl IbkrClient {
             if !order.apply_notices(self.client_id) {
                 self.mark_unreliable();
             }
-            if order.tracker.end().is_some() {
+            if order.tracker.shares_are_final() {
                 order.notices = NoticeStreams::default();
             }
         }

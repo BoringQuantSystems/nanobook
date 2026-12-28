@@ -54,7 +54,7 @@ def status_when(broker, order_id, state):
     return status
 
 
-def test_the_status_of_an_order_comes_from_the_broker():
+def test_the_status_of_an_order_comes_from_the_broker() -> None:
     with connected("fills") as (broker, requests):
         order_id = buy_100(broker)
         status = status_when(broker, order_id, "Filled")
@@ -66,34 +66,34 @@ def test_the_status_of_an_order_comes_from_the_broker():
     assert placed[0][16:20] == ["BUY", "100", "LMT", "50.5"]
 
 
-def test_a_refused_order_is_rejected():
+def test_a_refused_order_is_rejected() -> None:
     with connected("refuses") as (broker, _):
         status = status_when(broker, buy_100(broker), "Rejected")
     assert status["filled_quantity"] == 0
 
 
-def test_a_refused_order_is_rejected_when_the_question_comes_late():
+def test_a_refused_order_is_rejected_when_the_question_comes_late() -> None:
     with connected("refuses") as (broker, _):
         order_id = buy_100(broker)
         time.sleep(0.5)  # Both reports wait together when the question comes.
         status_when(broker, order_id, "Rejected")
 
 
-def test_a_cancel_returns_when_the_broker_confirms_it():
+def test_a_cancel_returns_when_the_broker_confirms_it() -> None:
     with connected("confirms_cancels_late") as (broker, _):
         order_id = buy_100(broker)
         broker.cancel_order(order_id)
         assert broker.order_status(order_id)["status"] == "Cancelled"
 
 
-def test_a_cancel_without_an_answer_is_an_error():
+def test_a_cancel_without_an_answer_is_an_error() -> None:
     with connected("ignores_cancels") as (broker, _):
         order_id = buy_100(broker)
         with pytest.raises(RuntimeError, match="may still be live"):
             broker.cancel_order(order_id)
 
 
-def test_no_order_goes_out_after_the_gateway_lost_the_servers():
+def test_no_order_goes_out_after_the_gateway_lost_the_servers() -> None:
     with connected("loses_the_servers") as (broker, requests):
         order_id = buy_100(broker)
         deadline = time.monotonic() + 10
@@ -109,21 +109,26 @@ def test_no_order_goes_out_after_the_gateway_lost_the_servers():
     assert [request[0] for request in requests].count("3") == 1
 
 
-def test_an_order_without_a_quantity_is_not_sent():
+def test_an_order_without_a_quantity_is_not_sent() -> None:
     with connected("fills") as (broker, requests):
         with pytest.raises(RuntimeError, match="order error"):
             broker.submit_order("AAPL", "buy", 0, "limit", limit_price_cents=5_050)
     assert all(request[0] != "3" for request in requests)
 
 
-def test_no_order_goes_out_for_a_login_with_two_accounts():
-    with connected("has_two_accounts") as (broker, requests):
-        with pytest.raises(RuntimeError, match="2 accounts"):
-            buy_100(broker)
+def test_no_order_goes_out_for_a_login_with_two_accounts() -> None:
+    with (
+        connected("has_two_accounts") as (broker, requests),
+        pytest.raises(RuntimeError, match="2 accounts"),
+    ):
+        buy_100(broker)
     assert all(request[0] != "3" for request in requests)
 
 
-def test_positions_of_two_accounts_are_an_error():
-    with connected("has_two_accounts") as (broker, _):
-        with pytest.raises(RuntimeError, match="2 accounts"):
-            broker.positions()
+def test_positions_of_two_accounts_are_an_error() -> None:
+    with (
+        connected("has_two_accounts") as (broker, requests),
+        pytest.raises(RuntimeError, match="2 accounts"),
+    ):
+        broker.positions()
+    assert all(request[0] != "61" for request in requests)
