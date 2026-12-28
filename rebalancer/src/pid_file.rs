@@ -175,13 +175,22 @@ fn refuse_foreign_leftovers(pid_path: &Path, scope: Option<&Scope>) -> Result<bo
         // A program without a scope takes over the PID file of another one.
         (None, None) if !scope_path(pid_path).exists() => return Ok(false),
         (_, None) if !has_leftovers(pid_path) => return Ok(false),
-        (_, None) => "a configuration that cannot be read".into(),
+        (_, None) => {
+            // No configuration can match, so only a look at the broker helps.
+            let pid = pid_path.display();
+            return Err(Error::Aborted(format!(
+                "An earlier rebalancer left {pid} or {pid}.scope in this directory, but \
+                 {pid}.scope is missing or cannot be read. So its account and its audit log are \
+                 not known, and its orders can still be open. Look in the broker's own interface, \
+                 cancel what is open there, then remove {pid} and {pid}.scope"
+            )));
+        }
     };
     let pid = pid_path.display();
     Err(Error::Aborted(format!(
         "The last rebalancer in this directory crashed, was stopped by force, or ended with an \
-         order that has no known end. It had {had}. That is not the configuration of this command, and its orders can still be open. Run \
-         `rebalancer recover` or `rebalancer settle` with the configuration file of that \
+         order that has no known end. It had {had}. That is not the configuration of this \
+         command, and its orders can still be open. Run `rebalancer recover` or `rebalancer settle` with the configuration file of that \
          rebalancer. Without that file, look in the broker's own interface, cancel what is open \
          there, then remove {pid} and {pid}.scope"
     )))
@@ -743,6 +752,10 @@ mod tests {
                 }
                 let error = PidFileGuard::create_for(path.clone(), &config).unwrap_err();
                 assert!(error.to_string().contains(&said), "{error}");
+                // The advice can work: no configuration matches an unknown one.
+                let known = text == Some(left_by_other.as_str());
+                assert_eq!(error.to_string().contains("rebalancer recover"), known);
+                assert!(error.to_string().contains("then remove"), "{error}");
                 assert_eq!(path.exists(), has_pid);
                 let left = fs::read_to_string(scope_path(&path)).ok();
                 assert_eq!(left.as_deref(), text);

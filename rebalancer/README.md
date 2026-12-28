@@ -176,10 +176,12 @@ orders only where its own configuration points.
 removes that file when it exits, including after an error. A second file,
 `rebalancer.pid.scope`, has the account, gateway, client id and audit log of that run.
 `rebalancer kill` reads both, and a lock tells whether that process still is a rebalancer.
-After a crash both files stay, and the second one stays while the audit log has an order
-without a known end. `run`, `recover` and `settle` with another configuration then stop
-with exit code 3, until `recover` or `settle` with that configuration has found an end for
-each of its orders. Version 0.10.2 and older have neither, so this `kill` cannot stop
+After a crash both files stay. A crash in the middle of a start can leave only the second
+one, or none. The second one also stays while the audit log has an order without a known
+end. `run`, `recover` and `settle` with another configuration then stop with exit code 3,
+until `recover` or `settle` with that configuration has found an end for each of its
+orders. When the second file is missing or cannot be read, no configuration can do that:
+look at the broker first, then remove both files. Version 0.10.2 and older have neither, so this `kill` cannot stop
 them: stop the old rebalancer and check its open orders **before** you upgrade.
 
 ## Limit prices

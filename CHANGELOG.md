@@ -309,11 +309,27 @@ prices with two decimals.
 
 - The first `run` can stop because of an old order in the audit log. Look at the broker,
   then run `rebalancer settle`.
+- The rebalancer 0.10.2 and older never writes `rebalancer.pid`, so a normal upgrade finds
+  none. When your own program wrote one there, for example with `write_pid_file`, every start
+  and `kill` fail until it is gone. Look at the broker first and cancel what is open there,
+  then remove `rebalancer.pid`.
+- Give each account its own working directory. Two accounts in one directory can block each
+  other (see below).
 
 #### Changed: check your code if
 
 - you start `run` from a scheduler: after an order without a known end, it now fails until
   `recover` or `settle` has ended that order in the log;
+- you use more than one configuration in one directory, for example for two accounts: while
+  the files of an earlier run are left there, `run`, `recover` and `settle` with another
+  account, gateway, client id or audit log fail with exit code 3. The files are left after a
+  crash or a forced stop, and while an order of that run has no known end. `recover` or
+  `settle` with the configuration of that run removes them, when each of its orders is over;
+- you write or copy `rebalancer.pid` yourself: when `rebalancer.pid.scope` is missing or
+  cannot be read, `run`, `recover`, `settle` and `kill` fail. Look at the broker, then remove
+  both files;
+- you call `PidFileGuard::create`: it now also fails while a `rebalancer.pid.scope` is there.
+  `PidFileGuard::create_for` is new and takes the configuration;
 - you build a `DanglingOrder`: it has the new field `client_order_id`;
 - you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
   new last argument `stop`;

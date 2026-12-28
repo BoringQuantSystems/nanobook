@@ -774,6 +774,9 @@ fn is_runner(pid_path: &Path, pid: u32) -> Result<bool> {
     Ok(matches!(state, RunState::Held { pid: Ok(named) } if named == pid))
 }
 
+/// Said of a rebalancer without a scope that can be read.
+const NOT_NAMED: &str = "a configuration that it did not name";
+
 /// What a kill found out about the rebalancers of this directory.
 #[derive(Debug, Default)]
 struct Found {
@@ -793,7 +796,7 @@ impl Found {
             (Some(runner), Ok(kill)) if runner == *kill => return,
             (Some(runner), Ok(kill)) => runner.told_apart_from(kill),
             (Some(runner), Err(_)) => runner.to_string(),
-            (None, _) => "a configuration that it did not name".into(),
+            (None, _) => NOT_NAMED.into(),
         };
         if !self.not_checked.contains(&had) {
             self.not_checked.push(had);
@@ -805,10 +808,13 @@ impl Found {
         if self.not_checked.is_empty() {
             return result;
         }
-        let next = if cfg!(feature = "guaranteed_kill_switch") {
-            "Run the kill again"
+        let next = if self.not_checked.iter().all(|had| had == NOT_NAMED) {
+            // No configuration can match.
+            ""
+        } else if cfg!(feature = "guaranteed_kill_switch") {
+            "Run the kill again with the configuration file of that rebalancer. "
         } else {
-            "Run `rebalancer recover`"
+            "Run `rebalancer recover` with the configuration file of that rebalancer. "
         };
         let before = match result {
             Ok(()) => String::new(),
@@ -818,8 +824,7 @@ impl Found {
         Err(Error::Aborted(format!(
             "{before}The rebalancer that is gone did not have the configuration of this kill. It \
              had {}. So its orders were not checked and can still be open. Look in the broker's \
-             own interface and cancel what is open there. {next} with the configuration file of \
-             that rebalancer. If its orders are over and {pid} or {pid}.scope is still there, \
+             own interface and cancel what is open there. {next}If its orders are over and {pid} or {pid}.scope is still there, \
              remove both files",
             self.not_checked.join("; and another one had "),
             pid = pid_file::DEFAULT_PID_FILE,
@@ -2728,6 +2733,7 @@ timeout_secs = {timeout_secs}
         .unwrap_err()
         .to_string();
         assert!(error.contains("It had account *4321"), "{error}");
+        assert!(error.contains("with the configuration file of"), "{error}");
         let events = crate::audit::parse_audit_events(&dir.path().join("audit.jsonl")).unwrap();
         let completed = events.iter().find(|e| e.event == "kill_completed").unwrap();
         assert!(completed.data.to_string().contains("not checked"));
@@ -2752,7 +2758,11 @@ timeout_secs = {timeout_secs}
             }
             let stopped = stop_all_runners(&config, pid_path, stop).unwrap();
             let error = stopped.found.with_not_checked(Ok(())).unwrap_err();
-            assert!(error.to_string().contains("did not name"), "{error}");
+            let error = error.to_string();
+            assert!(error.contains("did not name"), "{error}");
+            // No configuration can match, so the error does not send for one.
+            assert!(!error.contains("configuration file of"), "{error}");
+            assert!(error.contains("remove both files"), "{error}");
         }
         std::fs::write(pid_file::scope_path(pid_path), said).unwrap();
 
