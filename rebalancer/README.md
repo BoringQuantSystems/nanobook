@@ -66,7 +66,7 @@ Known limits:
   other, and both can buy. Always start the rebalancer in the same directory.
 - The working directory must be on a local disk. Some network disks cannot promise that a
   new file is still there after a power cut. On such a disk, `run`, `recover` and `settle`
-  stop with an error.
+  stop with an error. On Windows nothing checks this.
 - The account can hold US-dollar stocks only. With an option, a bond, a stock in another
   currency or a symbol of more than 8 bytes, `run`, `positions` and `reconcile` stop and
   name that position. `recover` leaves it out, with a warning in the log.

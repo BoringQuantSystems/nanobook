@@ -2,7 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use nanobook::Symbol;
 use serde::Serialize;
@@ -183,23 +183,26 @@ fn write_audit_event(path: &Path, event: &AuditEvent) {
     }
 }
 
-/// Bring the name of `path` in its directory to the disk, which a sync of the file
-/// itself does not do. Without it, a power cut can take a new log away, and with it
-/// the order that is about to be sent. Windows has no such call.
+/// The directory that has the name of an existing file. `path` can be a link to it.
+fn directory_of(path: &Path) -> std::io::Result<PathBuf> {
+    let mut file = path.canonicalize()?;
+    file.pop();
+    Ok(file)
+}
+
+/// Bring the name of an existing file in its directory to the disk, which a sync of
+/// the file itself does not do. Without it, a power cut can take a new log away, and
+/// with it the order that is about to be sent. Windows has no such call.
 fn sync_directory_of(path: &Path) -> std::io::Result<()> {
     if !cfg!(unix) {
         return Ok(());
     }
-    let parent = match path.parent() {
-        Some(parent) if parent != Path::new("") => parent,
-        _ => Path::new("."),
-    };
-    let sync = || std::fs::File::open(parent)?.sync_all();
+    let sync = || std::fs::File::open(directory_of(path)?)?.sync_all();
     sync().map_err(|error| {
         let text = format!(
-            "the directory {} cannot be brought to the disk: {error}. Make it readable for \
+            "the directory of {} cannot be brought to the disk: {error}. Make it readable for \
              this user, or use a log on a local disk",
-            parent.display()
+            path.display()
         );
         std::io::Error::new(error.kind(), text)
     })
@@ -307,7 +310,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
     }
 
-    /// The directory `/proc/self/fd` refuses the sync, as some network disks do.
+    /// This file has no name in any directory, so none can be brought to the disk.
     #[test]
     #[cfg(target_os = "linux")]
     fn no_number_is_taken_in_a_new_log_that_a_power_cut_can_take_away() {
@@ -317,11 +320,23 @@ mod tests {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         let taken = take_sequence(Path::new(&path), Symbol::new("BTC"), 7, "cid-7");
         let error = taken.unwrap_err().to_string();
-        assert!(error.contains("/proc/self/fd cannot be brought"), "{error}");
+        assert!(error.contains("cannot be brought to the disk"), "{error}");
+        assert!(error.contains(&path), "{error}");
         assert_eq!(file.metadata().unwrap().len(), 0);
+    }
 
+    #[test]
+    #[cfg(unix)]
+    fn the_directory_of_a_log_behind_a_link_is_the_one_that_has_the_file() {
+        let (links, logs) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let (link, log) = (links.path().join("log"), logs.path().join("audit.jsonl"));
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        take(&link, 7, "cid-7");
+        assert!(check_audit_log_for_sequence(&log, 7).unwrap());
+        let real = logs.path().canonicalize().unwrap();
+        assert_eq!(directory_of(&link).unwrap(), real);
         // The file name alone is a path too.
-        sync_directory_of(Path::new("audit.jsonl")).unwrap();
+        sync_directory_of(Path::new("Cargo.toml")).unwrap();
     }
 
     #[test]

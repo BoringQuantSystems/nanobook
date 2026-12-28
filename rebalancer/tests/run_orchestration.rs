@@ -19,6 +19,7 @@ use nanobook_rebalancer::target::TargetSpec;
 
 struct ScriptedBroker {
     executes: RefCell<Vec<(String, BrokerSide, u64, i64)>>,
+    client_order_ids: RefCell<Vec<String>>,
     cancels: RefCell<Vec<u64>>,
     pid_during_execute: RefCell<Option<u32>>,
     pid_path: std::path::PathBuf,
@@ -42,6 +43,7 @@ impl ScriptedBroker {
     fn new(workdir: &std::path::Path, shutdown: ShutdownFlag, outcomes: Vec<ExecOutcome>) -> Self {
         Self {
             executes: RefCell::new(Vec::new()),
+            client_order_ids: RefCell::new(Vec::new()),
             cancels: RefCell::new(Vec::new()),
             pid_during_execute: RefCell::new(None),
             pid_path: workdir.join(DEFAULT_PID_FILE),
@@ -112,7 +114,7 @@ impl BrokerGateway for ScriptedBroker {
         side: BrokerSide,
         shares: u64,
         limit_price_cents: i64,
-        _client_order_id: Option<&ClientOrderId>,
+        client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
         _stop: &dyn Fn() -> bool,
     ) -> nanobook_rebalancer::broker::BrokerResult<OrderResult> {
@@ -127,6 +129,8 @@ impl BrokerGateway for ScriptedBroker {
             shares,
             limit_price_cents,
         ));
+        let id = client_order_id.expect("each order has an id").as_str();
+        self.client_order_ids.borrow_mut().push(id.to_string());
         let index = self.executes.borrow().len() - 1;
         if self.shutdown_on_first {
             self.shutdown.request_shutdown();
@@ -497,11 +501,12 @@ fn rebalancers_that_differ_send_orders_with_other_ids() {
         let before = count();
         let shutdown = ShutdownFlag::new();
         let filled = (0..3).map(|_| ExecOutcome::Filled).collect();
+        let broker = ScriptedBroker::new(dir, shutdown.clone(), filled);
         run_with_client(
             &config,
             &spec_three(),
             &opts(true, false, false),
-            &ScriptedBroker::new(dir, shutdown.clone(), filled),
+            &broker,
             &shutdown,
             dir,
             &mut || Ok(true),
@@ -513,6 +518,8 @@ fn rebalancers_that_differ_send_orders_with_other_ids() {
             .map(str::to_string)
             .collect();
         assert_eq!(ids.len(), 3);
+        let sent = broker.client_order_ids.into_inner();
+        assert_eq!(ids, sent.into_iter().collect(), "the log has what was sent");
         ids
     };
     let first = ids_of(dir.path(), |_| {});

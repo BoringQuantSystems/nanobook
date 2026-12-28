@@ -249,6 +249,7 @@ prices with two decimals.
 - After a power cut, a new audit log (also the one of the Binance adapter) or
   `rebalancer.pid.scope` could be missing, because only the file was brought to the disk and
   not its name in the directory. When a disk refuses that for the log, no order is sent.
+  On Windows there is no such call, so nothing changes there.
 - With an audit log path such as `gone/../logs`, where `gone` did not exist, `run` looked for old
   orders under a name without a file, then wrote to the real log. So it could send an order
   a second time. The path is now resolved once, before anything reads it. A path that is not
@@ -337,7 +338,7 @@ prices with two decimals.
   used two like that, look up such orders by hand.
 - Keep the working directory on a local disk. On one that cannot promise that a new file
   survives a power cut, as some network disks, `run`, `recover` and `settle` now stop. `kill`
-  goes on.
+  goes on. On Windows nothing checks this.
 - Give each account its own working directory. Two accounts in one directory can block each
   other (see below).
 
