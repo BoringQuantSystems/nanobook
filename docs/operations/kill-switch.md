@@ -76,7 +76,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - When a scheduler starts the next runner during the kill, stop that one too. After five runners in a row, `kill` fails and does not ask the broker: stop the scheduler first.
 
 2. **Forceful broker-cancel phase**
-   - Runs also after a clean exit and when no runner was alive. It does not run when the graceful phase ended with an error: then nothing was cancelled, so cancel in the broker's own interface.
+   - Runs also after a clean exit and when no runner was alive. It does not run when the graceful phase ended with an error: then nothing was cancelled, and a runner can still be alive and send orders. Stop the scheduler and the runner by hand, make sure that no runner is left, and only then cancel the open orders in the broker's own interface.
    - Holds the run lock from the end of the last runner on, so that no new run can start in the meantime.
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders, including those that IBKR holds as inactive.
