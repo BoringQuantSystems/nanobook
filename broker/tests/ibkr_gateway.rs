@@ -10,6 +10,8 @@
 mod random_lookup;
 #[path = "../src/random_tape.rs"]
 mod random_tape;
+#[path = "ibkr_gateway/random_waiting.rs"]
+mod random_waiting;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -219,6 +221,14 @@ fn buy_100(
     client: &IbkrClient,
     timeout: Duration,
 ) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
+    buy_100_until(client, timeout, &|| false)
+}
+
+fn buy_100_until(
+    client: &IbkrClient,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
     client.execute_limit_order(
         aapl(),
         BrokerSide::Buy,
@@ -226,7 +236,7 @@ fn buy_100(
         5_050,
         Some(&ClientOrderId::new("run-1").unwrap()),
         timeout,
-        &|| false,
+        stop,
     )
 }
 
@@ -258,33 +268,26 @@ fn an_order_needs_an_account_when_the_login_has_several() {
         }
     };
     // Some gateways end the list with a comma. An empty list proves nothing.
-    for (accounts, is_sent) in [
+    for (login, is_sent) in [
         ("DU1,DU2", false),
         ("DU1,DU2,", false),
         ("", false),
         ("DU1,", true),
     ] {
-        let (client, log, _) = connect_login(accounts, 1, fills);
+        let (client, log, _) = connect_login(login, 1, fills);
         let submitted = client.submit_order(&limit_order("run-1"));
         let executed = buy_100(&client, LONG);
-        assert_eq!(submitted.is_ok(), is_sent, "{accounts}: {submitted:?}");
-        assert_eq!(executed.is_ok(), is_sent, "{accounts}: {executed:?}");
+        assert_eq!(submitted.is_ok(), is_sent, "{login}: {submitted:?}");
+        assert_eq!(executed.is_ok(), is_sent, "{login}: {executed:?}");
         if !is_sent {
-            assert!(
-                matches!(submitted, Err(BrokerError::Other(_))),
-                "{accounts}"
-            );
-            assert!(matches!(executed, Err(BrokerError::Other(_))), "{accounts}");
+            assert!(matches!(submitted, Err(BrokerError::Other(_))), "{login}");
+            assert!(matches!(executed, Err(BrokerError::Other(_))), "{login}");
         }
-        assert_eq!(
-            count(&log, PLACE),
-            if is_sent { 2 } else { 0 },
-            "{accounts}"
-        );
-        assert!(client.is_reliable(), "{accounts}");
+        assert_eq!(count(&log, PLACE), if is_sent { 2 } else { 0 }, "{login}");
+        assert!(client.is_reliable(), "{login}");
         if !is_sent {
-            assert!(client.positions().is_err(), "{accounts}");
-            assert!(client.account_summary().is_err(), "{accounts}");
+            assert!(client.positions().is_err(), "{login}");
+            assert!(client.account_summary().is_err(), "{login}");
         }
     }
 
@@ -548,8 +551,8 @@ fn a_submitted_order_shows_a_later_refusal() {
     }
 }
 
-/// The program asks only after all reports are there. The refusal and `Inactive`
-/// arrive in either order.
+/// The program asks only after all reports are there. An `Inactive` from before
+/// the refusal can miss a fill, so that order still counts as open.
 #[test]
 fn a_refused_order_is_rejected_when_the_question_comes_late() {
     for refusal_first in [true, false] {
@@ -570,11 +573,12 @@ fn a_refused_order_is_rejected_when_the_question_comes_late() {
         // reports wait together.
         client.inner().unwrap().managed_accounts().unwrap();
         let state = client.order_status(FIRST_ID).unwrap().status;
-        assert_eq!(
-            state,
-            OrderState::Rejected,
-            "refusal first: {refusal_first}"
-        );
+        let expected = if refusal_first {
+            OrderState::Rejected
+        } else {
+            OrderState::Held
+        };
+        assert_eq!(state, expected, "refusal first: {refusal_first}");
     }
 }
 

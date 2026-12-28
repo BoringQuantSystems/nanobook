@@ -47,8 +47,12 @@ checker now finds its use with a wheel from PyPI.
 
 - An order that IBKR refused could show `OrderState::Held` for ever instead of `Rejected`,
   when the program asked for the status only after the refusal. `execute_limit_order` could
-  return `OrderUnconfirmed` for such an order. The adapter now reads a refusal and the
-  `Inactive` status after it in the order in which IBKR sent them.
+  return `OrderUnconfirmed` for such an order.
+- When several reports waited together, for example because the program was slow, broker
+  0.11.0 could read the refusal of an order before older reports. For an order that IBKR
+  held before, `execute_limit_order` could then return `OrderRejected`, or too few filled
+  shares, although more shares had filled. The adapter now reads all reports of an order in
+  the order in which IBKR sent them.
 - When a fill arrived while earlier reports still disagreed, the adapter did not wait the
   full two seconds for the final status. The same happened after a correction of only the
   price. In very rare cases it returned `OrderUnconfirmed` too early.
@@ -76,12 +80,13 @@ found no IBKR document that says that no fill can be reported after it. When a h
 refused and no status follows, the result is `OrderUnconfirmed`, and `order_status` still
 shows `Held`: look at the order in TWS.
 
-In the first two points, a finished order looked open, and no order was sent twice. The
-faults with a wrong number of shares can lead to a wrong next order. They showed only in
-tests with random messages, about once in 100 million sequences, and in reviews of the code.
-If you use broker 0.11.0, update. After a lost connection, compare the positions with TWS
-before the next order. The rebalancer has no change of its own: its new version makes sure
-that every installation gets this broker.
+The faults with a wrong number of shares can lead to a wrong next order. We found them
+in tests with simulated messages and in reviews of the code. The one with the lost
+connection is very rare there. The one with the waiting reports comes easily when a held
+order is refused and the program reads late. If you use broker 0.11.0, update. After a
+refusal of a held order or a lost connection, compare the positions with TWS before the
+next order. The rebalancer has no change of its own: its new version makes sure that
+every installation gets this broker.
 
 ### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
 

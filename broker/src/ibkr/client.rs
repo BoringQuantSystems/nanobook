@@ -7,6 +7,8 @@
 //! commission in the order of arrival, also after a cancel request. The stream
 //! of a single order stops at the cancel, so it only supplies the notices,
 //! which are the one report type that the global stream does not tie to an order.
+//! The statuses in that stream tell where each notice belongs: it counts after as
+//! many statuses of the global stream as came before it in its own.
 //!
 //! # Lost connection
 //!
@@ -136,12 +138,11 @@ struct SentOrder {
 }
 
 impl SentOrder {
-    /// Apply the waiting notices. Returns false when a stream broke.
-    fn apply_notices(&mut self) -> bool {
-        let mut queue = VecDeque::new();
-        let intact = self.notices.drain(&mut queue);
-        for event in &queue {
-            self.tracker.apply(event);
+    /// Apply the notices that are due. Returns false when a stream broke.
+    fn apply_notices(&mut self, client_id: i32) -> bool {
+        let intact = self.notices.collect(client_id);
+        while let Some(event) = self.notices.next_due() {
+            self.tracker.apply(&event);
         }
         intact
     }
@@ -155,35 +156,77 @@ impl SentOrder {
 struct NoticeStreams {
     placed: Option<Subscription<PlaceOrder>>,
     cancels: Vec<Subscription<CancelOrder>>,
+    /// The notices that are not applied yet, each with the number of statuses
+    /// that came before it.
+    waiting: VecDeque<(usize, OrderEvent)>,
+    /// Statuses of the order in these streams, and in the global stream.
+    own_statuses: usize,
+    global_statuses: usize,
 }
 
 impl NoticeStreams {
-    /// Move the waiting notices to `out`. Returns false when a stream broke.
-    fn drain(&self, out: &mut VecDeque<OrderEvent>) -> bool {
-        let mut push = |notice: ibapi::messages::Notice| {
-            out.push_back(OrderEvent::Notice {
+    fn new(placed: Subscription<PlaceOrder>) -> Self {
+        Self {
+            placed: Some(placed),
+            ..Self::default()
+        }
+    }
+
+    /// Read what waits in the streams. Returns false when a stream broke.
+    ///
+    /// `ibapi` hands out one message after the other. So everything that IBKR sent
+    /// before a report of the global stream is here once that report is read.
+    fn collect(&mut self, client_id: i32) -> bool {
+        let Self {
+            placed,
+            cancels,
+            waiting,
+            own_statuses,
+            ..
+        } = self;
+        let mut push = |own_statuses: usize, notice: ibapi::messages::Notice| {
+            let event = OrderEvent::Notice {
                 code: notice.code,
                 message: redact_ids(&notice.message),
-            });
+            };
+            waiting.push_back((own_statuses, event));
         };
         let mut intact = true;
-        if let Some(stream) = &self.placed {
+        if let Some(stream) = placed {
             while let Some(update) = stream.try_next() {
-                if let PlaceOrder::Message(notice) = update {
-                    push(notice);
+                match update {
+                    PlaceOrder::Message(notice) => push(*own_statuses, notice),
+                    PlaceOrder::OrderStatus(s) if s.client_id == client_id => *own_statuses += 1,
+                    _ => {}
                 }
             }
             intact &= stream.error().is_none();
         }
-        for stream in &self.cancels {
+        for stream in cancels {
             while let Some(update) = stream.try_next() {
-                if let CancelOrder::Notice(notice) = update {
-                    push(notice);
+                match update {
+                    CancelOrder::Notice(notice) => push(*own_statuses, notice),
+                    CancelOrder::OrderStatus(s) if s.client_id == client_id => *own_statuses += 1,
+                    CancelOrder::OrderStatus(_) => {}
                 }
             }
             intact &= stream.error().is_none();
         }
         intact
+    }
+
+    /// The next notice whose earlier statuses are all applied.
+    fn next_due(&mut self) -> Option<OrderEvent> {
+        let (earlier, _) = self.waiting.front()?;
+        if *earlier > self.global_statuses {
+            return None;
+        }
+        self.waiting.pop_front().map(|(_, event)| event)
+    }
+
+    /// Count a report of the global stream about this order.
+    fn count(&mut self, event: &OrderEvent) {
+        self.global_statuses += usize::from(matches!(event, OrderEvent::Status { .. }));
     }
 }
 
@@ -527,10 +570,7 @@ impl IbkrClient {
             client: self,
             updates,
             order_id,
-            notices: NoticeStreams {
-                placed: Some(placed),
-                cancels: Vec::new(),
-            },
+            notices: NoticeStreams::new(placed),
             queue: VecDeque::new(),
             started,
             stop,
@@ -758,10 +798,7 @@ impl IbkrClient {
                 symbol,
                 client_order_id: Some(ib_order.order_ref.clone()).filter(|r| !r.is_empty()),
                 tracker: OrderTracker::new(ib_order.total_quantity),
-                notices: NoticeStreams {
-                    placed: Some(placed),
-                    cancels: Vec::new(),
-                },
+                notices: NoticeStreams::new(placed),
             },
         );
         let side = match side {
@@ -783,7 +820,7 @@ impl IbkrClient {
         }
         let mut sent = self.lock_sent()?;
         for order in sent.values_mut() {
-            if !order.apply_notices() {
+            if !order.apply_notices(self.client_id) {
                 self.mark_unreliable();
             }
             if order.tracker.end().is_some() {
@@ -860,11 +897,11 @@ impl IbkrClient {
                 None => order.tracker.end().is_none() || !order.tracker.is_settled(),
             };
             if concerns {
-                // The notices go first, as in the wait for the end of an order.
-                if !order.apply_notices() {
+                if !order.apply_notices(self.client_id) {
                     self.mark_unreliable();
                 }
                 order.tracker.apply(&event);
+                order.notices.count(&event);
             }
         }
         Ok(())
@@ -1508,6 +1545,14 @@ struct LiveWire<'a> {
     stop: &'a dyn Fn() -> bool,
 }
 
+impl LiveWire<'_> {
+    fn queue_notices(&mut self) {
+        while let Some(notice) = self.notices.next_due() {
+            self.queue.push_back(notice);
+        }
+    }
+}
+
 impl OrderWire for LiveWire<'_> {
     fn poll(&mut self, wait: Duration) -> Poll {
         if let Some(event) = self.queue.pop_front() {
@@ -1521,10 +1566,10 @@ impl OrderWire for LiveWire<'_> {
             Err(e) => return Poll::Lost(redact_ids(&e.to_string())),
         };
         let idle = update.is_none();
-        // The notices go first: one that IBKR sent before this report is in its
-        // stream by now. In the other order, a refusal and the `Inactive` that
-        // follows it would look like the refusal of a held order.
-        let intact = self.notices.drain(&mut self.queue);
+        // The order of the messages decides: a status before the refusal can miss
+        // a fill, and a status after it is the end.
+        let intact = self.notices.collect(self.client.client_id);
+        self.queue_notices();
         if let Some(update) = update {
             if let Err(e) = self.client.note(&update) {
                 return Poll::Lost(redact_ids(&e.to_string()));
@@ -1538,7 +1583,9 @@ impl OrderWire for LiveWire<'_> {
             if let Some((id, event)) = order_event(&update, self.client.client_id)
                 && id.is_none_or(|id| id == self.order_id)
             {
+                self.notices.count(&event);
                 self.queue.push_back(event);
+                self.queue_notices();
             }
         }
         if let Some(event) = self.queue.pop_front() {
