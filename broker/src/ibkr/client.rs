@@ -7,6 +7,8 @@
 //! commission in the order of arrival, also after a cancel request. The stream
 //! of a single order stops at the cancel, so it only supplies the notices,
 //! which are the one report type that the global stream does not tie to an order.
+//! The statuses in that stream tell where each notice belongs: it counts after as
+//! many statuses of the global stream as came before it in its own.
 //!
 //! # Lost connection
 //!
@@ -135,6 +137,17 @@ struct SentOrder {
     notices: NoticeStreams,
 }
 
+impl SentOrder {
+    /// Apply the notices that are due. Returns false when a stream broke.
+    fn apply_notices(&mut self, client_id: i32) -> bool {
+        let intact = self.notices.collect(client_id);
+        while let Some(event) = self.notices.next_due() {
+            self.tracker.apply(&event);
+        }
+        intact
+    }
+}
+
 /// The per-order streams. The newest one receives the notices for the order.
 ///
 /// All of them stay open until the order is final: dropping an old one also
@@ -143,35 +156,77 @@ struct SentOrder {
 struct NoticeStreams {
     placed: Option<Subscription<PlaceOrder>>,
     cancels: Vec<Subscription<CancelOrder>>,
+    /// The notices that are not applied yet, each with the number of statuses
+    /// that came before it.
+    waiting: VecDeque<(usize, OrderEvent)>,
+    /// Statuses of the order in these streams, and in the global stream.
+    own_statuses: usize,
+    global_statuses: usize,
 }
 
 impl NoticeStreams {
-    /// Move the waiting notices to `out`. Returns false when a stream broke.
-    fn drain(&self, out: &mut VecDeque<OrderEvent>) -> bool {
-        let mut push = |notice: ibapi::messages::Notice| {
-            out.push_back(OrderEvent::Notice {
+    fn new(placed: Subscription<PlaceOrder>) -> Self {
+        Self {
+            placed: Some(placed),
+            ..Self::default()
+        }
+    }
+
+    /// Read what waits in the streams. Returns false when a stream broke.
+    ///
+    /// `ibapi` hands out one message after the other. So everything that IBKR sent
+    /// before a report of the global stream is here once that report is read.
+    fn collect(&mut self, client_id: i32) -> bool {
+        let Self {
+            placed,
+            cancels,
+            waiting,
+            own_statuses,
+            ..
+        } = self;
+        let mut push = |own_statuses: usize, notice: ibapi::messages::Notice| {
+            let event = OrderEvent::Notice {
                 code: notice.code,
                 message: redact_ids(&notice.message),
-            });
+            };
+            waiting.push_back((own_statuses, event));
         };
         let mut intact = true;
-        if let Some(stream) = &self.placed {
+        if let Some(stream) = placed {
             while let Some(update) = stream.try_next() {
-                if let PlaceOrder::Message(notice) = update {
-                    push(notice);
+                match update {
+                    PlaceOrder::Message(notice) => push(*own_statuses, notice),
+                    PlaceOrder::OrderStatus(s) if s.client_id == client_id => *own_statuses += 1,
+                    _ => {}
                 }
             }
             intact &= stream.error().is_none();
         }
-        for stream in &self.cancels {
+        for stream in cancels {
             while let Some(update) = stream.try_next() {
-                if let CancelOrder::Notice(notice) = update {
-                    push(notice);
+                match update {
+                    CancelOrder::Notice(notice) => push(*own_statuses, notice),
+                    CancelOrder::OrderStatus(s) if s.client_id == client_id => *own_statuses += 1,
+                    CancelOrder::OrderStatus(_) => {}
                 }
             }
             intact &= stream.error().is_none();
         }
         intact
+    }
+
+    /// The next notice whose earlier statuses are all applied.
+    fn next_due(&mut self) -> Option<OrderEvent> {
+        let (earlier, _) = self.waiting.front()?;
+        if *earlier > self.global_statuses {
+            return None;
+        }
+        self.waiting.pop_front().map(|(_, event)| event)
+    }
+
+    /// Count a report of the global stream about this order.
+    fn count(&mut self, event: &OrderEvent) {
+        self.global_statuses += usize::from(matches!(event, OrderEvent::Status { .. }));
     }
 }
 
@@ -218,6 +273,9 @@ pub struct IbkrClient {
     /// Account that this client trades and reads. `None`: the only account of
     /// the login; a login with several accounts is then refused.
     account: Option<String>,
+    /// Number of accounts of the login, as the gateway named them after the
+    /// connection.
+    login_accounts: usize,
     /// Set when reports may be missing. Only a reconnect clears it.
     unreliable: AtomicBool,
     sent: Mutex<HashMap<i32, SentOrder>>,
@@ -241,23 +299,25 @@ fn open_connection(
     host: &str,
     port: u16,
     client_id: i32,
-) -> Result<(Client, Subscription<OrderUpdate>), ibapi::Error> {
+) -> Result<(Client, Subscription<OrderUpdate>, usize), ibapi::Error> {
     let client = Client::connect(&format!("{host}:{port}"), client_id)?;
     // Open the stream before any order, so that no report is missed.
     let updates = client.order_update_stream()?;
-    Ok((client, updates))
+    let login_accounts = client.managed_accounts()?.len();
+    Ok((client, updates, login_accounts))
 }
 
 impl IbkrClient {
     /// Connect to IB Gateway/TWS.
     pub fn connect(host: &str, port: u16, client_id: i32) -> Result<Self, BrokerError> {
         info!("Connecting to IB Gateway at {host}:{port}...");
-        let (client, updates) = open_connection(host, port, client_id).map_err(|e| {
-            BrokerError::Connection(format!(
-                "failed to connect to {host}:{port}: {}",
-                redacted(&e)
-            ))
-        })?;
+        let (client, updates, login_accounts) =
+            open_connection(host, port, client_id).map_err(|e| {
+                BrokerError::Connection(format!(
+                    "failed to connect to {host}:{port}: {}",
+                    redacted(&e)
+                ))
+            })?;
 
         info!("Connected (client_id={client_id})");
         Ok(Self {
@@ -265,6 +325,7 @@ impl IbkrClient {
             client: Some(client),
             client_id,
             account: None,
+            login_accounts,
             unreliable: AtomicBool::new(false),
             sent: Mutex::new(HashMap::new()),
             listed: Mutex::new(HashSet::new()),
@@ -374,17 +435,19 @@ impl IbkrClient {
         self.close();
 
         // Establish new connection
-        let (client, updates) = open_connection(host, port, client_id).map_err(|e| {
-            BrokerError::Connection(format!(
-                "failed to reconnect to {host}:{port}: {}",
-                redacted(&e)
-            ))
-        })?;
+        let (client, updates, login_accounts) =
+            open_connection(host, port, client_id).map_err(|e| {
+                BrokerError::Connection(format!(
+                    "failed to reconnect to {host}:{port}: {}",
+                    redacted(&e)
+                ))
+            })?;
 
         info!("Reconnected (client_id={client_id})");
         self.updates = Mutex::new(Some(updates));
         self.client = Some(client);
         self.client_id = client_id;
+        self.login_accounts = login_accounts;
         self.unreliable.store(false, Ordering::SeqCst);
 
         // Clear local caches on reconnect to avoid stale callback/order state.
@@ -445,7 +508,8 @@ impl IbkrClient {
     /// # Errors
     ///
     /// [`BrokerError::OrderUnconfirmed`] when the connection failed during the
-    /// send. The order may then be live. For any other error nothing was sent.
+    /// send. The order may then be live. For any other error nothing was sent,
+    /// also when the login has several accounts and none is set.
     pub fn submit_order(&self, order: &BrokerOrder) -> Result<OrderId, BrokerError> {
         let updates = self.lock_updates()?;
         let updates = updates.as_ref().ok_or_else(not_connected)?;
@@ -506,10 +570,7 @@ impl IbkrClient {
             client: self,
             updates,
             order_id,
-            notices: NoticeStreams {
-                placed: Some(placed),
-                cancels: Vec::new(),
-            },
+            notices: NoticeStreams::new(placed),
             queue: VecDeque::new(),
             started,
             stop,
@@ -549,7 +610,7 @@ impl IbkrClient {
     /// client in that account. Nothing was sent then.
     ///
     /// [`BrokerError::OrderUnconfirmed`] when the broker does not confirm within
-    /// 10 s. The order may still be live.
+    /// 10 s, or 2 s for an order that it refused. The order may still be live.
     pub fn cancel_order(&self, order_id: i32) -> Result<(), BrokerError> {
         self.require_own_order(order_id)?;
         let updates = self.lock_updates()?;
@@ -575,26 +636,22 @@ impl IbkrClient {
             started: Instant::now(),
             stop: &|| false,
         };
-        let result = match order_tracker.end() {
-            Some(_) => Ok(()),
-            None => {
-                // A zero timeout sends the cancel at once.
-                match tracker::wait_for_end(&mut wire, &mut order_tracker, order_id, Duration::ZERO)
-                {
-                    // "Never accepted" is no proof for an order that this
-                    // connection did not send.
-                    Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
-                        Err(BrokerError::CancelReject { order_id, reason })
-                    }
-                    // The order is over. Only its price is not sure.
-                    Err(BrokerError::OrderUnconfirmed { .. })
-                        if order_tracker.shares_are_final() =>
-                    {
-                        Ok(())
-                    }
-                    Ok(_) | Err(BrokerError::OrderRejected { .. }) => Ok(()),
-                    Err(e) => Err(e),
+        let result = if order_tracker.shares_are_final() {
+            Ok(())
+        } else {
+            // Also when only a notice ended the order, or its reports disagree: a
+            // status has to tell.
+            match tracker::cancel_and_wait(&mut wire, &mut order_tracker, order_id) {
+                // "Never accepted" is no proof for an order that this connection
+                // did not send.
+                Err(BrokerError::OrderRejected { reason, .. }) if symbol.is_none() => {
+                    Err(BrokerError::CancelReject { order_id, reason })
                 }
+                // The order is over. An error is only about its price.
+                _ if order_tracker.shares_are_final() => Ok(()),
+                // No status names the end. After a lost connection, that is no proof.
+                Ok(_) | Err(BrokerError::OrderRejected { .. }) => self.require_reliable(),
+                Err(e) => Err(e),
             }
         };
         let LiveWire { notices, queue, .. } = wire;
@@ -668,6 +725,17 @@ impl IbkrClient {
             })
     }
 
+    /// Fail when no account is chosen and the login does not have exactly one.
+    fn require_an_account(&self) -> Result<(), BrokerError> {
+        if self.account.is_none() && self.login_accounts != 1 {
+            return Err(BrokerError::Other(format!(
+                "the login has {} accounts; set the account id",
+                self.login_accounts
+            )));
+        }
+        Ok(())
+    }
+
     /// Give the order an id and an account, and send it.
     fn send(
         &self,
@@ -675,6 +743,7 @@ impl IbkrClient {
         ib_order: &mut Order,
     ) -> Result<(i32, Subscription<PlaceOrder>), BrokerError> {
         self.require_reliable()?;
+        self.require_an_account()?;
         if let Some(account) = &self.account {
             ib_order.account = account.clone();
         }
@@ -725,10 +794,7 @@ impl IbkrClient {
                 symbol,
                 client_order_id: Some(ib_order.order_ref.clone()).filter(|r| !r.is_empty()),
                 tracker: OrderTracker::new(ib_order.total_quantity),
-                notices: NoticeStreams {
-                    placed: Some(placed),
-                    cancels: Vec::new(),
-                },
+                notices: NoticeStreams::new(placed),
             },
         );
         let side = match side {
@@ -750,14 +816,10 @@ impl IbkrClient {
         }
         let mut sent = self.lock_sent()?;
         for order in sent.values_mut() {
-            let mut queue = VecDeque::new();
-            if !order.notices.drain(&mut queue) {
+            if !order.apply_notices(self.client_id) {
                 self.mark_unreliable();
             }
-            for event in &queue {
-                order.tracker.apply(event);
-            }
-            if order.tracker.end().is_some() {
+            if order.tracker.shares_are_final() {
                 order.notices = NoticeStreams::default();
             }
         }
@@ -831,7 +893,11 @@ impl IbkrClient {
                 None => order.tracker.end().is_none() || !order.tracker.is_settled(),
             };
             if concerns {
+                if !order.apply_notices(self.client_id) {
+                    self.mark_unreliable();
+                }
                 order.tracker.apply(&event);
+                order.notices.count(&event);
             }
         }
         Ok(())
@@ -1003,6 +1069,7 @@ impl IbkrClient {
     /// The same as [`positions`](Self::positions).
     pub fn all_positions(&self) -> Result<IbkrPositions, BrokerError> {
         self.check_link()?;
+        self.require_an_account()?;
         // The answers of all position requests share one channel, and changes
         // from before this call can still wait in it.
         {
@@ -1382,6 +1449,7 @@ impl IbkrClient {
     /// US dollars, or when the login has several accounts and none is set.
     pub fn account_summary(&self) -> Result<Account, BrokerError> {
         self.check_link()?;
+        self.require_an_account()?;
         let group = AccountGroup("All".to_string());
         let subscription = self
             .inner()?
@@ -1473,6 +1541,14 @@ struct LiveWire<'a> {
     stop: &'a dyn Fn() -> bool,
 }
 
+impl LiveWire<'_> {
+    fn queue_notices(&mut self) {
+        while let Some(notice) = self.notices.next_due() {
+            self.queue.push_back(notice);
+        }
+    }
+}
+
 impl OrderWire for LiveWire<'_> {
     fn poll(&mut self, wait: Duration) -> Poll {
         if let Some(event) = self.queue.pop_front() {
@@ -1486,6 +1562,10 @@ impl OrderWire for LiveWire<'_> {
             Err(e) => return Poll::Lost(redact_ids(&e.to_string())),
         };
         let idle = update.is_none();
+        // The order of the messages decides: a status before the refusal can miss
+        // a fill, and a status after it is the end.
+        let intact = self.notices.collect(self.client.client_id);
+        self.queue_notices();
         if let Some(update) = update {
             if let Err(e) = self.client.note(&update) {
                 return Poll::Lost(redact_ids(&e.to_string()));
@@ -1499,10 +1579,11 @@ impl OrderWire for LiveWire<'_> {
             if let Some((id, event)) = order_event(&update, self.client.client_id)
                 && id.is_none_or(|id| id == self.order_id)
             {
+                self.notices.count(&event);
                 self.queue.push_back(event);
+                self.queue_notices();
             }
         }
-        let intact = self.notices.drain(&mut self.queue);
         if let Some(event) = self.queue.pop_front() {
             return Poll::Event(event);
         }

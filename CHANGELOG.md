@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.20.1] - 2026-12-28
+
+This release brings the rebuilt order handling to the Python package. The order book, the
+backtest engine and the statistics do not change.
+
+### Python package
+
+The Python package 0.20.0 contains the **old** broker code, with the faults that the
+sections below describe. Do not send orders with `IbkrBroker` from 0.20.0 or older.
+Version 0.20.1 contains the new code.
+
+**Not fully tested.** Every test uses a simulated broker. `IbkrBroker` was never run
+against a real account, live or paper. Test it with your own paper account before you send
+live orders. The tests of the Python package cover submit, status, cancel, a lost link and
+a login with two accounts. The rest is tested in Rust only.
+
+The methods and their arguments stay the same. Their behavior changes:
+
+- `order_status` now returns the real state, the filled shares and the average price.
+  Before, it always returned `Submitted` with no filled shares.
+- `order_status` can return the new state `Held`: IBKR holds the order as inactive, and it
+  can still fill. Treat it as a live order.
+- `cancel_order` now waits until IBKR confirms the end of the order. This can take about 12
+  seconds. Without a confirmation it raises `RuntimeError`, and the order may still be live.
+  Look at your open orders in TWS before you send a new one.
+- `submit_order` raises `RuntimeError` after the gateway lost its link, until you call
+  `connect` again. It also refuses a quantity or a price of zero.
+- `positions`, `account` and `quote` raise `RuntimeError` when an answer is incomplete.
+- `submit_order`, `positions` and `account` raise `RuntimeError` for a login with more than
+  one account. Before, an order went out without an account, and the other two mixed the
+  accounts. The Python package has no way to select an account yet.
+
+`BinanceBroker` is not in the wheels on PyPI, in this version and in earlier ones. It exists
+only in a build with the `binance` feature. The type stub no longer declares it, so a type
+checker now finds its use with a wheel from PyPI.
+
+### nanobook-broker 0.11.1, nanobook-rebalancer 0.11.1
+
+- An order that IBKR refused could show `OrderState::Held` for ever instead of `Rejected`,
+  when the program asked for the status only after the refusal. `execute_limit_order` could
+  return `OrderUnconfirmed` for such an order.
+- When several reports waited together, for example because the program was slow, broker
+  0.11.0 could read the refusal of an order before older reports. For an order that IBKR
+  held before, `execute_limit_order` could then return `OrderRejected`, or too few filled
+  shares, although more shares had filled. The adapter now applies a refusal in its
+  true place between the statuses of the order.
+- `cancel_order` returned success, and sent no cancel, when only a notice said that the
+  order was over or when its reports disagreed. `order_status` could still show the order as
+  open. The cancel now goes out unless a status proves the end. Without such a status, the
+  result is `OrderUnconfirmed`; an order that IBKR only refused still counts as over.
+- After a first refusal, the adapter could lose the later notices of the same order. When
+  IBKR accepted the order after all and then refused it again, `order_status` could show
+  `Held` for ever.
+- When a fill arrived while earlier reports still disagreed, the adapter did not wait the
+  full two seconds for the final status. The same happened after a correction of only the
+  price. In very rare cases it returned `OrderUnconfirmed` too early.
+- An order without a chosen account went out for a login with several accounts, and the
+  adapter did not say which account trades. Such an order is now refused before it is sent.
+  `positions` and `account_summary` refuse too, also when the answer names only one account.
+  Set the account with `restricted_to`. The client asks the gateway for the accounts once
+  for each connection. The rebalancer always names its account and was not affected.
+- When the connection was lost at a bad moment, broker 0.11.0 could return a wrong number of
+  shares as the final result, without an error. The result is now `ConnectionLost`. There
+  were two cases:
+  - IBKR held an order as inactive and then refused it, and a last fill was still on its way.
+    The result had **too few** filled shares. A program that orders the missing shares again
+    then holds too many.
+  - All shares were filled, and IBKR corrected one of these fills to fewer shares. The
+    result said that the order was filled completely, with **too many** shares.
+- After a refusal, `Inactive` counted as the end of the order, but a fill above its number of
+  shares did not count as a contradiction. The result could then come before the last
+  report. It is now `OrderUnconfirmed`, or `ConnectionLost` without a connection, until a
+  later status names all shares.
+
+Not proved: IBKR sends its messages in order, and each status names the shares that filled
+so far. So the adapter takes `Inactive` after a refusal as the end and returns at once. We
+found no IBKR document that says that no fill can be reported after it. When a held order is
+refused and no status follows, the result is `OrderUnconfirmed`, and `order_status` still
+shows `Held`: look at the order in TWS.
+
+The faults with a wrong number of shares can lead to a wrong next order. We found them
+in tests with simulated messages and in reviews of the code. The one with the lost
+connection is very rare there. The one with the waiting reports comes easily when a held
+order is refused and the program reads late. If you use broker 0.11.0, update. After a
+refusal of a held order or a lost connection, compare the positions with TWS before the
+next order. The rebalancer has no change of its own: its new version makes sure that
+every installation gets this broker.
+
 ### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
 
 The order handling of the broker adapters and the rebalancer is rebuilt. These three
@@ -411,6 +499,8 @@ prices with two decimals.
 - `run_with_client` runs a rebalance with your own broker and confirmation.
 
 ## [0.20.0] - 2026-12-25
+
+- **Correction, 2026-12-28:** the Python package 0.20.0 contains the old `IbkrBroker`, with known faults in its order handling. Do not send orders with it. Use 0.20.1.
 
 - Only `nanobook` and the Python package get a new version. The published `nanobook-broker` 0.10.1, `nanobook-risk` 0.8.1 and `nanobook-rebalancer` 0.10.2 still need `nanobook` 0.19, and their types do not match the types of `nanobook` 0.20. If you use one of these crates from crates.io, stay on `nanobook` 0.19 until they get a new version.
 
@@ -1849,7 +1939,8 @@ Initial release of nanobook - a deterministic limit order book and matching engi
 - Fixed-point price representation (avoids floating-point errors)
 - Deterministic via monotonic timestamps (not system clock)
 
-[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.3...v0.20.0
 [0.19.3]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.2...v0.19.3
 [0.19.2]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.1...v0.19.2

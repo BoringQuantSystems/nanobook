@@ -48,6 +48,7 @@ struct Market<'a> {
     delivered: Vec<OrderEvent>,
     /// IBKR has said something about the order.
     is_accepted: bool,
+    was_held: bool,
     /// A message or a request got lost. Then "I do not know" is a good answer.
     has_fault: bool,
     has_lost_message: bool,
@@ -77,6 +78,7 @@ impl<'a> Market<'a> {
             outbox: Vec::new(),
             delivered: Vec::new(),
             is_accepted: false,
+            was_held: false,
             has_fault: false,
             has_lost_message: false,
             is_cut_off: false,
@@ -114,7 +116,8 @@ impl<'a> Market<'a> {
     /// Put a message on its way. It can come late, twice or never.
     fn send(&mut self, event: OrderEvent) {
         // One message at most: with more of them lost, nothing can show the gap.
-        if !self.is_sure && !self.has_lost_message && self.tape.one_in(40) {
+        let can_get_lost = !self.is_sure && !self.has_lost_message && !self.hides_the_loss(&event);
+        if can_get_lost && self.tape.one_in(40) {
             self.has_lost_message = true;
             self.has_fault = true;
             self.tell(&format!("lost: {event:?}"));
@@ -141,6 +144,17 @@ impl<'a> Market<'a> {
         self.outbox.sort_by_key(|(due, _)| *due);
     }
 
+    /// Only a status shows that a correction got lost. While an execution that
+    /// the tracker has not seen is on its way, the wrong sum can agree with every
+    /// status.
+    fn hides_the_loss(&self, event: &OrderEvent) -> bool {
+        let is_execution = |event: &OrderEvent| matches!(event, OrderEvent::Execution { .. });
+        let is_correction =
+            matches!(event, OrderEvent::Execution { id, .. } if !id.ends_with(".01"));
+        let is_unseen = |event: &OrderEvent| is_execution(event) && !self.delivered.contains(event);
+        is_correction && self.outbox.iter().any(|(_, sent)| is_unseen(sent))
+    }
+
     fn delay(&mut self) -> u64 {
         if self.tape.one_in(3) {
             self.tape.below(SLOWEST_MS / 10) as u64 * 10
@@ -165,15 +179,20 @@ impl<'a> Market<'a> {
         });
     }
 
+    fn report(&self, index: usize) -> OrderEvent {
+        let execution = &self.executions[index];
+        OrderEvent::Execution {
+            id: format!("e{index}.1.{:02}", execution.revision),
+            shares: execution.shares as f64,
+            price: execution.price as f64,
+        }
+    }
+
     fn send_execution(&mut self, index: usize) {
         self.is_accepted = true;
         let execution = &self.executions[index];
         let id = format!("e{index}.1.{:02}", execution.revision);
-        let report = OrderEvent::Execution {
-            id: id.clone(),
-            shares: execution.shares as f64,
-            price: execution.price as f64,
-        };
+        let report = self.report(index);
         let fee = OrderEvent::Commission {
             execution_id: id,
             amount: execution.shares as f64,
@@ -252,6 +271,7 @@ impl<'a> Market<'a> {
             5 => {
                 self.tell("held");
                 self.life = Life::Held;
+                self.was_held = true;
                 self.send_status("Inactive");
             }
             6 => {
@@ -263,13 +283,16 @@ impl<'a> Market<'a> {
                 self.life = Life::Refused;
                 self.send_notice(201);
                 if self.is_accepted || self.tape.one_in(2) {
-                    self.send_status("Cancelled");
+                    // For an order that was held before, `Inactive` says nothing new.
+                    let is_inactive = !self.was_held && self.tape.one_in(2);
+                    self.send_status(if is_inactive { "Inactive" } else { "Cancelled" });
                 }
             }
             8 if !self.executions.is_empty() => {
                 let index = self.correct();
-                // Only a status can show a correction that never comes.
-                if !self.has_lost_message && self.tape.one_in(8) {
+                let can_get_lost =
+                    !self.has_lost_message && !self.hides_the_loss(&self.report(index));
+                if can_get_lost && self.tape.one_in(8) {
                     self.has_lost_message = true;
                     self.has_fault = true;
                     self.tell("lost: the correction and its commission");

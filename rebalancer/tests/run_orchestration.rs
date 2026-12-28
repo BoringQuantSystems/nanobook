@@ -649,6 +649,45 @@ fn cron_mode_refuses_a_completed_window_before_orders() {
     assert!(events.iter().all(|event| event.event != "run_started"));
 }
 
+/// The path of the log has a `..` after a directory that is not there. The window
+/// that the real log shows as done must not run again.
+#[test]
+fn cron_mode_sees_a_completed_window_whatever_the_log_is_called() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    let spec = spec_three();
+    let log = dir.path().join("logs/audit.jsonl");
+    std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+    {
+        let mut audit = audit::AuditLog::open_in(&log, dir.path()).unwrap();
+        audit::log_cron_completed(&mut audit, 42, &spec.window_id(), 1, 1, 0).unwrap();
+    }
+    config.logging.dir = dir.path().join("gone/../logs").display().to_string();
+    let shutdown = ShutdownFlag::new();
+    let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), t1_outcomes());
+    let result = run_with_client(
+        &config,
+        &spec,
+        &opts(true, false, true),
+        &broker,
+        &shutdown,
+        dir.path(),
+        &mut || Ok(true),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(Error::IdempotencyRejection {
+                sequence_number: 42,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(broker.executes.borrow().is_empty());
+    assert!(!dir.path().join("gone").exists());
+}
+
 #[test]
 fn cron_mode_takes_the_pid_guard_before_the_completed_window_check() {
     let dir = tempfile::tempdir().unwrap();

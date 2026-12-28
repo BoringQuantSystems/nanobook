@@ -6,10 +6,14 @@
 //! the reports, not that a live gateway sends them in this form.
 #![cfg(feature = "ibkr")]
 
+#[path = "ibkr_gateway/random_calls.rs"]
+mod random_calls;
 #[path = "ibkr_gateway/random_lookup.rs"]
 mod random_lookup;
 #[path = "../src/random_tape.rs"]
 mod random_tape;
+#[path = "ibkr_gateway/random_waiting.rs"]
+mod random_waiting;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -157,6 +161,15 @@ fn connect(answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static) -> (Ibk
 /// other: like a gateway, it does not serve a client id that is still in use.
 fn connect_times(
     connections: usize,
+    answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static,
+) -> (IbkrClient, Log, u16) {
+    connect_login("DU1", connections, answer)
+}
+
+/// Like `connect_times`, for a login with these accounts, separated by commas.
+fn connect_login(
+    accounts: &'static str,
+    connections: usize,
     mut answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static,
 ) -> (IbkrClient, Log, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -171,23 +184,36 @@ fn connect_times(
                 // From here on, the port refuses every connection.
                 listener = None;
             }
-            serve(socket, &server_log, &mut answer);
+            serve(socket, accounts, &server_log, &mut answer);
         }
     });
     let client = IbkrClient::connect("127.0.0.1", port, CLIENT_ID).unwrap();
     (client, log, port)
 }
 
-fn serve(mut socket: TcpStream, log: &Log, answer: &mut impl FnMut(&mut Gateway, &[String])) {
+fn serve(
+    mut socket: TcpStream,
+    accounts: &str,
+    log: &Log,
+    answer: &mut impl FnMut(&mut Gateway, &[String]),
+) {
     let mut magic = [0_u8; 4];
     socket.read_exact(&mut magic).unwrap();
     let mut gateway = Gateway { socket };
     gateway.read().unwrap(); // the version range
     gateway.send("164|20260102 12:00:00 EST|");
+    let mut is_connected = false;
     while let Some(request) = gateway.read() {
         if request[0] == "71" {
             gateway.send(&format!("9|1|{FIRST_ID}|"));
-            gateway.send("15|1|DU1|");
+            gateway.send(&format!("15|1|{accounts}|"));
+        } else if request[0] == MANAGED_ACCOUNTS {
+            // The client asks once when it connects, and later only for a test.
+            if is_connected {
+                answer(&mut gateway, &request);
+            }
+            is_connected = true;
+            gateway.send(&format!("15|1|{accounts}|"));
         } else {
             log.lock().unwrap().push(request.clone());
             answer(&mut gateway, &request);
@@ -203,6 +229,14 @@ fn buy_100(
     client: &IbkrClient,
     timeout: Duration,
 ) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
+    buy_100_until(client, timeout, &|| false)
+}
+
+fn buy_100_until(
+    client: &IbkrClient,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
     client.execute_limit_order(
         aapl(),
         BrokerSide::Buy,
@@ -210,7 +244,7 @@ fn buy_100(
         5_050,
         Some(&ClientOrderId::new("run-1").unwrap()),
         timeout,
-        &|| false,
+        stop,
     )
 }
 
@@ -220,6 +254,7 @@ fn count(log: &Log, kind: &str) -> usize {
 
 const LONG: Duration = Duration::from_secs(30);
 const PLACE: &str = "3";
+const MANAGED_ACCOUNTS: &str = "17";
 const CANCEL: &str = "4";
 const ALL_OPEN_ORDERS: &str = "16";
 const EXECUTIONS: &str = "7";
@@ -227,6 +262,48 @@ const POSITIONS: &str = "61";
 const ACCOUNT_SUMMARY: &str = "62";
 const COMPLETED_ORDERS: &str = "99";
 const MARKET_DATA: &str = "1";
+
+#[test]
+fn an_order_needs_an_account_when_the_login_has_several() {
+    let fills = |gw: &mut Gateway, req: &[String]| {
+        if req[0] == PLACE {
+            let id = req[1].parse().unwrap();
+            // Without a chosen account, IBKR takes the only one of the login.
+            let account = if req[23].is_empty() { "DU1" } else { &req[23] };
+            gw.execution_in(account, CLIENT_ID, id, "e1.01.01", 100, "run-1");
+            gw.commission("e1.01.01", "1.0");
+            gw.status(id, "Filled", 100, 0);
+        }
+    };
+    // Some gateways end the list with a comma. An empty list proves nothing.
+    for (login, is_sent) in [
+        ("DU1,DU2", false),
+        ("DU1,DU2,", false),
+        ("", false),
+        ("DU1,", true),
+    ] {
+        let (client, log, _) = connect_login(login, 1, fills);
+        let submitted = client.submit_order(&limit_order("run-1"));
+        let executed = buy_100(&client, LONG);
+        assert_eq!(submitted.is_ok(), is_sent, "{login}: {submitted:?}");
+        assert_eq!(executed.is_ok(), is_sent, "{login}: {executed:?}");
+        if !is_sent {
+            assert!(matches!(submitted, Err(BrokerError::Other(_))), "{login}");
+            assert!(matches!(executed, Err(BrokerError::Other(_))), "{login}");
+        }
+        assert_eq!(count(&log, PLACE), if is_sent { 2 } else { 0 }, "{login}");
+        assert!(client.is_reliable(), "{login}");
+        if !is_sent {
+            assert!(client.positions().is_err(), "{login}");
+            assert!(client.account_summary().is_err(), "{login}");
+        }
+    }
+
+    let (client, log, _) = connect_login("DU1,DU2", 1, fills);
+    let client = client.restricted_to("DU2");
+    buy_100(&client, LONG).unwrap();
+    assert_eq!(log.lock().unwrap()[0][23], "DU2");
+}
 
 #[test]
 fn a_filled_order_reports_price_and_commission() {
@@ -467,6 +544,119 @@ fn a_submitted_order_is_followed_until_its_end() {
     assert_eq!(status.filled_quantity, 10);
 }
 
+/// A refusal of a held order can miss a fill, so the order counts as open until a
+/// status follows. A cancel asks IBKR for that status.
+#[test]
+fn a_cancel_of_an_order_that_shows_as_held_needs_an_answer() {
+    for answers in [true, false] {
+        let (client, requests) = connect(move |gw, req| match req[0].as_str() {
+            PLACE => {
+                gw.status(FIRST_ID, "Inactive", 0, 100);
+                gw.error(FIRST_ID, 201, "Order rejected");
+            }
+            CANCEL if answers => gw.status(FIRST_ID, "Cancelled", 40, 60),
+            _ => {}
+        });
+        client.submit_order(&limit_order("run-1")).unwrap();
+        client.inner().unwrap().managed_accounts().unwrap();
+        let state = client.order_status(FIRST_ID).unwrap().status;
+        assert_eq!(state, OrderState::Held);
+
+        let result = client.cancel_order(FIRST_ID);
+        let status = client.order_status(FIRST_ID).unwrap();
+        if answers {
+            result.unwrap();
+            assert_eq!(status.status, OrderState::Rejected);
+            assert_eq!(status.filled_quantity, 40);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, BrokerError::OrderUnconfirmed { .. }),
+                "{error}"
+            );
+            assert_eq!(status.status, OrderState::Held);
+        }
+        assert_eq!(count(&requests, CANCEL), 1);
+    }
+}
+
+/// The executions hold the full size, but a status names less: a correction is on its
+/// way, and the rest of the order can still be live.
+#[test]
+fn a_cancel_of_an_order_that_only_looks_full_is_sent() {
+    let (client, requests) = connect(|gw, req| match req[0].as_str() {
+        PLACE => {
+            gw.execution(CLIENT_ID, FIRST_ID, "e1.01.01", 100, "run-1");
+            gw.commission("e1.01.01", "1.0");
+            gw.status(FIRST_ID, "Submitted", 60, 40);
+        }
+        CANCEL => {
+            gw.execution(CLIENT_ID, FIRST_ID, "e1.01.02", 60, "run-1");
+            gw.commission("e1.01.02", "0.6");
+            gw.error(FIRST_ID, 202, "Order cancelled");
+            gw.status(FIRST_ID, "Cancelled", 60, 40);
+        }
+        _ => {}
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    client.inner().unwrap().managed_accounts().unwrap();
+    assert!(client.order_status(FIRST_ID).unwrap().is_live());
+
+    client.cancel_order(FIRST_ID).unwrap();
+    assert_eq!(count(&requests, CANCEL), 1);
+    let status = client.order_status(FIRST_ID).unwrap();
+    assert_eq!(
+        (status.status, status.filled_quantity),
+        (OrderState::Cancelled, 60)
+    );
+}
+
+/// After a lost link, a refusal without a status is no proof of the end.
+#[test]
+fn a_cancel_after_a_lost_link_needs_a_status() {
+    let (client, requests) = connect(|gw, req| {
+        if req[0] == PLACE {
+            gw.error(FIRST_ID, 110, "The price does not conform");
+            gw.error(-1, 1100, "Connectivity between IB and TWS has been lost");
+        }
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    client.inner().unwrap().managed_accounts().unwrap();
+    assert!(client.order_status(FIRST_ID).is_err());
+    assert!(client.cancel_order(FIRST_ID).is_err());
+    assert_eq!(count(&requests, CANCEL), 1);
+}
+
+/// A live status can follow a first refusal. The client must still see the notices
+/// that come after it.
+#[test]
+fn a_question_after_a_first_refusal_does_not_lose_the_next_one() {
+    let mut looks = 0;
+    let (client, _) = connect(move |gw, req| {
+        if req[0] != MANAGED_ACCOUNTS {
+            return;
+        }
+        looks += 1;
+        match looks {
+            1 => gw.error(FIRST_ID, 110, "The price does not conform"),
+            2 => gw.status(FIRST_ID, "Submitted", 0, 100),
+            _ => {
+                gw.error(FIRST_ID, 201, "Order rejected");
+                gw.status(FIRST_ID, "Inactive", 0, 100);
+            }
+        }
+    });
+    client.submit_order(&limit_order("run-1")).unwrap();
+    for state in [
+        OrderState::Rejected,
+        OrderState::Submitted,
+        OrderState::Rejected,
+    ] {
+        client.inner().unwrap().managed_accounts().unwrap();
+        assert_eq!(client.order_status(FIRST_ID).unwrap().status, state);
+    }
+}
+
 #[test]
 fn a_submitted_order_shows_a_later_refusal() {
     let (client, _) = connect(|gw, req| {
@@ -479,6 +669,37 @@ fn a_submitted_order_shows_a_later_refusal() {
     while client.order_status(FIRST_ID).unwrap().status != OrderState::Rejected {
         assert!(Instant::now() < deadline, "the refusal never showed");
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The program asks only after all reports are there. An `Inactive` from before
+/// the refusal can miss a fill, so that order still counts as open.
+#[test]
+fn a_refused_order_is_rejected_when_the_question_comes_late() {
+    for refusal_first in [true, false] {
+        let (client, _) = connect(move |gw, req| {
+            if req[0] == PLACE {
+                let id = req[1].parse().unwrap();
+                if refusal_first {
+                    gw.error(id, 201, "Order rejected");
+                }
+                gw.status(id, "Inactive", 0, 100);
+                if !refusal_first {
+                    gw.error(id, 201, "Order rejected");
+                }
+            }
+        });
+        client.submit_order(&limit_order("run-1")).unwrap();
+        // One connection keeps the order of the answers. After this one, both
+        // reports wait together.
+        client.inner().unwrap().managed_accounts().unwrap();
+        let state = client.order_status(FIRST_ID).unwrap().status;
+        let expected = if refusal_first {
+            OrderState::Rejected
+        } else {
+            OrderState::Held
+        };
+        assert_eq!(state, expected, "refusal first: {refusal_first}");
     }
 }
 

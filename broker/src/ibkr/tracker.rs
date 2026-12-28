@@ -134,7 +134,7 @@ pub(super) struct OrderTracker {
     is_denied: bool,
     /// `status_filled` is a status plus a later correction. No status named it.
     is_status_estimated: bool,
-    /// The broker held the order as `Inactive` before it refused it.
+    /// The broker held the order as `Inactive` before a definitive refusal.
     was_held: bool,
     commissions: HashMap<String, f64>,
     rejected: Option<Rejection>,
@@ -149,9 +149,6 @@ struct Rejection {
     /// Code 201 ends an order. The other codes only refuse an order that the
     /// broker has not accepted.
     definitive: bool,
-    /// A status for the end of the order came after the refusal. It names the
-    /// shares that filled before.
-    has_status: bool,
 }
 
 /// Codes that refuse a new order before it is sent to the market: 103
@@ -209,10 +206,10 @@ impl OrderTracker {
                 filled,
                 avg_price,
             } => {
-                let is_final = is_terminal_status(status);
-                self.was_held |= status == "Inactive" && self.rejected.is_none();
+                self.was_held |= status == "Inactive" && !self.is_refused();
+                let is_final = self.is_final(status);
                 // A final status stays. A late "Submitted" cannot revive the order.
-                if !self.status.as_deref().is_some_and(is_terminal_status) {
+                if !self.has_final_status() {
                     if status != "Inactive" && !is_final {
                         self.overrule_refusal();
                     }
@@ -222,11 +219,6 @@ impl OrderTracker {
                 // broker corrects an execution.
                 let lowest = self.status_peak - self.corrected_down;
                 let allowed = *filled >= self.status_filled || *filled + QTY_EPS >= lowest;
-                if let Some(rejection) = &mut self.rejected
-                    && (is_final || status == "Inactive")
-                {
-                    rejection.has_status = true;
-                }
                 if filled.is_finite() {
                     self.last_status = *filled;
                     self.is_denied |= self.executed() > filled + QTY_EPS;
@@ -319,17 +311,15 @@ impl OrderTracker {
                     self.rejected = Some(Rejection {
                         reason: message.clone(),
                         definitive: true,
-                        has_status: self.status.as_deref().is_some_and(is_terminal_status),
                     });
                 }
                 202 => self.cancel_confirmed = true,
                 // "Can't find order" and "order to cancel not found".
                 135 | 10147 => self.not_found = true,
-                code if refuses_new_order(*code) && !self.was_accepted() => {
+                code if refuses_new_order(*code) && !self.was_accepted() && !self.is_refused() => {
                     self.rejected = Some(Rejection {
                         reason: format!("[{code}] {message}"),
                         definitive: false,
-                        has_status: false,
                     });
                 }
                 _ => {}
@@ -411,14 +401,26 @@ impl OrderTracker {
             .fold(0.0, |total, amount| total + amount)
     }
 
+    /// True after code 201. A late repeat of another code does not change it.
+    fn is_refused(&self) -> bool {
+        self.rejected.as_ref().is_some_and(|r| r.definitive)
+    }
+
     fn is_rejected(&self) -> bool {
         matches!(self.end(), Some(OrderEnd::Rejected(_)))
     }
 
-    /// True when `Inactive` names the end of an order that was inactive before.
-    /// That status can be the old message, so a fill can follow.
-    fn may_be_an_old_status(&self) -> bool {
-        self.is_inactive() && self.was_held
+    /// True for a status that names the shares at the end of the order. After a
+    /// refusal, `Inactive` is the end too: IBKR sends its messages in order, and
+    /// each status names the shares that filled so far. No document of IBKR
+    /// promises that no fill is reported later. For an order that was held before
+    /// the refusal, `Inactive` can be the old message of the hold.
+    fn is_final(&self, status: &str) -> bool {
+        is_terminal_status(status) || status == "Inactive" && !self.was_held
+    }
+
+    fn has_final_status(&self) -> bool {
+        self.status.as_deref().is_some_and(|s| self.is_final(s))
     }
 
     fn is_inactive(&self) -> bool {
@@ -484,28 +486,32 @@ impl OrderTracker {
         self.commissions.keys().any(|id| !self.has_execution(id))
     }
 
-    /// True when no fill can be missing: the order filled in full, a final
-    /// status named its fills, or the broker refused it at the start.
+    /// True when no report about the shares can be missing: a status named the
+    /// full size or the end, or the broker refused the order at the start.
     pub(super) fn shares_are_final(&self) -> bool {
         match self.end() {
             Some(_) if self.is_contradictory() => false,
             None => false,
-            Some(OrderEnd::Filled) => self.filled() + QTY_EPS >= self.total,
-            Some(_) => {
-                self.status.as_deref().is_some_and(is_terminal_status)
-                    || self.rejected.as_ref().is_some_and(|r| r.has_status)
-            }
+            Some(OrderEnd::Filled) => self.is_full_by_a_status(),
+            Some(OrderEnd::Cancelled | OrderEnd::Rejected(_)) => self.has_final_status(),
         }
     }
 
+    /// True when a status names the full size. The executions alone can hold a
+    /// fill whose correction is on its way.
+    fn is_full_by_a_status(&self) -> bool {
+        let is_named = !self.is_status_estimated || self.final_figures.is_some();
+        is_named && self.named().0 + QTY_EPS >= self.total
+    }
+
     /// True when only a notice says that the order is over: code 202, or 201 for
-    /// an accepted order. A notice names no shares, so a fill can still be on
-    /// its way.
+    /// an accepted order. A notice names no shares, and an older status does not
+    /// count the last fills, so a fill can still be on its way.
     fn is_over_without_status(&self) -> bool {
         match self.end() {
-            Some(OrderEnd::Cancelled) => !self.status.as_deref().is_some_and(is_terminal_status),
+            Some(OrderEnd::Cancelled) => !self.has_final_status(),
             Some(OrderEnd::Rejected(_)) => {
-                self.was_accepted() && self.rejected.as_ref().is_some_and(|r| !r.has_status)
+                self.is_refused() && self.was_accepted() && !self.has_final_status()
             }
             Some(OrderEnd::Filled) | None => false,
         }
@@ -593,9 +599,33 @@ pub(super) fn wait_for_end(
     order_id: i32,
     timeout: Duration,
 ) -> Result<OrderReport, BrokerError> {
-    // Time of the first and of the next cancel request.
-    let mut cancel: Option<(Duration, Duration)> = None;
+    follow(wire, tracker, order_id, timeout, None)
+}
 
+/// Send a cancel and wait until the broker reports the final state.
+///
+/// # Errors
+///
+/// Like [`wait_for_end`].
+pub(super) fn cancel_and_wait(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+) -> Result<OrderReport, BrokerError> {
+    request_cancel(wire, order_id);
+    let now = wire.elapsed();
+    let cancel = Some((now, now + CANCEL_REPEAT));
+    follow(wire, tracker, order_id, Duration::ZERO, cancel)
+}
+
+/// `cancel` is the time of the first and of the next cancel request.
+fn follow(
+    wire: &mut impl OrderWire,
+    tracker: &mut OrderTracker,
+    order_id: i32,
+    timeout: Duration,
+    mut cancel: Option<(Duration, Duration)>,
+) -> Result<OrderReport, BrokerError> {
     loop {
         if tracker.end().is_some() {
             let cancelled_at = cancel.map(|(first, _)| first);
@@ -694,13 +724,21 @@ fn settle(
     let limit = start + CANCEL_CONFIRM;
     let end_of = |tracker: &OrderTracker| {
         let has_final_status = tracker.final_figures.is_some();
-        (tracker.end(), tracker.is_contradictory(), has_final_status)
+        let is_contradictory = tracker.is_contradictory();
+        // A fill or a correction that comes now has late reports of its own.
+        (
+            tracker.end(),
+            tracker.executed(),
+            tracker.avg_price(),
+            is_contradictory,
+            has_final_status,
+        )
     };
     let mut last_end = end_of(tracker);
     loop {
         // The wait starts again when an order fills or ends after an early
-        // refusal, when a correction takes shares away from a full fill, or when
-        // the final status comes. The late reports of the real end are still to
+        // refusal, when a fill or a correction changes the shares or the price, or
+        // when the final status comes. The late reports of the real end are still to
         // come.
         let end = end_of(tracker);
         if end != last_end {
@@ -719,21 +757,12 @@ fn settle(
             None => return Ok(()),
             // A refusal is followed by a final status that carries any fills.
             Some(OrderEnd::Rejected(_)) => {
-                tracker.status.is_some()
-                    && !tracker.may_be_an_old_status()
-                    && !tracker.is_over_without_status()
+                tracker.has_final_status()
                     && !tracker.has_unknown_commission()
                     && tracker.is_settled()
             }
-            Some(OrderEnd::Cancelled) => {
-                tracker.status.as_deref().is_some_and(is_terminal_status) && tracker.is_settled()
-            }
-            // The executions alone can hold a fill whose correction is on its
-            // way, so a status has to agree.
-            Some(OrderEnd::Filled) => {
-                let is_named = !tracker.is_status_estimated || tracker.final_figures.is_some();
-                is_named && tracker.named().0 + QTY_EPS >= tracker.total && tracker.is_settled()
-            }
+            Some(OrderEnd::Cancelled) => tracker.has_final_status() && tracker.is_settled(),
+            Some(OrderEnd::Filled) => tracker.is_full_by_a_status() && tracker.is_settled(),
         };
         if done {
             return Ok(());
@@ -751,7 +780,7 @@ fn settle(
         return Err(BrokerError::OrderUnconfirmed {
             order_id: u64::try_from(order_id).ok(),
             filled_quantity: tracker.filled().round() as u64,
-            reason: "a notice ended the order, but no status names the filled shares".into(),
+            reason: "a notice ended the order, but no later status names the filled shares".into(),
         });
     }
     Ok(())
@@ -1258,6 +1287,68 @@ mod tests {
         assert!(s.now < at(1_000));
     }
 
+    /// The status is older than the refusal, so a fill can be missing from it.
+    #[test]
+    fn a_refusal_of_a_held_order_needs_a_later_status() {
+        let held = || {
+            vec![
+                (50, status("PendingSubmit", 0.0, 0.0)),
+                (100, status("Inactive", 0.0, 0.0)),
+                (500, notice(201, "Order rejected - reason: margin")),
+            ]
+        };
+        let mut t = OrderTracker::new(100.0);
+        for (_, event) in held() {
+            let Poll::Event(event) = event else {
+                unreachable!("an event")
+            };
+            t.apply(&event);
+        }
+        assert_eq!(t.state(), OrderState::Held);
+        t.apply(&OrderEvent::Status {
+            status: "Cancelled".into(),
+            filled: 0.0,
+            avg_price: 0.0,
+        });
+        assert_eq!(t.state(), OrderState::Rejected);
+
+        // The fill comes after the end of the wait.
+        let mut events = held();
+        events.push((3_000, exec("a.1.01", 40.0, 10.0)));
+        assert_eq!(unconfirmed(script(events).run(100.0, 300_000)), 0);
+
+        let mut events = held();
+        events.push((600, status("Cancelled", 0.0, 0.0)));
+        let reason = rejected(script(events).run(100.0, 300_000));
+        assert!(reason.contains("margin"));
+    }
+
+    /// `Inactive` after the refusal is the end. An older message cannot undo it.
+    #[test]
+    fn a_late_status_does_not_revive_a_refused_order() {
+        // An old first refusal does not take the place of the last one either.
+        let mut s = script(vec![
+            (100, notice(110, "price")),
+            (200, notice(201, "margin")),
+            (300, notice(110, "price")),
+            (300, exec("a.1.01", 1.0, 10.0)),
+            (300, fee("a.1.01", 1.0)),
+            (300, status("Inactive", 1.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 300_000).unwrap().filled, 1.0);
+        assert!(s.cancels.is_empty());
+
+        for last in ["Inactive", "Cancelled"] {
+            let mut s = script(vec![
+                (100, fee("other.1.01", 5.0)),
+                (200, notice(201, "margin")),
+                (200, status(last, 0.0, 0.0)),
+                (600, status("Submitted", 0.0, 0.0)),
+            ]);
+            assert!(rejected(s.run(100.0, 300_000)).contains("margin"), "{last}");
+        }
+    }
+
     #[test]
     fn a_reject_after_a_partial_fill_keeps_the_fill() {
         let mut s = script(vec![
@@ -1687,14 +1778,15 @@ mod tests {
             (200, notice(201, "rejected")),
         ]);
         assert_eq!(unconfirmed(s.run(100.0, 30_000)), 0);
-        // A commission can belong to a fill whose execution is late.
+        // A commission can belong to a fill whose execution is late. The fill then
+        // proves that the last status is out of date.
         let mut s = script(vec![
             (100, fee("a.1.01", 0.4)),
             (200, notice(201, "rejected")),
             (300, status("Inactive", 0.0, 0.0)),
             (900, exec("a.1.01", 40.0, 10.0)),
         ]);
-        assert_eq!(s.run(100.0, 30_000).unwrap().filled, 40.0);
+        assert_eq!(unconfirmed(s.run(100.0, 30_000)), 40);
         // After a lost connection, code 201 alone does not say "nothing filled".
         let mut s = script(vec![
             (100, notice(201, "rejected")),
@@ -1783,6 +1875,153 @@ mod tests {
             (1_500, status("Cancelled", 2.0, 10.0)),
         ]);
         assert_eq!(s.run(100.0, 30_000).unwrap().filled, 2.0);
+    }
+
+    #[test]
+    fn a_connection_lost_after_the_refusal_of_a_held_order_is_an_error() {
+        let mut s = script(vec![
+            (50, status("Inactive", 0.0, 0.0)),
+            (60, fee("a.1.01", 1.0)),
+            (100, notice(201, "rejected")),
+            (500, Poll::Lost("gone".into())),
+        ]);
+        assert!(matches!(
+            s.run(100.0, 30_000),
+            Err(BrokerError::ConnectionLost { .. })
+        ));
+    }
+
+    /// IBKR can hold an order after a first refusal. What it says of the shares
+    /// then is not the end.
+    #[test]
+    fn a_connection_lost_after_a_first_refusal_and_a_hold_is_an_error() {
+        for last in [notice(201, "rejected"), notice(202, "cancelled")] {
+            let mut s = script(vec![
+                (50, notice(110, "price variation")),
+                (100, status("Inactive", 1.0, 10.0)),
+                (110, exec("a.1.01", 1.0, 10.0)),
+                (110, fee("a.1.01", 1.0)),
+                (200, last),
+                (300, Poll::Lost("gone".into())),
+            ]);
+            assert!(matches!(
+                s.run(100.0, 30_000),
+                Err(BrokerError::ConnectionLost { .. })
+            ));
+        }
+    }
+
+    /// An old message can hide that the order was held.
+    #[test]
+    fn an_old_status_after_the_refusal_of_a_held_order_leaves_time_for_a_fill() {
+        let held_then_refused = |rest: Vec<(u64, Poll)>| {
+            let mut events = vec![
+                (100, exec("a.1.01", 1.0, 10.0)),
+                (100, fee("a.1.01", 1.0)),
+                (100, status("Submitted", 1.0, 10.0)),
+                (500, status("Inactive", 1.0, 10.0)),
+                (850, notice(201, "rejected")),
+                (1_550, status("Submitted", 1.0, 10.0)),
+            ];
+            events.extend(rest);
+            script(events).run(100.0, 30_000)
+        };
+        let report = held_then_refused(vec![
+            (1_600, exec("b.1.01", 1.0, 10.0)),
+            (1_700, status("Cancelled", 2.0, 10.0)),
+        ]);
+        assert_eq!(report.unwrap().filled, 2.0);
+        let report = held_then_refused(vec![(1_560, Poll::Lost("gone".into()))]);
+        assert!(matches!(report, Err(BrokerError::ConnectionLost { .. })));
+    }
+
+    /// `Inactive` after the refusal is the end, like `Cancelled`. A fill above its
+    /// number of shares proves that another report is missing.
+    #[test]
+    fn a_fill_above_the_last_status_of_a_refused_order_is_not_the_end() {
+        for last in ["Inactive", "Cancelled"] {
+            let start = || {
+                vec![
+                    (100, exec("a.1.01", 1.0, 10.0)),
+                    (100, status("Submitted", 1.0, 10.0)),
+                    (200, notice(201, "rejected")),
+                    (200, status(last, 1.0, 10.0)),
+                    (300, exec("b.1.01", 1.0, 10.0)),
+                    (300, fee("b.1.01", 1.0)),
+                ]
+            };
+            let mut events = start();
+            events.push((400, Poll::Lost("gone".into())));
+            let result = script(events).run(100.0, 30_000);
+            assert!(
+                matches!(result, Err(BrokerError::ConnectionLost { .. })),
+                "{last}: {result:?}"
+            );
+
+            let mut events = start();
+            events.push((400, fee("a.1.01", 1.0)));
+            assert_eq!(unconfirmed(script(events).run(100.0, 30_000)), 2, "{last}");
+
+            let mut events = start();
+            events.push((400, fee("a.1.01", 1.0)));
+            events.push((1_500, status("Cancelled", 2.0, 10.0)));
+            let report = script(events).run(100.0, 30_000).unwrap();
+            assert_eq!(report.filled, 2.0, "{last}");
+        }
+    }
+
+    #[test]
+    fn a_connection_lost_before_a_status_names_the_full_fill_is_an_error() {
+        // The report that corrects b to 2 shares is on its way.
+        let mut s = script(vec![
+            (100, exec("a.1.01", 93.0, 10.0)),
+            (100, status("Submitted", 93.0, 10.0)),
+            (400, exec("b.1.01", 4.0, 10.0)),
+            (500, exec("c.1.01", 3.0, 10.0)),
+            (1_600, Poll::Lost("gone".into())),
+        ]);
+        assert!(matches!(
+            s.run(100.0, 30_000),
+            Err(BrokerError::ConnectionLost { .. })
+        ));
+    }
+
+    /// A fill can come while the reports still disagree. Its status needs the
+    /// same time as the one of the first full fill.
+    #[test]
+    fn a_fill_in_the_settle_time_has_time_for_its_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 96.0, 10.0)),
+            (100, fee("a.1.01", 1.0)),
+            (100, fee("a.1.02", 1.0)),
+            (100, status("Submitted", 5.0, 10.0)),
+            (300, exec("b.1.01", 4.0, 10.0)),
+            (300, fee("b.1.01", 1.0)),
+            (300, status("Submitted", 9.0, 10.0)),
+            (900, exec("c.1.01", 91.0, 10.0)),
+            (900, fee("c.1.01", 1.0)),
+            (1_000, exec("a.1.02", 5.0, 10.0)),
+            (2_400, status("Filled", 100.0, 10.0)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert_eq!(report.outcome, OrderOutcome::Filled);
+        assert_eq!(report.commission, 3.0);
+    }
+
+    /// The corrected status needs the same time as any other late report.
+    #[test]
+    fn a_price_correction_in_the_settle_time_has_time_for_its_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 60.0, 10.0)),
+            (100, exec("b.1.01", 40.0, 10.0)),
+            (100, status("Filled", 100.0, 10.0)),
+            (100, fee("a.1.01", 1.0)),
+            (1_000, exec("b.1.02", 40.0, 11.0)),
+            (1_000, fee("b.1.02", 1.0)),
+            (2_500, status("Filled", 100.0, 10.4)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert!((report.avg_price - 10.4).abs() < 1e-9);
     }
 
     /// The time for late reports starts again when the end changes.
