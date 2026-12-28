@@ -183,7 +183,9 @@ impl Book {
         if is_live && self.is_told {
             return Err("open, but the last status says that it ended".into());
         }
-        if status.filled_quantity != u64::from(self.filled) {
+        let filled = u64::from(self.filled);
+        let shares = (status.filled_quantity, status.remaining_quantity);
+        if shares != (filled, u64::from(TOTAL) - filled) {
             return Err(format!("wrong shares, the gateway has {}", self.filled));
         }
         Ok(())
@@ -222,7 +224,14 @@ fn check_cancel(client: &IbkrClient, id: i32, book: &Mutex<Book>) -> Result<(), 
         match result {
             Ok(()) if book.is_open => return Err("cancelled, but the gateway has it".into()),
             Ok(()) => {}
-            Err(BrokerError::OrderUnconfirmed { .. }) if !book.is_told => return Ok(()),
+            Err(BrokerError::OrderUnconfirmed {
+                filled_quantity, ..
+            }) if !book.is_told => {
+                let is_right = filled_quantity == u64::from(book.filled);
+                return is_right
+                    .then_some(())
+                    .ok_or_else(|| "wrong shares in the error".into());
+            }
             Err(_) => return Err("an error after the last status".into()),
         }
     }
