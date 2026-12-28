@@ -157,6 +157,15 @@ fn connect(answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static) -> (Ibk
 /// other: like a gateway, it does not serve a client id that is still in use.
 fn connect_times(
     connections: usize,
+    answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static,
+) -> (IbkrClient, Log, u16) {
+    connect_login("DU1", connections, answer)
+}
+
+/// Like `connect_times`, for a login with these accounts, separated by commas.
+fn connect_login(
+    accounts: &'static str,
+    connections: usize,
     mut answer: impl FnMut(&mut Gateway, &[String]) + Send + 'static,
 ) -> (IbkrClient, Log, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -171,14 +180,19 @@ fn connect_times(
                 // From here on, the port refuses every connection.
                 listener = None;
             }
-            serve(socket, &server_log, &mut answer);
+            serve(socket, accounts, &server_log, &mut answer);
         }
     });
     let client = IbkrClient::connect("127.0.0.1", port, CLIENT_ID).unwrap();
     (client, log, port)
 }
 
-fn serve(mut socket: TcpStream, log: &Log, answer: &mut impl FnMut(&mut Gateway, &[String])) {
+fn serve(
+    mut socket: TcpStream,
+    accounts: &str,
+    log: &Log,
+    answer: &mut impl FnMut(&mut Gateway, &[String]),
+) {
     let mut magic = [0_u8; 4];
     socket.read_exact(&mut magic).unwrap();
     let mut gateway = Gateway { socket };
@@ -187,7 +201,9 @@ fn serve(mut socket: TcpStream, log: &Log, answer: &mut impl FnMut(&mut Gateway,
     while let Some(request) = gateway.read() {
         if request[0] == "71" {
             gateway.send(&format!("9|1|{FIRST_ID}|"));
-            gateway.send("15|1|DU1|");
+            gateway.send(&format!("15|1|{accounts}|"));
+        } else if request[0] == MANAGED_ACCOUNTS {
+            gateway.send(&format!("15|1|{accounts}|"));
         } else {
             log.lock().unwrap().push(request.clone());
             answer(&mut gateway, &request);
@@ -220,6 +236,7 @@ fn count(log: &Log, kind: &str) -> usize {
 
 const LONG: Duration = Duration::from_secs(30);
 const PLACE: &str = "3";
+const MANAGED_ACCOUNTS: &str = "17";
 const CANCEL: &str = "4";
 const ALL_OPEN_ORDERS: &str = "16";
 const EXECUTIONS: &str = "7";
@@ -227,6 +244,53 @@ const POSITIONS: &str = "61";
 const ACCOUNT_SUMMARY: &str = "62";
 const COMPLETED_ORDERS: &str = "99";
 const MARKET_DATA: &str = "1";
+
+#[test]
+fn an_order_needs_an_account_when_the_login_has_several() {
+    let fills = |gw: &mut Gateway, req: &[String]| {
+        if req[0] == PLACE {
+            let id = req[1].parse().unwrap();
+            gw.execution(CLIENT_ID, id, "e1.01.01", 100, "run-1");
+            gw.commission("e1.01.01", "1.0");
+            gw.status(id, "Filled", 100, 0);
+        }
+    };
+    // Some gateways end the list with a comma. An empty list proves nothing.
+    for (accounts, is_sent) in [
+        ("DU1,DU2", false),
+        ("DU1,DU2,", false),
+        ("", false),
+        ("DU1,", true),
+    ] {
+        let (client, log, _) = connect_login(accounts, 1, fills);
+        let submitted = client.submit_order(&limit_order("run-1"));
+        let executed = buy_100(&client, LONG);
+        assert_eq!(submitted.is_ok(), is_sent, "{accounts}: {submitted:?}");
+        assert_eq!(executed.is_ok(), is_sent, "{accounts}: {executed:?}");
+        if !is_sent {
+            assert!(
+                matches!(submitted, Err(BrokerError::Other(_))),
+                "{accounts}"
+            );
+            assert!(matches!(executed, Err(BrokerError::Other(_))), "{accounts}");
+        }
+        assert_eq!(
+            count(&log, PLACE),
+            if is_sent { 2 } else { 0 },
+            "{accounts}"
+        );
+        assert!(client.is_reliable(), "{accounts}");
+        if !is_sent {
+            assert!(client.positions().is_err(), "{accounts}");
+            assert!(client.account_summary().is_err(), "{accounts}");
+        }
+    }
+
+    let (client, log, _) = connect_login("DU1,DU2", 1, fills);
+    let client = client.restricted_to("DU2");
+    buy_100(&client, LONG).unwrap();
+    assert_eq!(log.lock().unwrap()[0][23], "DU2");
+}
 
 #[test]
 fn a_filled_order_reports_price_and_commission() {
@@ -500,13 +564,15 @@ fn a_refused_order_is_rejected_when_the_question_comes_late() {
             }
         });
         client.submit_order(&limit_order("run-1")).unwrap();
-        // Let both reports wait together. On a slow machine, ask again.
-        std::thread::sleep(Duration::from_millis(300));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while client.order_status(FIRST_ID).unwrap().status != OrderState::Rejected {
-            assert!(Instant::now() < deadline, "refusal first: {refusal_first}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // One connection keeps the order of the answers. After this one, both
+        // reports wait together.
+        client.inner().unwrap().managed_accounts().unwrap();
+        let state = client.order_status(FIRST_ID).unwrap().status;
+        assert_eq!(
+            state,
+            OrderState::Rejected,
+            "refusal first: {refusal_first}"
+        );
     }
 }
 

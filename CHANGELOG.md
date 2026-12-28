@@ -21,7 +21,7 @@ Version 0.20.1 contains the new code.
 **Not fully tested.** Every test uses a simulated broker. `IbkrBroker` was never run
 against a real account, live or paper. Test it with your own paper account before you send
 live orders. The tests of the Python package cover submit, status, cancel, a lost link and
-the positions of two accounts. The rest is tested in Rust only.
+a login with two accounts. The rest is tested in Rust only.
 
 The methods and their arguments stay the same. Their behavior changes:
 
@@ -35,8 +35,9 @@ The methods and their arguments stay the same. Their behavior changes:
 - `submit_order` raises `RuntimeError` after the gateway lost its link, until you call
   `connect` again. It also refuses a quantity or a price of zero.
 - `positions`, `account` and `quote` raise `RuntimeError` when an answer is incomplete.
-- `positions` and `account` raise `RuntimeError` for a login with more than one account.
-  Before, they mixed the accounts. The Python package has no way to select an account yet.
+- `submit_order`, `positions` and `account` raise `RuntimeError` for a login with more than
+  one account. Before, an order went out without an account, and the other two mixed the
+  accounts. The Python package has no way to select an account yet.
 
 `BinanceBroker` is not in the wheels on PyPI, in this version and in earlier ones. It exists
 only in a build with the `binance` feature. The type stub no longer declares it, so a type
@@ -46,11 +47,16 @@ checker now finds its use with a wheel from PyPI.
 
 - An order that IBKR refused could show `OrderState::Held` for ever instead of `Rejected`,
   when the program asked for the status only after the refusal. `execute_limit_order` could
-  return `OrderUnconfirmed` for such an order.
+  return `OrderUnconfirmed` for such an order. The adapter now reads a refusal and the
+  `Inactive` status after it in the order in which IBKR sent them.
 - When a fill arrived while earlier reports still disagreed, the adapter did not wait the
   full two seconds for the final status. The same happened after a correction of only the
-  price. In very rare cases it returned `OrderUnconfirmed`
-  too early.
+  price. In very rare cases it returned `OrderUnconfirmed` too early.
+- An order without a chosen account went out for a login with several accounts, and the
+  adapter did not say which account trades. Such an order is now refused before it is sent.
+  `positions` and `account_summary` refuse too, also when the answer names only one account.
+  Set the account with `restricted_to`. The client asks the gateway for the accounts once
+  for each connection. The rebalancer always names its account and was not affected.
 - When the connection was lost at a bad moment, broker 0.11.0 could return a wrong number of
   shares as the final result, without an error. The result is now `ConnectionLost`. There
   were two cases:
@@ -59,12 +65,23 @@ checker now finds its use with a wheel from PyPI.
     then holds too many.
   - All shares were filled, and IBKR corrected one of these fills to fewer shares. The
     result said that the order was filled completely, with **too many** shares.
+- After a refusal, `Inactive` counted as the end of the order, but a fill above its number of
+  shares did not count as a contradiction. The result could then come before the last
+  report. It is now `OrderUnconfirmed`, or `ConnectionLost` without a connection, until a
+  later status names all shares.
+
+Not proved: IBKR sends its messages in order, and each status names the shares that filled
+so far. So the adapter takes `Inactive` after a refusal as the end and returns at once. We
+found no IBKR document that says that no fill can be reported after it. When a held order is
+refused and no status follows, the result is `OrderUnconfirmed`, and `order_status` still
+shows `Held`: look at the order in TWS.
 
 In the first two points, a finished order looked open, and no order was sent twice. The
-lost-connection fault can lead to a wrong next order. It showed only in tests with random
-messages, about once in 100 million sequences. If you use broker 0.11.0, update. After a lost
-connection, compare the positions with TWS before the next order. The rebalancer has no
-change of its own: its new version makes sure that every installation gets this broker.
+faults with a wrong number of shares can lead to a wrong next order. They showed only in
+tests with random messages, about once in 100 million sequences, and in reviews of the code.
+If you use broker 0.11.0, update. After a lost connection, compare the positions with TWS
+before the next order. The rebalancer has no change of its own: its new version makes sure
+that every installation gets this broker.
 
 ### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
 

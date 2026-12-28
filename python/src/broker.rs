@@ -10,8 +10,8 @@ use crate::types::parse_symbol;
 /// Interactive Brokers connection.
 ///
 /// Tested with a simulated gateway only, never with a real account, live or
-/// paper. A login with more than one account is not supported: ``positions``
-/// and ``account`` raise ``RuntimeError`` when the answer names a second account.
+/// paper. A login with more than one account is not supported:
+/// ``submit_order``, ``positions`` and ``account`` raise ``RuntimeError``.
 ///
 /// Args:
 ///     host: TWS/Gateway hostname (e.g., "127.0.0.1")

@@ -18,7 +18,7 @@ import time
 CLIENT_ID = 7
 FIRST_ID = 101
 
-START, PLACE, CANCEL, POSITIONS = "71", "3", "4", "61"
+START, PLACE, CANCEL, POSITIONS, ACCOUNTS = "71", "3", "4", "61", "17"
 
 
 class Gateway:
@@ -119,6 +119,7 @@ BEHAVIOURS = {
 
 def main():
     behaviour = BEHAVIOURS[sys.argv[1]]
+    accounts = "DU1,DU2" if behaviour is has_two_accounts else "DU1"
     with socket.create_server(("127.0.0.1", 0)) as listener:
         listener.settimeout(30)
         print(listener.getsockname()[1], flush=True)
@@ -134,7 +135,9 @@ def main():
             request = gateway.read()
             if request[0] == START:
                 gateway.send(f"9|1|{FIRST_ID}|")
-                gateway.send("15|1|DU1|")
+                gateway.send(f"15|1|{accounts}|")
+            elif request[0] == ACCOUNTS:
+                gateway.send(f"15|1|{accounts}|")
             else:
                 requests.append(request)
                 behaviour(gateway, request)

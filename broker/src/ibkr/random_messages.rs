@@ -48,6 +48,7 @@ struct Market<'a> {
     delivered: Vec<OrderEvent>,
     /// IBKR has said something about the order.
     is_accepted: bool,
+    was_held: bool,
     /// A message or a request got lost. Then "I do not know" is a good answer.
     has_fault: bool,
     has_lost_message: bool,
@@ -77,6 +78,7 @@ impl<'a> Market<'a> {
             outbox: Vec::new(),
             delivered: Vec::new(),
             is_accepted: false,
+            was_held: false,
             has_fault: false,
             has_lost_message: false,
             is_cut_off: false,
@@ -269,6 +271,7 @@ impl<'a> Market<'a> {
             5 => {
                 self.tell("held");
                 self.life = Life::Held;
+                self.was_held = true;
                 self.send_status("Inactive");
             }
             6 => {
@@ -280,7 +283,9 @@ impl<'a> Market<'a> {
                 self.life = Life::Refused;
                 self.send_notice(201);
                 if self.is_accepted || self.tape.one_in(2) {
-                    self.send_status("Cancelled");
+                    // For an order that was held before, `Inactive` says nothing new.
+                    let is_inactive = !self.was_held && self.tape.one_in(2);
+                    self.send_status(if is_inactive { "Inactive" } else { "Cancelled" });
                 }
             }
             8 if !self.executions.is_empty() => {

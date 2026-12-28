@@ -116,6 +116,13 @@ def test_an_order_without_a_quantity_is_not_sent():
     assert all(request[0] != "3" for request in requests)
 
 
+def test_no_order_goes_out_for_a_login_with_two_accounts():
+    with connected("has_two_accounts") as (broker, requests):
+        with pytest.raises(RuntimeError, match="2 accounts"):
+            buy_100(broker)
+    assert all(request[0] != "3" for request in requests)
+
+
 def test_positions_of_two_accounts_are_an_error():
     with connected("has_two_accounts") as (broker, _):
         with pytest.raises(RuntimeError, match="2 accounts"):
