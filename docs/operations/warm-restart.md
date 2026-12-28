@@ -28,7 +28,7 @@ Common fields:
 
 Recovery requires sequence numbers to be monotonic. Gaps, duplicated sequence numbers, or malformed JSON should be treated as audit-log corruption and escalated to manual review.
 
-A loss of power can leave half a line at the end of the log. `run` and `recover` then stop with an error that names the line. A run writes an order to the log and to the disk before it sends it, so such a half line never is the only record of a sent order. Keep a copy of the log, remove the half line and run recovery again.
+A loss of power can leave half a line at the end of the log. `run` and `recover` then stop with an error that names the line. A run writes an order to the log and to the disk before it sends it. So on a disk that keeps what it stored, such a half line never is the only record of a sent order. Nothing can check that a disk does: look at the broker too. Keep a copy of the log, remove the half line and run recovery again.
 
 ## Recovery actions
 

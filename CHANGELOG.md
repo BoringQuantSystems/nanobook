@@ -201,7 +201,7 @@ prices with two decimals.
   the code is 1. A failed kill also exits with 3, not 0.
 - `kill` could signal a process that has nothing to do with the rebalancer when the PID
   file was old, and reported success when the broker could not be read. With
-  `guaranteed_kill_switch`, it now always checks the broker, also after a clean exit and
+  `guaranteed_kill_switch`, it now checks the broker too, also after a clean exit and
   without a runner. A runner that hangs is stopped by force first. On Linux, the signal
   goes to that process only, also when its process number was given to another program.
 - `recover` matched an order at the broker by its quantity. It now uses the client order id.
@@ -248,8 +248,9 @@ prices with two decimals.
   the order of one for the end of the order of the other. The ids now differ.
 - After a power cut, a new audit log (also the one of the Binance adapter) or
   `rebalancer.pid.scope` could be missing, because only the file was brought to the disk and
-  not its name in the directory. When a disk refuses that for the log, no order is sent.
-  On Windows there is no such call, so nothing changes there.
+  not its name in the directory. When a disk refuses that for the log, `run` and
+  `submit_order_with_sequence` send no order. The other calls of the Binance adapter use no
+  log. On Windows there is no such call, so nothing changes there.
 - With an audit log path such as `gone/../logs`, where `gone` did not exist, `run` looked for old
   orders under a name without a file, then wrote to the real log. So it could send an order
   a second time. The path is now resolved once, before anything reads it. A path that is not
@@ -336,9 +337,9 @@ prices with two decimals.
   client order ids, and IBKR does not name the client of a completed order. So `recover` can
   take a cancelled order of the one for an order of the other that has no known end. When you
   used two like that, look up such orders by hand.
-- Keep the working directory on a local disk. On one that cannot promise that a new file
-  survives a power cut, as some network disks, `run`, `recover` and `settle` now stop. `kill`
-  goes on. On Windows nothing checks this.
+- Keep the working directory on a local disk. When the disk refuses to store the name of a
+  new file, as some network disks do, `run`, `recover` and `settle` now stop, and `kill` goes
+  on. This is no check that the disk keeps files after a power cut. Windows has no such call.
 - Give each account its own working directory. Two accounts in one directory can block each
   other (see below).
 

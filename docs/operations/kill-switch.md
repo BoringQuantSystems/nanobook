@@ -1,6 +1,6 @@
 # Kill Switch
 
-The rebalancer kill switch is the emergency stop path for an active rebalance. It stops the runner first. When built with the `guaranteed_kill_switch` feature, it then always connects to the broker, cancels the open orders of the configured client id and checks that they are gone.
+The rebalancer kill switch is the emergency stop path for an active rebalance. It stops the runner first. When built with the `guaranteed_kill_switch` feature, it then connects to the broker, cancels the open orders of the configured client id and checks that they are gone.
 
 The broker phase is tested with a simulated broker only. This version was never run against a real gateway. After every kill, look at the open orders in the broker's own interface.
 
@@ -76,7 +76,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - When a scheduler starts the next runner during the kill, stop that one too. After five runners in a row, `kill` fails and does not ask the broker: stop the scheduler first.
 
 2. **Forceful broker-cancel phase**
-   - Always runs, also after a clean exit and when no runner was alive.
+   - Runs also after a clean exit and when no runner was alive. It does not run when the graceful phase ended with an error: then nothing was cancelled, so cancel in the broker's own interface.
    - Holds the run lock from the end of the last runner on, so that no new run can start in the meantime.
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders, including those that IBKR holds as inactive.

@@ -50,8 +50,10 @@ Limits of the adapters:
   never sent: look the order up first. Version 0.10.1 and older ignore such orders in the
   log, so settle all of them with Binance before you go back to an older version.
   Programs that share one audit log must have it on a local disk: a network disk can mix
-  up the order of the lines. A disk that cannot promise that a new log survives a power cut
-  is refused before the order is sent. On Windows nothing checks this.
+  up the order of the lines. It must also keep a new log after a power cut, and nothing can
+  check that. When the disk refuses to store the name of a new log, this call sends no
+  order; on Windows not even that is checked. `submit_order`, and a call without a sequence
+  number, do not use the log.
 - The Binance websocket client is a small building block, not a complete order feed:
   it reads one message for each call and does not log in to the account.
 
