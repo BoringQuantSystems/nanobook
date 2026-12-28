@@ -199,9 +199,22 @@ fn a_person_settles_one_order_at_a_time() {
         orders.iter().map(|order| order.ibkr_id).collect()
     };
     assert_eq!(open("DU1"), [9, 0, 11, 12]);
+    // Recovery sees the same orders, also the two in one symbol without an id.
+    let (state, _) = reconstruct_state(&path).unwrap();
+    let mut unknown: Vec<i32> = (state.orders.iter())
+        .filter(|order| order.has_unknown_end())
+        .map(|order| order.ibkr_id)
+        .collect();
+    unknown.sort_unstable();
+    assert_eq!(unknown, [0, 9, 11, 12]);
+
+    // The log is not read when it lies outside the working directory, as for a run.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let result = settle_orders(&config, elsewhere.path(), &mut |_| panic!("it was read"));
+    assert!(matches!(result, Err(Error::AuditPathOutsideWorkdir { .. })));
 
     let mut asked = Vec::new();
-    let result = settle_orders(&config, &mut |order| {
+    let result = settle_orders(&config, dir.path(), &mut |order| {
         asked.push(order.to_string());
         Ok([0, 11].contains(&order.ibkr_id))
     });
@@ -219,15 +232,20 @@ fn a_person_settles_one_order_at_a_time() {
     assert_eq!(open("DU2"), [0], "the order of the other account stays");
 
     // A prompt that cannot be shown settles nothing.
-    let result = settle_orders(&config, &mut |_| Err(Error::Aborted("no terminal".into())));
+    let result = settle_orders(&config, dir.path(), &mut |_| {
+        Err(Error::Aborted("no terminal".into()))
+    });
     assert!(matches!(result, Err(Error::Aborted(_))));
     assert_eq!(open("DU1"), [9, 12]);
 
-    settle_orders(&config, &mut |_| Ok(true)).unwrap();
+    settle_orders(&config, dir.path(), &mut |_| Ok(true)).unwrap();
     assert!(open("DU1").is_empty());
     let (_, action) = reconstruct_state(&path).unwrap();
     assert_eq!(action, RecoveryAction::Restart);
-    settle_orders(&config, &mut |_| panic!("nothing is left to ask")).unwrap();
+    settle_orders(&config, dir.path(), &mut |_| {
+        panic!("nothing is left to ask")
+    })
+    .unwrap();
 }
 
 /// An order that recovery cannot show must not look like "no order".
@@ -273,7 +291,7 @@ fn an_order_that_cannot_be_shown_needs_a_manual_review() {
             assert_eq!(action, RecoveryAction::ManualReview, "{order:?}");
         }
         // A person who looked can end it.
-        settle_orders(&config, &mut |_| Ok(true)).unwrap();
+        settle_orders(&config, dir.path(), &mut |_| Ok(true)).unwrap();
         let action = reconstruct_state(&config.audit_path()).unwrap().1;
         assert_eq!(action, RecoveryAction::Restart, "{order:?}");
     }
@@ -1126,5 +1144,58 @@ fn a_failed_cancel_of_an_earlier_run_counts_until_no_order_is_open() {
         write_log(&config, dir.path(), &events);
         let (_, got) = reconstruct_state(&config.audit_path()).unwrap();
         assert_eq!(got, action, "{open:?} open orders");
+    }
+}
+
+/// Two runs for one target use the same client order id, so only the time tells
+/// their orders apart. Recovery and the check before a run read the same answer.
+#[test]
+fn a_settlement_ends_the_order_of_its_time_only() {
+    let first = "2026-12-28T10:00:00Z";
+    let second = "2026-12-28T11:00:00.000000500Z";
+    for (id, settled, left) in [
+        ("nb-1", second, vec![first]),
+        ("nb-1", first, vec![second]),
+        ("nb-1", "2026-12-28T12:00:00Z", vec![first, second]),
+        ("nb-2", second, vec![first, second]),
+        // Without a readable time, the first one is meant.
+        ("nb-1", "unknown", vec![second]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let event = |name: &str, ts: &str, mut data: serde_json::Value| {
+            data["event"] = name.into();
+            data["ts"] = ts.into();
+            data["account"] = "DU1".into();
+            format!("{data}\n")
+        };
+        let mut log = String::new();
+        for sent_at in [first, second] {
+            log += &event("run_started", sent_at, serde_json::json!({}));
+            log += &event("order_sending", sent_at, announced());
+        }
+        let mut answer = announced();
+        answer["client_order_id"] = id.into();
+        answer["sent_at"] = settled.into();
+        log += &event("order_settled", "2026-12-28T13:00:00Z", answer);
+        std::fs::write(config.audit_path(), log).unwrap();
+
+        let times = |orders: Vec<time::OffsetDateTime>| -> Vec<String> {
+            let format = &time::format_description::well_known::Rfc3339;
+            let texts = orders.iter().map(|at| at.format(format).unwrap());
+            texts.collect()
+        };
+        let open = orders_without_an_end(&config.audit_path(), "DU1").unwrap();
+        let open = times(open.iter().map(|order| order.timestamp).collect());
+        let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
+        let unknown = state.orders.iter().filter(|order| order.has_unknown_end());
+        let unknown = times(unknown.filter_map(|order| order.sent_at).collect());
+        let left: Vec<_> = left
+            .iter()
+            .map(|at| at.replace(".000000500", ".0000005"))
+            .collect();
+        assert_eq!(open, left, "{id} {settled}");
+        assert_eq!(unknown, left, "{id} {settled}");
+        assert_ne!(action, RecoveryAction::Restart);
     }
 }

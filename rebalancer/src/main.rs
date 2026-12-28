@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 
 use nanobook_broker::Broker;
 use nanobook_broker::ibkr::IbkrBroker;
-use nanobook_rebalancer::config::Config;
+use nanobook_rebalancer::config::{Config, redacted_id};
 use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::execution::{self, RunOptions};
+use nanobook_rebalancer::kill::DanglingOrder;
 use nanobook_rebalancer::pid_file::{DEFAULT_PID_FILE, PidFileGuard};
 use nanobook_rebalancer::recovery;
 use nanobook_rebalancer::settle;
@@ -210,13 +211,19 @@ fn main() {
                 "Look in the broker's own interface first. An order is over when it is filled, \
                  cancelled or refused there, or when it is not there and can no longer arrive."
             );
-            settle::settle_orders(&config, &mut |order| {
+            let ask = &mut |order: &DanglingOrder| {
                 dialoguer::Confirm::new()
-                    .with_prompt(format!("{order}. Is this order over?"))
+                    .with_prompt(format!(
+                        "Account {}: {order}. Is this order over?",
+                        redacted_id(&config.account)
+                    ))
                     .default(false)
                     .interact()
                     .map_err(|e| Error::Aborted(format!("confirmation prompt failed: {e}")))
-            })
+            };
+            std::env::current_dir()
+                .map_err(Error::from)
+                .and_then(|workdir| settle::settle_orders(&config, &workdir, ask))
         }
     };
 

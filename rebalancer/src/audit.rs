@@ -843,7 +843,7 @@ fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
 /// `canonicalize` is symlink-aware, so the check also rejects
 /// symlinks in the existing portion of `path` that point outside
 /// `workdir`.
-fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
+pub(crate) fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
     let canonical_path = canonicalize_as_far_as_possible(path)?;
     let canonical_workdir = workdir.canonicalize()?;
     if !canonical_path.starts_with(&canonical_workdir) {

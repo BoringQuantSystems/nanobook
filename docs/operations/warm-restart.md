@@ -64,7 +64,7 @@ After such an error, nothing is added for that order, and a person must settle i
 4. Run `rebalancer settle`. It asks about each order without a known end and needs a terminal. For each "yes", it adds `order_settled` to the log. That counts for this one order, not for a later one in the same symbol. A "no" changes nothing.
 5. Look for open orders in TWS once more before the next run.
 
-`settle` does not ask the broker. When the answer is wrong and the order arrives late, a second order for the same shares can go out. A run stops for an open order that the broker shows at its start and, without `--force`, right after the prompt. With `--force`, it does not look a second time. So do not start a run with `--force` right after `settle`.
+`settle` does not ask the broker. When the answer is wrong and the order arrives late, a second order for the same shares can go out. A run stops for an open order in a symbol that it trades, or in one that cannot be read, when the broker shows it at the start of the run and, without `--force`, right after the prompt. With `--force`, it does not look a second time. So do not start a run with `--force` right after `settle`.
 
 ### Limits of recovery
 

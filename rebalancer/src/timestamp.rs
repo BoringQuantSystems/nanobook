@@ -55,6 +55,27 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<OffsetDa
     parse(&String::deserialize(from)?).map_err(serde::de::Error::custom)
 }
 
+/// The same for a time that can be missing.
+pub(crate) mod option {
+    use super::*;
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct At(#[serde(with = "super")] OffsetDateTime);
+
+    pub(crate) fn serialize<S: Serializer>(
+        at: &Option<OffsetDateTime>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(&at.map(At), to)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        from: D,
+    ) -> Result<Option<OffsetDateTime>, D::Error> {
+        Ok(Option::<At>::deserialize(from)?.map(|at| at.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

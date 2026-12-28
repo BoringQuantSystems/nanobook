@@ -500,6 +500,22 @@ fn nothing_is_opened_after_a_closing_trade_that_did_not_fill() {
     }
 }
 
+/// Not even the order of a log outside the working directory gets into an error.
+#[cfg(unix)]
+#[test]
+fn a_log_outside_the_working_directory_is_not_read() {
+    let run = Run::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let log = elsewhere.path().join("other.jsonl");
+    std::fs::write(&log, "not a log").unwrap();
+    std::os::unix::fs::symlink(&log, run.config().audit_path()).unwrap();
+    let result = run.go(&Sim::new(), &target(BUY_A));
+    assert!(
+        matches!(result, Err(Error::AuditPathOutsideWorkdir { .. })),
+        "{result:?}"
+    );
+}
+
 /// The order can arrive after the check of the open orders. A new run plans the
 /// same trade, so it must not start before the end of the order is known.
 #[test]
@@ -540,7 +556,7 @@ fn an_order_without_a_known_end_stops_every_later_run() {
     assert_eq!(sim.sent().len(), 1);
 
     // An answer about it counts for this order only.
-    settle_orders(&run.config(), &mut |_| Ok(true)).unwrap();
+    settle_orders(&run.config(), run.dir.path(), &mut |_| Ok(true)).unwrap();
     sim.answers
         .borrow_mut()
         .push_back(Err(BrokerError::ConnectionLost {

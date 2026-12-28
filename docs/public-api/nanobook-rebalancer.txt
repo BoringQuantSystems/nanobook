@@ -370,6 +370,7 @@ impl core::marker::Unpin for nanobook_rebalancer::config::RiskConfig
 impl core::marker::UnsafeUnpin for nanobook_rebalancer::config::RiskConfig
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::config::RiskConfig
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::config::RiskConfig
+pub fn nanobook_rebalancer::config::redacted_id(&nanobook_rebalancer::config::AccountConfig) -> alloc::string::String
 pub mod nanobook_rebalancer::diff
 pub enum nanobook_rebalancer::diff::Action
 pub nanobook_rebalancer::diff::Action::Buy
@@ -620,6 +621,7 @@ pub struct nanobook_rebalancer::kill::ForcefulCancelReport
 pub nanobook_rebalancer::kill::ForcefulCancelReport::attempts: usize
 pub nanobook_rebalancer::kill::ForcefulCancelReport::cancelled_order_ids: alloc::vec::Vec<u64>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::errors: alloc::vec::Vec<alloc::string::String>
+pub nanobook_rebalancer::kill::ForcefulCancelReport::orders_not_over: alloc::vec::Vec<alloc::string::String>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::orders_of_others: core::option::Option<usize>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::remaining_order_ids: alloc::vec::Vec<u64>
 pub nanobook_rebalancer::kill::ForcefulCancelReport::verified: bool
@@ -808,6 +810,7 @@ pub nanobook_rebalancer::recovery::RecoveredOrder::failure_reason: core::option:
 pub nanobook_rebalancer::recovery::RecoveredOrder::filled: bool
 pub nanobook_rebalancer::recovery::RecoveredOrder::ibkr_id: i32
 pub nanobook_rebalancer::recovery::RecoveredOrder::limit_price_cents: i64
+pub nanobook_rebalancer::recovery::RecoveredOrder::sent_at: core::option::Option<time::offset_date_time::OffsetDateTime>
 pub nanobook_rebalancer::recovery::RecoveredOrder::shares: i64
 pub nanobook_rebalancer::recovery::RecoveredOrder::submitted: bool
 pub nanobook_rebalancer::recovery::RecoveredOrder::symbol: nanobook::types::Symbol
@@ -890,7 +893,7 @@ pub use nanobook_rebalancer::risk::RiskStatus
 pub fn nanobook_rebalancer::risk::check_risk(&[nanobook_rebalancer::diff::RebalanceOrder], &nanobook_broker::types::Account, nanobook_rebalancer::config::AccountType, &[(nanobook::types::Symbol, f64)], &[(nanobook::types::Symbol, i64)], &rustc_hash::FxHashMap<nanobook::types::Symbol, i64>, &nanobook_rebalancer::config::RiskConfig) -> nanobook_risk::report::RiskReport
 pub mod nanobook_rebalancer::settle
 pub fn nanobook_rebalancer::settle::orders_without_an_end(&std::path::Path, &str) -> nanobook_rebalancer::error::Result<alloc::vec::Vec<nanobook_rebalancer::kill::DanglingOrder>>
-pub fn nanobook_rebalancer::settle::settle_orders(&nanobook_rebalancer::config::Config, &mut dyn core::ops::function::FnMut(&nanobook_rebalancer::kill::DanglingOrder) -> nanobook_rebalancer::error::Result<bool>) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::settle::settle_orders(&nanobook_rebalancer::config::Config, &std::path::Path, &mut dyn core::ops::function::FnMut(&nanobook_rebalancer::kill::DanglingOrder) -> nanobook_rebalancer::error::Result<bool>) -> nanobook_rebalancer::error::Result<()>
 pub mod nanobook_rebalancer::target
 pub struct nanobook_rebalancer::target::Constraints
 pub nanobook_rebalancer::target::Constraints::max_leverage: core::option::Option<f64>

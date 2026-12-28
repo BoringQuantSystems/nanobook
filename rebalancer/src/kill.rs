@@ -41,6 +41,7 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::pid_file::{self, RunState, pid_file_exists, read_pid_file};
 use crate::process::Process;
+use crate::settle::{SentOrder, Settlement};
 use nanobook_broker::Broker;
 #[cfg(feature = "guaranteed_kill_switch")]
 use nanobook_broker::ibkr::IbkrBroker;
@@ -129,6 +130,8 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
         order: DanglingOrder,
         run: usize,
         submitted: bool,
+        /// `None` when the event has no readable time.
+        sent_at: Option<OffsetDateTime>,
     }
     let mut run = 0_usize;
     let mut accounts = EventAccounts::default();
@@ -161,12 +164,14 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                 .iter()
                 .rposition(|entry| is_own(entry) && entry.run == run && !entry.submitted),
         };
+        let sent_at = text("ts").and_then(|ts| crate::timestamp::parse(&ts).ok());
         match name {
             "run_started" => run += 1,
             "order_intent" | ORDER_SENDING_EVENT => logged.push(Logged {
                 order: dangling_order_from(&event, owner.clone())?,
                 run,
                 submitted: false,
+                sent_at,
             }),
             "order_failed" => {
                 if let Some(index) = answered(&logged) {
@@ -184,6 +189,7 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                         order,
                         run,
                         submitted: true,
+                        sent_at,
                     }),
                 }
             }
@@ -204,25 +210,19 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                 }
             }
             ORDER_SETTLED_EVENT => {
-                let named = dangling_order_from(&event, owner.clone())?;
-                let is_meant = |entry: &Logged| {
-                    is_own(entry)
-                        && entry.order.symbol == named.symbol
-                        && entry.order.client_order_id == named.client_order_id
-                        // Only these are left to tell orders without an id apart.
-                        && (named.client_order_id.is_some()
-                            || (entry.order.ibkr_id, entry.order.shares)
-                                == (named.ibkr_id, named.shares))
-                };
-                // Two runs for one target use the same id. The time tells them
-                // apart, unless it cannot be read.
-                let sent_at = text("sent_at").and_then(|ts| crate::timestamp::parse(&ts).ok());
-                let settled = logged
-                    .iter()
-                    .position(|entry| is_meant(entry) && Some(entry.order.timestamp) == sent_at)
-                    .or_else(|| logged.iter().position(is_meant));
-                if let Some(index) = settled {
-                    logged.remove(index);
+                let own: Vec<usize> = (0..logged.len()).filter(|i| is_own(&logged[*i])).collect();
+                let orders = own.iter().map(|index| {
+                    let entry = &logged[*index];
+                    SentOrder {
+                        symbol: &entry.order.symbol,
+                        client_order_id: entry.order.client_order_id.as_deref(),
+                        ibkr_id: entry.order.ibkr_id,
+                        shares: entry.order.shares,
+                        sent_at: entry.sent_at,
+                    }
+                });
+                if let Some(settled) = Settlement::read(&event).find(orders) {
+                    logged.remove(own[settled]);
                 }
             }
             _ => {}
@@ -317,12 +317,16 @@ pub struct ForcefulCancelReport {
     /// Live orders of the account that this connection cannot cancel: those of
     /// other API clients and of TWS. `None` when they were not read.
     pub orders_of_others: Option<usize>,
+    /// Orders in the audit log whose end neither the log nor the broker shows,
+    /// each with the reason. One of them can be on its way to the broker.
+    pub orders_not_over: Vec<String>,
 }
 
 impl ForcefulCancelReport {
-    /// True only when the broker's own list shows that nothing is left.
+    /// True only when the broker's own list shows that nothing is left, and no
+    /// order of the log is unaccounted for.
     pub fn succeeded(&self) -> bool {
-        self.verified && self.remaining_order_ids.is_empty()
+        self.verified && self.remaining_order_ids.is_empty() && self.orders_not_over.is_empty()
     }
 
     /// Add what a later look at the same orders found.
@@ -338,6 +342,7 @@ impl ForcefulCancelReport {
         self.errors.extend(later.errors);
         self.verified = later.verified;
         self.orders_of_others = later.orders_of_others;
+        self.orders_not_over = later.orders_not_over;
     }
 }
 
@@ -381,6 +386,7 @@ where
                     errors,
                     verified: false,
                     orders_of_others: None,
+                    orders_not_over: Vec::new(),
                 };
             }
         };
@@ -393,6 +399,7 @@ where
                 errors,
                 verified: true,
                 orders_of_others: None,
+                orders_not_over: Vec::new(),
             };
         }
 
@@ -434,6 +441,7 @@ where
         errors,
         verified,
         orders_of_others: None,
+        orders_not_over: Vec::new(),
     }
 }
 
@@ -916,6 +924,29 @@ pub(crate) fn cancel_and_look_again(
     report
 }
 
+/// Cancel the open orders, then account for each order in the log.
+///
+/// A run logs an order before it sends it. So an order that is still on its way
+/// is in the log, also when no list of the broker shows it.
+#[cfg(feature = "guaranteed_kill_switch")]
+pub(crate) fn cancel_and_account_for(
+    broker: &dyn Broker,
+    config: &Config,
+    sleep: &dyn Fn(Duration),
+) -> ForcefulCancelReport {
+    let mut report = cancel_and_look_again(broker, &mut |delay| sleep(delay), sleep);
+    if report.succeeded() {
+        report.orders_not_over = crate::recovery::orders_not_over(
+            broker,
+            &config.audit_path(),
+            &config.account.id,
+            &mut |delay| sleep(delay),
+        )
+        .unwrap_or_else(|error| vec![format!("the audit log cannot be read: {error}")]);
+    }
+    report
+}
+
 /// Cancel the open orders of the configured client id.
 ///
 /// The runner must be gone: the gateway refuses a second connection with the
@@ -938,11 +969,7 @@ fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
         attempt += 1;
         thread::sleep(Duration::from_secs(1));
     }
-    Ok(cancel_and_look_again(
-        &broker,
-        &mut thread::sleep,
-        thread::sleep,
-    ))
+    Ok(cancel_and_account_for(&broker, config, &thread::sleep))
 }
 
 /// A runner that is gone.
@@ -1015,6 +1042,7 @@ fn cancel_at_broker(
         errors: vec![error.to_string()],
         verified: false,
         orders_of_others: None,
+        orders_not_over: Vec::new(),
     });
     let record = serde_json::json!({
         "pid": pid,
@@ -1026,6 +1054,7 @@ fn cancel_at_broker(
         "error_messages": &report.errors,
         "verified": report.verified,
         "orders_of_others_count": report.orders_of_others,
+        "orders_not_over": &report.orders_not_over,
     });
     log.note(|audit| audit.log("kill_phase2_completed", record));
     let result = kill_result(&report, unclear);
@@ -1072,20 +1101,35 @@ fn kill_result(report: &ForcefulCancelReport, unclear: Option<u32>) -> Result<()
             report.errors.last().map_or("none", String::as_str)
         )));
     }
-    if !report.succeeded() {
+    if !report.remaining_order_ids.is_empty() {
         return Err(Error::Aborted(format!(
             "Forceful cancellation incomplete: {} orders remain",
             report.remaining_order_ids.len()
         )));
     }
-    match unclear {
-        None => Ok(()),
-        Some(pid) => Err(Error::Aborted(format!(
-            "The orders at the broker are gone, but process {pid} was not stopped and can \
-             send new ones. Look at it: stop it if it is a rebalancer, else remove {}",
-            pid_file::DEFAULT_PID_FILE
-        ))),
+    let mut doubts = Vec::new();
+    if !report.orders_not_over.is_empty() {
+        doubts.push(format!(
+            "nobody can tell how these orders of the log ended: {}. Each of them can still \
+             arrive. Look in the broker's own interface and cancel what is open there. Then \
+             run `rebalancer recover`, or `rebalancer settle` if it cannot tell",
+            report.orders_not_over.join("; ")
+        ));
     }
+    if let Some(pid) = unclear {
+        doubts.push(format!(
+            "process {pid} was not stopped and can send new ones. Look at it: stop it if it \
+             is a rebalancer, else remove {}",
+            pid_file::DEFAULT_PID_FILE
+        ));
+    }
+    if doubts.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Aborted(format!(
+        "The open orders at the broker are gone, but {}",
+        doubts.join(". Also, ")
+    )))
 }
 
 #[cfg_attr(feature = "guaranteed_kill_switch", allow(dead_code))]
@@ -1182,6 +1226,8 @@ mod tests {
         /// Orders of this connection that arrive one by one, each right before
         /// the list of the others is read.
         arriving: RefCell<Vec<u64>>,
+        /// What `find_order` knows, by client order id.
+        known: RefCell<Vec<BrokerOrderStatus>>,
     }
 
     impl TestBroker {
@@ -1215,6 +1261,7 @@ mod tests {
                 fail_cancel: Cell::new(false),
                 of_others: RefCell::new(Some(Vec::new())),
                 arriving: RefCell::new(Vec::new()),
+                known: RefCell::new(Vec::new()),
             }
         }
     }
@@ -1288,6 +1335,18 @@ mod tests {
             }
             self.orders.borrow_mut().retain(|order| order.id != id);
             Ok(())
+        }
+
+        fn find_order(
+            &self,
+            _symbol: &Symbol,
+            client_order_id: &str,
+        ) -> std::result::Result<Option<BrokerOrderStatus>, BrokerError> {
+            let known = self.known.borrow();
+            let is_meant = |order: &&BrokerOrderStatus| {
+                order.client_order_id.as_deref() == Some(client_order_id)
+            };
+            Ok(known.iter().find(is_meant).cloned())
         }
 
         fn quote(&self, symbol: &Symbol) -> std::result::Result<Quote, BrokerError> {
@@ -1564,6 +1623,7 @@ timeout_secs = {timeout_secs}
             errors: vec![],
             verified,
             orders_of_others: Some(0),
+            orders_not_over: Vec::new(),
         }
     }
 
@@ -2160,6 +2220,76 @@ timeout_secs = {timeout_secs}
         assert!(report.succeeded());
         assert_eq!(report.cancelled_order_ids, [7, 8]);
         assert!(broker.orders.borrow().is_empty());
+    }
+
+    /// It is in the log before it is sent, so an empty list is not the end of it.
+    #[test]
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn a_kill_fails_while_an_order_in_the_log_has_no_known_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_with_kill_timeout(1);
+        config.logging.dir = dir.path().to_str().unwrap().into();
+        let path = config.audit_path();
+        let broker = TestBroker::with_orders(&[]);
+        let kill = || cancel_and_account_for(&broker, &config, &|_| {});
+        let show = |status: OrderState| {
+            let mut order = TestBroker::with_statuses(&[(9, status, 5)])
+                .orders
+                .into_inner();
+            order[0].client_order_id = Some("nb-1".into());
+            *broker.known.borrow_mut() = order;
+        };
+        assert!(
+            kill().succeeded(),
+            "without a log, no run has sent anything"
+        );
+
+        let line = |account: &str, id: &str| {
+            format!(
+                r#"{{"ts":"2026-12-28T10:00:00Z","event":"order_sending","account":"{account}","symbol":"AAPL","client_order_id":"{id}","action":"BUY","shares":5,"limit":10.0}}
+"#
+            )
+        };
+        std::fs::write(&path, line("DU999999", "nb-9")).unwrap();
+        assert!(kill().succeeded(), "the order of another account");
+
+        let log = line("DU123456", "nb-1");
+        std::fs::write(&path, &log).unwrap();
+        let unlisted = kill();
+        assert_eq!(unlisted.orders_not_over.len(), 1);
+        assert!(unlisted.orders_not_over[0].contains("AAPL"));
+        let error = kill_result(&unlisted, Some(4242)).unwrap_err().to_string();
+        for part in ["nb-1", "rebalancer settle", "4242 was not stopped"] {
+            assert!(error.contains(part), "{error}");
+        }
+        show(OrderState::Submitted);
+        assert!(kill().orders_not_over[0].contains("is live"));
+        for over in [
+            OrderState::Filled,
+            OrderState::Cancelled,
+            OrderState::Rejected,
+        ] {
+            show(over);
+            assert!(kill().succeeded(), "{over:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+
+        // A person settled it. The broker is not asked again.
+        broker.known.borrow_mut().clear();
+        assert!(!kill().succeeded());
+        let answer = r#""sent_at":"2026-12-28T10:00:00Z","event":"order_settled""#;
+        let settled = log.replace(r#""event":"order_sending""#, answer);
+        std::fs::write(&path, format!("{log}{settled}")).unwrap();
+        assert!(kill().succeeded());
+        show(OrderState::Cancelled);
+
+        // The answer can be about the order of the earlier run.
+        let start = "{\"ts\":\"2026-12-28T11:00:00Z\",\"event\":\"run_started\",\"account\":\"DU123456\"}\n";
+        std::fs::write(&path, format!("{log}{start}{log}")).unwrap();
+        assert!(!kill().succeeded());
+
+        std::fs::write(&path, &log[..40]).unwrap();
+        assert!(kill().orders_not_over[0].contains("cannot be read"));
     }
 
     /// It arrives while the kill reads the orders of others.

@@ -69,8 +69,6 @@ struct TrueOrder {
     arrives: u64,
     /// The broker lists only the orders of the current day.
     is_of_today: bool,
-    /// The broker has listed it as open.
-    is_listed: bool,
 }
 
 impl TrueOrder {
@@ -278,13 +276,10 @@ impl Link<'_> {
 
     fn list(&self, keep: impl Fn(&TrueOrder) -> bool) -> Vec<BrokerOrderStatus> {
         let mut world = self.world.borrow_mut();
-        let orders = world.orders.iter_mut();
+        let orders = world.orders.iter();
         let list: Vec<_> = orders
             .filter(|order| order.account == self.account && order.is_open() && keep(order))
-            .map(|order| {
-                order.is_listed = true;
-                order.status()
-            })
+            .map(TrueOrder::status)
             .collect();
         let ids: Vec<_> = list.iter().map(|order| order.id.0).collect();
         world.tell(&format!("  open: {ids:?}"));
@@ -389,7 +384,6 @@ impl BrokerGateway for Link<'_> {
             life: Life::Working,
             arrives: 0,
             is_of_today: true,
-            is_listed: false,
         };
         world.check_send(&order, self.target.get(symbol_name).copied());
         world.tell(&format!("sent: {order:?}"));
@@ -837,7 +831,7 @@ audit_file = "audit.jsonl"
             ..self.link(BTreeMap::new())
         };
         let result = self.command(&link, |link| {
-            settle_orders(&self.config(account, link.client), &mut |known| {
+            settle_orders(&self.config(account, link.client), self.dir, &mut |known| {
                 let world = self.world.borrow();
                 let is_live = world.orders.iter().any(|order| {
                     !order.is_over()
@@ -883,16 +877,14 @@ audit_file = "audit.jsonl"
             "== kill for {} as client {}",
             link.account, link.client
         ));
-        // An order that comes later than the wait is missed, but only while no
-        // list shows it.
-        let started = self.world.borrow().now;
         let report = self.command(&link, |link| {
-            crate::kill::cancel_and_look_again(link, &mut |delay| self.sleep(delay), |delay| {
-                self.sleep(delay);
-            })
+            crate::kill::cancel_and_account_for(
+                link,
+                &self.config(link.account, link.client),
+                &|delay| self.sleep(delay),
+            )
         });
         self.tell(&format!("-> {report:?}"));
-        self.cancel_late_orders(started);
         let Some(report) = report.filter(|report| report.succeeded()) else {
             return;
         };
@@ -908,22 +900,6 @@ audit_file = "audit.jsonl"
             self.require_none_live("kill says that no order is open", |order| {
                 order.account == link.account
             });
-        }
-    }
-
-    /// Somebody cancels each order that came, or comes, after the wait of a kill
-    /// that began at `started`, if no list has shown it.
-    #[cfg(feature = "guaranteed_kill_switch")]
-    fn cancel_late_orders(&self, started: u64) {
-        let in_time = started + crate::recovery::LATE_ORDER_WAIT.as_millis() as u64;
-        let mut world = self.world.borrow_mut();
-        for index in 0..world.orders.len() {
-            let order = &mut world.orders[index];
-            if !order.is_over() && !order.is_listed && order.arrives > in_time {
-                order.life = Life::Cancelled;
-                let text = format!("a late order is cancelled by hand: {order:?}");
-                world.tell(&text);
-            }
         }
     }
 
@@ -979,6 +955,28 @@ audit_file = "audit.jsonl"
         }
         if !is_whole {
             return;
+        }
+        // Recovery reads the log on its own. Both name the same orders.
+        if let (Ok(listed), Ok((state, _))) = (
+            verify_no_dangling_orders(&log),
+            crate::recovery::reconstruct_state(&log),
+        ) {
+            let listed: Vec<_> = listed
+                .iter()
+                .filter(|order| order.account == state.account)
+                .map(|order| Some(order.timestamp))
+                .collect();
+            let mut unknown: Vec<_> = (state.orders.iter())
+                .filter(|order| order.has_unknown_end())
+                .map(|order| order.sent_at)
+                .collect();
+            unknown.sort();
+            world.require(
+                listed == unknown,
+                format!(
+                    "recovery and the check of a run name the same orders: {listed:?}, {unknown:?}"
+                ),
+            );
         }
         let Ok(events) = parse_audit_events(&log) else {
             return world.require(false, "a whole log can be read");
@@ -1058,7 +1056,6 @@ fn play(tape: &mut Tape) -> Result<(), String> {
                     life: Life::Working,
                     arrives: 0,
                     is_of_today: true,
-                    is_listed: false,
                 };
                 world.tell(&format!("another program sends {order:?}"));
                 world.orders.push(order);

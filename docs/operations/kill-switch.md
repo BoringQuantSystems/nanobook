@@ -64,10 +64,11 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders, including those that IBKR holds as inactive.
    - Cancel each order and verify cancellation with retry/backoff.
-   - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most. An order that arrives later than that is not seen, and `kill` can then succeed although it is live. Its end stays unknown in the log, so it stops the next run.
+   - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most.
+   - Account for each order in the log. A run logs an order before it sends it, so an order that is still on its way is in the log. When the log has no end for it, `kill` asks the broker with the id of the order. If the broker does not list it, or shows it as live, `kill` fails and names it: look in TWS, cancel what is open there, then run `rebalancer recover`, or [settle the order](warm-restart.md#settle-an-order). `kill_phase2_completed` has these orders in `orders_not_over`.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
    - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read. With client id 0, an order that a person entered in TWS counts as one of others only as long as it has no order id of the API. Once TWS gave it one, it is an order of client 0, and `kill` cancels it.
-   - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.
+   - Fail when an order of this client id remains, when a cancel is not confirmed, when an order in the log has no known end, or when the order list or the log cannot be read.
 
 In both modes, a kill goes on when it cannot write the audit log, for example on a full disk. At the end it fails with an error that says what it did and that the log is incomplete.
 

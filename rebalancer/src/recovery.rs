@@ -4,6 +4,7 @@ use crate::audit::Checkpoint;
 use crate::config::Config;
 use crate::diff::CurrentPosition;
 use crate::error::{Error, Result};
+use crate::settle::{SentOrder, Settlement};
 use crate::target::TargetSpec;
 use nanobook::Symbol;
 use nanobook_broker::Broker;
@@ -125,6 +126,9 @@ pub struct RecoveredOrder {
     pub filled: bool,
     pub failed: bool,
     pub failure_reason: Option<String>,
+    /// When the log announced the order. `None` for an order that is only planned.
+    #[serde(default, with = "crate::timestamp::option")]
+    pub sent_at: Option<OffsetDateTime>,
 }
 
 /// Discrepancy between broker state and reconstructed state.
@@ -414,7 +418,7 @@ fn order_matches_intent(order: &BrokerOrderStatus, symbol: &Symbol, expected: u6
 }
 
 /// Ask the broker a question that changes nothing, at most five times.
-#[cfg(feature = "write_ahead_logging")]
+#[cfg(any(feature = "write_ahead_logging", feature = "guaranteed_kill_switch"))]
 fn retry_query<T>(
     sleep: &mut dyn FnMut(Duration),
     query: impl Fn() -> std::result::Result<T, nanobook_broker::BrokerError>,
@@ -445,6 +449,76 @@ fn retry_query<T>(
             }
         }
     }
+}
+
+/// Ask the broker what became of one order without a known end. The error is the
+/// reason why nobody can tell.
+///
+/// `is_ambiguous` says that two orders have the id, `was_accepted` that the log
+/// has the answer of the broker to the order.
+#[cfg(any(feature = "write_ahead_logging", feature = "guaranteed_kill_switch"))]
+fn look_up(
+    broker: &dyn Broker,
+    symbol: &Symbol,
+    id: &str,
+    is_ambiguous: bool,
+    was_accepted: bool,
+    sleep: &mut dyn FnMut(Duration),
+) -> std::result::Result<BrokerOrderStatus, String> {
+    if is_ambiguous {
+        return Err(format!(
+            "{symbol}: two orders have the id {id}, so an answer of the broker can mean either"
+        ));
+    }
+    match retry_query(sleep, || broker.find_order(symbol, id)) {
+        Ok(Some(status)) => Ok(status),
+        // It can still be on its way, or its record is gone since midnight.
+        Ok(None) if was_accepted => Err(format!(
+            "{symbol}: the broker accepted order {id} and lists it no more"
+        )),
+        Ok(None) => Err(format!("{symbol}: the broker does not list order {id}")),
+        Err(error) => Err(format!(
+            "{symbol}: order {id} could not be looked up: {error}"
+        )),
+    }
+}
+
+/// The orders of `account` in the log that neither the log nor the broker shows
+/// as over, each with the reason. Nothing is appended to the log.
+#[cfg(feature = "guaranteed_kill_switch")]
+pub(crate) fn orders_not_over(
+    broker: &dyn Broker,
+    audit_log_path: &std::path::Path,
+    account: &str,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<Vec<String>> {
+    let orders = crate::settle::orders_without_an_end(audit_log_path, account)?;
+    if orders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reused_ids = ids_of_several_runs(audit_log_path, Some(account))?;
+    let mut not_over = Vec::new();
+    for order in &orders {
+        let symbol = Symbol::try_new(&order.symbol);
+        let (Some(symbol), Some(id)) = (symbol, order.client_order_id.as_deref()) else {
+            not_over.push(format!("{order}: the log has no id to look it up with"));
+            continue;
+        };
+        let same_id =
+            |other: &&crate::kill::DanglingOrder| other.client_order_id.as_deref() == Some(id);
+        let is_ambiguous = reused_ids.contains(id) || orders.iter().filter(same_id).count() > 1;
+        match look_up(broker, &symbol, id, is_ambiguous, order.ibkr_id != 0, sleep) {
+            Ok(status) if status.is_live() => {
+                not_over.push(format!(
+                    "{symbol}: order {id} is live, number {}",
+                    status.id.0
+                ));
+            }
+            Ok(_) => {}
+            Err(reason) => not_over.push(reason),
+        }
+    }
+    Ok(not_over)
 }
 
 /// Ask the broker what became of each order without a known end.
@@ -517,28 +591,19 @@ fn reconcile_with(
         let symbol = order.symbol.as_str();
         let id = order.client_order_id.as_deref().unwrap_or_default();
         let same_id = |other: &&RecoveredOrder| other.client_order_id.as_deref() == Some(id);
-        if reused_ids.contains(id) || recovered_state.orders.iter().filter(same_id).count() > 1 {
-            unclear.push(format!(
-                "{symbol}: two orders have the id {id}, so an answer of the broker can mean either"
-            ));
-            continue;
-        }
-        let found = retry_query(&mut *sleep, || broker.find_order(&order.symbol, id));
-        let status = match found {
-            Ok(Some(status)) => status,
-            // It can still be on its way, or its record is gone since midnight.
-            Ok(None) => {
-                unclear.push(if order.submitted {
-                    format!("{symbol}: the broker accepted order {id} and lists it no more")
-                } else {
-                    format!("{symbol}: the broker does not list order {id}")
-                });
-                continue;
-            }
-            Err(error) => {
-                unclear.push(format!(
-                    "{symbol}: order {id} could not be looked up: {error}"
-                ));
+        let is_ambiguous =
+            reused_ids.contains(id) || recovered_state.orders.iter().filter(same_id).count() > 1;
+        let status = match look_up(
+            broker,
+            &order.symbol,
+            id,
+            is_ambiguous,
+            order.submitted,
+            &mut *sleep,
+        ) {
+            Ok(status) => status,
+            Err(reason) => {
+                unclear.push(reason);
                 continue;
             }
         };
@@ -600,7 +665,7 @@ fn reconcile_with(
 ///
 /// Two runs for one target use the same ids. The recovered state shows only the
 /// orders that still matter, but the broker also knows those that are over.
-#[cfg(feature = "write_ahead_logging")]
+#[cfg(any(feature = "write_ahead_logging", feature = "guaranteed_kill_switch"))]
 fn ids_of_several_runs(
     audit_log_path: &std::path::Path,
     account: Option<&str>,
@@ -863,17 +928,18 @@ fn reconstruct_state_for(
         let text = |key: &str| event.data.get(key).and_then(|value| value.as_str());
 
         if event.event == crate::audit::ORDER_SETTLED_EVENT {
-            let id = text("client_order_id");
-            let is_meant = |order: &&mut RecoveredOrder| {
-                order.has_unknown_end()
-                    && text("symbol") == Some(order.symbol.as_str())
-                    && order.client_order_id.as_deref() == id
-                    && (id.is_some() || event.data["ibkr_id"] == order.ibkr_id)
-            };
-            let mut orders = earlier.orders.iter_mut().chain(&mut state.orders);
-            if let Some(order) = orders.find(is_meant) {
-                order.failed = true;
-                order.failure_reason = Some("settled by a person".into());
+            let orders = earlier.orders.iter_mut().chain(&mut state.orders);
+            let mut open: Vec<_> = orders.filter(|order| order.has_unknown_end()).collect();
+            let sent = open.iter().map(|order| SentOrder {
+                symbol: order.symbol.as_str(),
+                client_order_id: order.client_order_id.as_deref(),
+                ibkr_id: order.ibkr_id,
+                shares: order.shares,
+                sent_at: order.sent_at,
+            });
+            if let Some(settled) = Settlement::read(&event.data).find(sent) {
+                open[settled].failed = true;
+                open[settled].failure_reason = Some("settled by a person".into());
             }
             continue;
         }
@@ -982,6 +1048,7 @@ fn reconstruct_state_for(
                                 filled: false,
                                 failed: false,
                                 failure_reason: None,
+                                sent_at: None,
                             })
                         })
                         .collect::<Result<_>>()?;
@@ -998,7 +1065,7 @@ fn reconstruct_state_for(
                 state.timestamp = event.ts;
 
                 // Without a client order id, nothing can tell later if it was sent.
-                let announced = announced_order(&event.data)
+                let announced = announced_order(&event.data, event.ts)
                     .filter(|announced| announced.client_order_id.is_some());
                 let Some(announced) = announced else {
                     state.unclear_orders = true;
@@ -1017,7 +1084,11 @@ fn reconstruct_state_for(
                     .position(|o| planned(o) && o.action == announced.action)
                     .or_else(|| orders.iter().position(planned));
                 match index {
-                    Some(index) => state.orders[index].client_order_id = announced.client_order_id,
+                    Some(index) => {
+                        let order = &mut state.orders[index];
+                        order.client_order_id = announced.client_order_id;
+                        order.sent_at = announced.sent_at;
+                    }
                     None => state.orders.push(announced),
                 }
             }
@@ -1052,14 +1123,20 @@ fn reconstruct_state_for(
                     &mut state.orders,
                     text("client_order_id"),
                     text("symbol"),
-                );
+                )
+                // Without an id, the second number in a symbol is a second order.
+                .filter(|order| {
+                    text("client_order_id").is_some()
+                        || !order.submitted
+                        || Some(order.ibkr_id) == ibkr_id
+                });
                 match (ibkr_id, order) {
                     (Some(ibkr_id), Some(order)) => {
                         order.ibkr_id = ibkr_id;
                         order.submitted = true;
                     }
                     // The log did not announce it, or the event cannot be read.
-                    (ibkr_id, _) => match announced_order(&event.data).zip(ibkr_id) {
+                    (ibkr_id, _) => match announced_order(&event.data, event.ts).zip(ibkr_id) {
                         Some((order, ibkr_id)) => state.orders.push(RecoveredOrder {
                             ibkr_id,
                             submitted: true,
@@ -1210,7 +1287,7 @@ fn logged_position(value: &serde_json::Value) -> Result<CurrentPosition> {
 /// An order from its announcement (`order_intent`, `order_sending`) or from an
 /// `order_submitted` event without one. `None` when a field cannot be read. Only
 /// the client order id can be missing: an older `order_submitted` has none.
-fn announced_order(value: &serde_json::Value) -> Option<RecoveredOrder> {
+fn announced_order(value: &serde_json::Value, at: OffsetDateTime) -> Option<RecoveredOrder> {
     Some(RecoveredOrder {
         symbol: Symbol::try_new(value["symbol"].as_str()?)?,
         action: value["action"].as_str()?.to_string(),
@@ -1222,6 +1299,7 @@ fn announced_order(value: &serde_json::Value) -> Option<RecoveredOrder> {
         filled: false,
         failed: false,
         failure_reason: None,
+        sent_at: Some(at),
     })
 }
 
@@ -2372,6 +2450,7 @@ mod tests {
                 filled: false,
                 failed: false,
                 failure_reason: None,
+                sent_at: None,
             }],
             equity_cents: 100_000_00,
             run_completed: false,
@@ -2486,6 +2565,7 @@ mod tests {
                 filled: false,
                 failed: false,
                 failure_reason: None,
+                sent_at: None,
             }],
             equity_cents: 100_000_00,
             run_completed: false,
@@ -2551,6 +2631,7 @@ mod tests {
                 filled: false,
                 failed: false,
                 failure_reason: None,
+                sent_at: None,
             }],
             equity_cents: 100_000_00,
             run_completed: false,
@@ -2621,6 +2702,7 @@ mod tests {
                     filled: false,
                     failed: false,
                     failure_reason: None,
+                    sent_at: None,
                 }],
                 equity_cents: 100_000_00,
                 run_completed: false,
@@ -2663,6 +2745,7 @@ mod tests {
                     filled: false,
                     failed: false,
                     failure_reason: None,
+                    sent_at: None,
                 }],
                 equity_cents: 100_000_00,
                 run_completed: false,
@@ -2911,6 +2994,7 @@ mod tests {
             filled,
             failed,
             failure_reason: None,
+            sent_at: None,
         }
     }
 

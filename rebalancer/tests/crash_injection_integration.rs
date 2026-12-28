@@ -440,27 +440,21 @@ fn test_multiple_sequential_crashes() {
         broker.connect().unwrap();
 
         let (state, _) = reconstruct_state(&audit_path).unwrap();
-        // The broker does not list the order yet.
-        let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-        assert!(result.is_err());
-    }
+        // The order is still on its way.
+        reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+        assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 5);
 
-    // Second crash: after OrderSubmitted (simulating process crashed again after reconciliation)
-    #[cfg(feature = "write_ahead_logging")]
-    {
-        let mut log = AuditLog::open_in(&audit_path, workdir).unwrap();
-        // Simulate broker call succeeded and order was submitted
-        log.log_checkpoint(
-            Checkpoint::OrderSubmitted,
-            6,
-            serde_json::json!({
-                "symbol": "AAPL",
-                "ibkr_id": 54321,
-                "reconciled": true,
-            }),
-        )
-        .unwrap();
-        // CRASH AGAIN
+        // It arrived. The next recovery finds it, and the process crashes again.
+        broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+            id: nanobook_broker::types::OrderId(54321),
+            symbol: Some(Symbol::new("AAPL")),
+            status: nanobook_broker::types::OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 50,
+            avg_fill_price_cents: 0,
+            client_order_id: Some("client_aapl_multi".to_string()),
+        }]);
+        reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
     }
 
     // Recover from second crash

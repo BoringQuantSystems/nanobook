@@ -321,9 +321,10 @@ pub fn run_with_client(
 
     // 2. Open audit log
     let audit_path = resolve_audit_path(config, workdir);
+    audit::validate_audit_path(&audit_path, workdir)?;
     // Not even an empty list of open orders settles such an order. So the run
     // stops before it writes to the log or asks the broker.
-    match crate::settle::refuse_orders_without_an_end(&audit_path, &config.account.id) {
+    match crate::settle::refuse_orders_without_an_end(&audit_path, &config.account) {
         Err(error @ Error::Order(_)) if opts.dry_run => {
             println!("WARNING: a real run would stop here: {error}");
         }

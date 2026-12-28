@@ -69,15 +69,16 @@ Known limits:
   name that position. `recover` leaves it out, with a warning in the log.
 - **After a crash, an order can reach the broker late.** While the log has an order of the
   account without a known end, no run starts, also not with `--force`. `recover` asks the
-  broker for the end. When the broker does not list the order, only a person can decide, with
+  broker for the end in a build with the `write_ahead_logging` feature. Without it, or
+  when the broker does not list the order, only a person can decide, with
   `rebalancer settle`. When that person is wrong, a second order for the same shares can
   follow: with `--force`, a run looks for open orders only once. So look for open orders in
   TWS before you settle, and again before the next run. An audit log that was moved or
   deleted cannot stop a run.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
-  three seconds apart. It does not see an order that reaches the broker later than that,
-  and can then exit with 0. The default build does not ask the broker at all: its exit code 0
-  says only that the log has no order without a known end.
+  three seconds apart. Then it asks the broker for the end of each order that has none in the
+  log, and fails when one is left: that order can still arrive. The default build does not ask
+  the broker at all: its exit code 0 says only that the log has no order without a known end.
   It cancels only the orders of its own client id. Orders of TWS and of other programs
   stay open, and `kill` gives a warning with their number, or says that it could not
   read them. Client id 0 is an exception: when TWS gave an order from its own window an
@@ -118,7 +119,8 @@ Between two orders:
 
 - An order with an unknown end stops the run. It is never sent again. The audit log
   gets `order_unconfirmed`. The next run does not start before the end is known: use
-  `rebalancer recover`, and `rebalancer settle` when the broker cannot tell.
+  `rebalancer recover` (it needs the `write_ahead_logging` feature to ask the broker), and
+  `rebalancer settle` when the broker cannot tell.
 - When a trade that closes a position does not fill completely, no new position is
   opened in this run (`order_skipped`).
 - When an order is refused, cancelled or partly filled, the run goes on, but it ends
@@ -157,7 +159,7 @@ when the end of an order is unknown.
 `rebalancer kill` exits 3 when the process does not exit in time, or an order is open or
 has no known end. When no rebalancer runs, the default build also exits 3. A build with
 `guaranteed_kill_switch` then still cancels the open orders at the broker, and exits 0 when
-none of its own client id is left.
+none of its own client id is left and each order in the log is over.
 
 ## PID file
 

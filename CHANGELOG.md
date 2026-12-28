@@ -32,18 +32,17 @@ market orders, balances, quotes and its websocket, connecting to IBKR and its ac
 positions and quotes, the risk limits, the target and configuration files, or the Python
 bindings. The READMEs of the crates name the tests that those parts have.
 
-Known limits: two runs for one account from two different directories do not see each
-other, so always start the rebalancer in the same directory. A fraction of a share is not
-in the plan. After a crash, an order can reach the broker late. No `run` starts before the
-log has the end of that order. When the broker has no record of it, a person decides with
+Known limits: two runs for one account from two different directories do not see each other,
+so always start the rebalancer in the same directory. A fraction of a share is not in the
+plan. After a crash, an order can reach the broker late. No `run` starts before the log has
+the end of that order. When the broker has no record of it, a person decides with
 `rebalancer settle`. When that person is wrong, a second order for the same shares can
 follow, above all with `--force`, which does not look a second time. So look for open orders
-in TWS before you settle, and again before the next run. `kill` with the
-`guaranteed_kill_switch` feature waits three seconds for a late order, and can exit with 0
-when one comes later. The default `kill` reads only the log. With `restricted_to`, `cancel_order` of the IBKR
-client cannot cancel an order that this connection did not send or list while IBKR does
-not answer the request for the open orders. The websocket client for Binance is a building
-block, not a complete feed.
+in TWS before you settle, and again before the next run. `kill` knows only the orders in the
+log and those that the broker shows, and the default build does not ask the broker. With
+`restricted_to`, `cancel_order` of the IBKR client cannot cancel an order that this
+connection did not send or list while IBKR does not answer the request for the open orders.
+The websocket client for Binance is a building block, not a complete feed.
 
 `rebalancer kill` asks the broker only in a build with the `guaranteed_kill_switch`
 feature, and does not work on Windows. Binance orders have whole-number quantities, and
@@ -202,12 +201,12 @@ prices with two decimals.
   `guaranteed_kill_switch`, it now always checks the broker, also after a clean exit and
   without a runner. A runner that hangs is stopped by force first. On Linux, the signal
   goes to that process only, also when its process number was given to another program.
-- `recover` matched an order at the broker by its quantity. It now uses the client order
-  id. It reports an error when the broker does not answer. When the broker does not list
-  the order, that is an error too: before, `recover` took it for an order that was never
-  sent. An order of an earlier run without a known end stays in view until `recover` finds
-  its end or a person settles it. `kill` uses the same rule. An interrupted `recover` can
-  run again.
+- `recover` matched an order at the broker by its quantity. It now uses the client order id.
+  It reports an error when the connected broker does not answer. When the broker does not
+  list the order, that is an error too: before, `recover` took it for an order that was
+  never sent. An order of an earlier run without a known end stays in view until `recover`
+  finds its end or a person settles it. `kill` uses the same rule. An interrupted `recover`
+  can run again.
 - `recover` could call it safe to start again when a later run had stopped while it read
   the account, although an earlier order had no known end. That is now a manual review.
 - A fill without a usable order id could settle another order in `recover` and `kill`. It
@@ -229,7 +228,9 @@ prices with two decimals.
   Each of them now needs a manual review. A position that only the broker has is reported.
 - The second phase of `kill` trusted one empty list of open orders. The last order of a
   stopped run could still arrive after it. `kill` now looks again after three seconds, and
-  once more when it finds an order then.
+  once more when it finds an order then. An order that comes even later is in the log
+  already: `kill` fails when neither the log nor the broker shows the end of each logged
+  order, and names those that are left.
 - A `kill` that could not write the audit log, for example on a full disk, ended before it
   cancelled the orders. It now does all its work, and ends with an error that says that the
   log is incomplete. `cancel_order_with_write_ahead` too cancels before it reports the log.
@@ -252,9 +253,10 @@ prices with two decimals.
   still be on its way. The next run then saw no open order and could send a second one, and
   `recover` could call a restart safe. An empty list proves nothing about such an order. So
   no run starts now, also not with `--force`, while the log has an order of the account
-  without a known end. The error names each order. `recover` asks the broker for its end.
-  When the broker cannot tell, look in TWS, then run the new command `rebalancer settle`. It
-  asks about each order, and each answer counts for one order only.
+  without a known end. The error names each order. In a build with `write_ahead_logging`,
+  `recover` asks the broker for its end. When that cannot tell, look in TWS, then run the
+  new command `rebalancer settle`. It asks about each order, and each answer counts for one
+  order only.
 - A run reads the open orders before its cash and its positions, so a fill in between is in
   both.
 - A successful `kill` did not tell that orders of other programs were still open in the
@@ -310,8 +312,9 @@ prices with two decimals.
   fill;
 - you call `BinanceBroker::update_cached_order_status`: it takes the symbol too. You match on
   `Discrepancy` of Binance: it has the new field `pair`;
-- you build a `ForcefulCancelReport`: it has the new field `orders_of_others`. A
-  `DanglingOrder` has the new field `account`;
+- you build a `ForcefulCancelReport`: it has the new fields `orders_of_others` and
+  `orders_not_over`. A `DanglingOrder` has the new fields `account` and `client_order_id`, and
+  a `RecoveredOrder` has the new field `sent_at`;
 - you match on `BrokerError`: `OrderRejected`, `OrderUnconfirmed` and `Stopped` are new. The
   rebalancer has the new `Error::OrderUnconfirmed`;
 - you call `BinanceBroker::with_sequence_number`: it is gone, because it had no effect. Give

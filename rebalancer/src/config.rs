@@ -44,7 +44,7 @@ pub struct AccountConfig {
 
 /// The end of an account number, such as `*4567`, for the terminal and the logs.
 /// The audit log keeps the full number, because recovery needs it.
-pub(crate) fn redacted_id(owner: &AccountConfig) -> String {
+pub fn redacted_id(owner: &AccountConfig) -> String {
     const SHOWN: usize = 4;
     let hidden = owner.id.chars().count().saturating_sub(SHOWN);
     let end: String = owner.id.chars().skip(hidden).collect();
