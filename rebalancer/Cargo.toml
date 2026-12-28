@@ -1,6 +1,6 @@
 [package]
 name = "nanobook-rebalancer"
-version = "0.11.0"
+version = "0.11.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Target-weight rebalancer for Interactive Brokers with risk checks and audit logs"
@@ -22,7 +22,7 @@ path = "src/lib.rs"
 
 [dependencies]
 nanobook = { version = "0.20", path = "..", features = ["portfolio", "serde"] }
-nanobook-broker = { version = "0.11.0", path = "../broker", features = ["ibkr"] }
+nanobook-broker = { version = "0.11.1", path = "../broker", features = ["ibkr"] }
 nanobook-risk = { version = "0.9.0", path = "../risk" }
 thiserror = "2.0"
 serde = { version = "1", features = ["derive"] }

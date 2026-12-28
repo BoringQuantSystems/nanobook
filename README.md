@@ -313,7 +313,8 @@ checks = risk.check_order("AAPL", "buy", 100, 185_00,
                           equity_cents=1_000_000_00,
                           positions=[("AAPL", 200)])
 
-# Execute through IBKR. The last two calls need a running gateway
+# Execute through IBKR. Tested with a simulated gateway only, never with a real
+# account, live or paper: use your own paper account first. The last two calls need a running gateway
 # (port 4002 is the paper-trading gateway).
 broker = nanobook.IbkrBroker("127.0.0.1", 4002, client_id=1)
 # broker.connect()

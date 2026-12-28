@@ -9,6 +9,10 @@ use crate::types::parse_symbol;
 
 /// Interactive Brokers connection.
 ///
+/// Tested with a simulated gateway only, never with a real account, live or
+/// paper. A login with more than one account is not supported: ``positions``
+/// and ``account`` then raise ``RuntimeError``.
+///
 /// Args:
 ///     host: TWS/Gateway hostname (e.g., "127.0.0.1")
 ///     port: TWS/Gateway port (e.g., 4002 for paper, 4001 for live)
@@ -103,7 +107,12 @@ impl PyIbkrBroker {
     ///     limit_price_cents: Price in cents (required for limit and stop_limit orders)
     ///     stop_price_cents: Stop trigger price in cents (required for stop and stop_limit orders)
     ///
-    /// Returns the broker-assigned order ID.
+    /// Returns the broker-assigned order ID. The order is sent, not yet
+    /// accepted: ``order_status`` tells what became of it.
+    ///
+    /// Raises ``RuntimeError`` when the order was not sent, and also when the
+    /// connection failed during the send. The text of the second case says
+    /// that the order may still be live.
     #[pyo3(signature = (symbol, side, quantity, order_type="market", limit_price_cents=None, client_order_id=None, stop_price_cents=None))]
     // The argument list is the Python-facing keyword API, so it is shaped by
     // what callers type rather than by Rust ergonomics. Collapsing it into a
@@ -195,6 +204,10 @@ impl PyIbkrBroker {
     ///
     /// Returns dict with keys: id, status, filled_quantity,
     /// remaining_quantity, avg_fill_price_cents.
+    ///
+    /// The status is ``Pending``, ``Submitted``, ``PartiallyFilled``, ``Held``,
+    /// ``Filled``, ``Cancelled`` or ``Rejected``. The first four are live:
+    /// ``Held`` is an order that IBKR holds as inactive, and it can still fill.
     fn order_status(&self, py: Python<'_>, order_id: u64) -> PyResult<Py<PyAny>> {
         let id = nanobook_broker::OrderId(order_id);
         let status = self
@@ -211,7 +224,10 @@ impl PyIbkrBroker {
         Ok(dict.into_any().unbind())
     }
 
-    /// Cancel a pending order.
+    /// Cancel a pending order, and wait until IBKR confirms its end.
+    ///
+    /// The wait takes up to about 12 seconds. Raises ``RuntimeError`` without a
+    /// confirmation. The order may then still be live, so do not replace it.
     fn cancel_order(&self, order_id: u64) -> PyResult<()> {
         let id = nanobook_broker::OrderId(order_id);
         self.inner

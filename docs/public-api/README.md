@@ -24,6 +24,9 @@ because it reads as a guarantee while describing an API that has moved on.
 
 ## Provenance
 
+Checked 2026-12-28 for nanobook 0.20.1, broker 0.11.1 and rebalancer 0.11.1: no list
+changed.
+
 The lists of nanobook-broker, nanobook-risk and nanobook-rebalancer were regenerated on
 2026-12-26 for broker 0.11.0, risk 0.9.0 and rebalancer 0.11.0, with the same tool and
 toolchain as below. The changelog names what was removed. The list of nanobook-risk did

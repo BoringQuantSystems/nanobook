@@ -5,7 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [0.20.1] - 2026-12-28
+
+This release brings the rebuilt order handling to the Python package. The order book, the
+backtest engine and the statistics do not change.
+
+### Python package
+
+The Python package 0.20.0 contains the **old** broker code, with the faults that the
+sections below describe. Do not send orders with `IbkrBroker` from 0.20.0 or older.
+Version 0.20.1 contains the new code.
+
+**Not fully tested.** Every test uses a simulated broker. `IbkrBroker` was never run
+against a real account, live or paper. Test it with your own paper account before you send
+live orders. The tests of the Python package cover submit, status, cancel, a lost link and
+the positions of two accounts. The rest is tested in Rust only.
+
+The methods and their arguments stay the same. Their behavior changes:
+
+- `order_status` now returns the real state, the filled shares and the average price.
+  Before, it always returned `Submitted` with no filled shares.
+- `order_status` can return the new state `Held`: IBKR holds the order as inactive, and it
+  can still fill. Treat it as a live order.
+- `cancel_order` now waits until IBKR confirms the end of the order. This can take about 12
+  seconds. Without a confirmation it raises `RuntimeError`, and the order may still be live.
+  Look at your open orders in TWS before you send a new one.
+- `submit_order` raises `RuntimeError` after the gateway lost its link, until you call
+  `connect` again. It also refuses a quantity or a price of zero.
+- `positions`, `account` and `quote` raise `RuntimeError` when an answer is incomplete.
+- `positions` and `account` raise `RuntimeError` for a login with more than one account.
+  Before, they mixed the accounts. The Python package has no way to select an account yet.
+
+`BinanceBroker` is not in the wheels on PyPI, in this version and in earlier ones. It exists
+only in a build with the `binance` feature. The type stub now says so.
+
+### nanobook-broker 0.11.1, nanobook-rebalancer 0.11.1
+
+- An order that IBKR refused could show `OrderState::Held` for ever instead of `Rejected`,
+  when the program asked for the status only after the refusal. `execute_limit_order` could
+  return `OrderUnconfirmed` for such an order.
+- When a fill arrived while earlier reports still disagreed, the adapter did not wait the
+  full two seconds for the final status. In very rare cases it returned `OrderUnconfirmed`
+  too early.
+- When the connection was lost just after the last known report of an order, the adapter
+  could report the end of the order although a fill or a correction was still on its way.
+  This needed a refused order that IBKR held before, or executions that add up to the full
+  size without a status that says so. The result is now `ConnectionLost`.
+
+In the first two cases, a finished order looked open, and no order was sent twice. The third
+was found by random messages only, about once in 100 million sequences. The rebalancer has
+no change of its own: its new version makes sure that every installation gets this broker.
 
 ### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
 
@@ -411,6 +460,8 @@ prices with two decimals.
 - `run_with_client` runs a rebalance with your own broker and confirmation.
 
 ## [0.20.0] - 2026-12-25
+
+- **Correction, 2026-12-28:** the Python package 0.20.0 contains the old `IbkrBroker`, with known faults in its order handling. Do not send orders with it. Use 0.20.1.
 
 - Only `nanobook` and the Python package get a new version. The published `nanobook-broker` 0.10.1, `nanobook-risk` 0.8.1 and `nanobook-rebalancer` 0.10.2 still need `nanobook` 0.19, and their types do not match the types of `nanobook` 0.20. If you use one of these crates from crates.io, stay on `nanobook` 0.19 until they get a new version.
 
@@ -1849,7 +1900,8 @@ Initial release of nanobook - a deterministic limit order book and matching engi
 - Fixed-point price representation (avoids floating-point errors)
 - Deterministic via monotonic timestamps (not system clock)
 
-[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.3...v0.20.0
 [0.19.3]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.2...v0.19.3
 [0.19.2]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.1...v0.19.2
