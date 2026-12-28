@@ -36,8 +36,8 @@ Known limits: two runs for one account from two different directories do not see
 other, so always start the rebalancer in the same directory. A fraction of a share is not
 in the plan. `recover` and `run` wait three seconds for an order that an earlier program
 sent last, and so does `kill` with the `guaranteed_kill_switch` feature. They do not see
-it when it reaches the broker later, and after the check of a `run` the log counts that
-order as over. With `restricted_to`, `cancel_order` of the IBKR
+it when it reaches the broker later, and when a `run` sees no open order in that symbol,
+the log counts the old order as over. With `restricted_to`, `cancel_order` of the IBKR
 client cannot cancel an order that this connection did not send or list while IBKR does
 not answer the request for the open orders. The websocket client for Binance is a building
 block, not a complete feed.
