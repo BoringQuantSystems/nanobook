@@ -206,8 +206,7 @@ impl OrderTracker {
                 filled,
                 avg_price,
             } => {
-                let is_refused = self.rejected.as_ref().is_some_and(|r| r.definitive);
-                self.was_held |= status == "Inactive" && !is_refused;
+                self.was_held |= status == "Inactive" && !self.is_refused();
                 let is_final = self.is_final(status);
                 // A final status stays. A late "Submitted" cannot revive the order.
                 if !self.has_final_status() {
@@ -317,7 +316,7 @@ impl OrderTracker {
                 202 => self.cancel_confirmed = true,
                 // "Can't find order" and "order to cancel not found".
                 135 | 10147 => self.not_found = true,
-                code if refuses_new_order(*code) && !self.was_accepted() => {
+                code if refuses_new_order(*code) && !self.was_accepted() && !self.is_refused() => {
                     self.rejected = Some(Rejection {
                         reason: format!("[{code}] {message}"),
                         definitive: false,
@@ -400,6 +399,11 @@ impl OrderTracker {
             .filter_map(|f| self.commissions.get(&f.id))
             // `sum` of nothing is -0.0.
             .fold(0.0, |total, amount| total + amount)
+    }
+
+    /// True after code 201. A late repeat of another code does not change it.
+    fn is_refused(&self) -> bool {
+        self.rejected.as_ref().is_some_and(|r| r.definitive)
     }
 
     fn is_rejected(&self) -> bool {
@@ -507,8 +511,7 @@ impl OrderTracker {
         match self.end() {
             Some(OrderEnd::Cancelled) => !self.has_final_status(),
             Some(OrderEnd::Rejected(_)) => {
-                let is_refused = self.rejected.as_ref().is_some_and(|r| r.definitive);
-                is_refused && self.was_accepted() && !self.has_final_status()
+                self.is_refused() && self.was_accepted() && !self.has_final_status()
             }
             Some(OrderEnd::Filled) | None => false,
         }
@@ -1299,6 +1302,18 @@ mod tests {
     /// `Inactive` after the refusal is the end. An older message cannot undo it.
     #[test]
     fn a_late_status_does_not_revive_a_refused_order() {
+        // An old first refusal does not take the place of the last one either.
+        let mut s = script(vec![
+            (100, notice(110, "price")),
+            (200, notice(201, "margin")),
+            (300, notice(110, "price")),
+            (300, exec("a.1.01", 1.0, 10.0)),
+            (300, fee("a.1.01", 1.0)),
+            (300, status("Inactive", 1.0, 10.0)),
+        ]);
+        assert_eq!(s.run(100.0, 300_000).unwrap().filled, 1.0);
+        assert!(s.cancels.is_empty());
+
         for last in ["Inactive", "Cancelled"] {
             let mut s = script(vec![
                 (100, fee("other.1.01", 5.0)),
