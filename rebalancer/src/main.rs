@@ -181,7 +181,7 @@ fn main() {
 
             // A live rebalancer still changes the state, and the gateway
             // refuses a second connection with its client id.
-            let _guard = only_program();
+            let _guard = only_program(&config);
 
             // Try to connect to broker for state comparison
             let mut broker = IbkrBroker::new(
@@ -206,7 +206,7 @@ fn main() {
         }
         Command::Settle => {
             // A live rebalancer adds orders to the log.
-            let _guard = only_program();
+            let _guard = only_program(&config);
             println!(
                 "Look in the broker's own interface first. An order is over when it is filled, \
                  cancelled or refused there, or when it is not there and can no longer arrive."
@@ -244,8 +244,8 @@ fn main() {
 }
 
 /// Hold the PID file, or end the program when another rebalancer holds it.
-fn only_program() -> PidFileGuard {
-    PidFileGuard::create(DEFAULT_PID_FILE.into()).unwrap_or_else(|e| {
+fn only_program(config: &Config) -> PidFileGuard {
+    PidFileGuard::create_for(DEFAULT_PID_FILE.into(), config).unwrap_or_else(|e| {
         eprintln!("Error: {e}");
         process::exit(nanobook_rebalancer::error::exit_code(&e));
     })

@@ -657,6 +657,7 @@ pub mod nanobook_rebalancer::pid_file
 pub struct nanobook_rebalancer::pid_file::PidFileGuard
 impl nanobook_rebalancer::pid_file::PidFileGuard
 pub fn nanobook_rebalancer::pid_file::PidFileGuard::create(std::path::PathBuf) -> nanobook_rebalancer::error::Result<Self>
+pub fn nanobook_rebalancer::pid_file::PidFileGuard::create_for(std::path::PathBuf, &nanobook_rebalancer::config::Config) -> nanobook_rebalancer::error::Result<Self>
 impl core::fmt::Debug for nanobook_rebalancer::pid_file::PidFileGuard
 pub fn nanobook_rebalancer::pid_file::PidFileGuard::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::ops::drop::Drop for nanobook_rebalancer::pid_file::PidFileGuard

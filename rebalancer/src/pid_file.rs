@@ -12,6 +12,16 @@
 //! 12345
 //! ```
 //!
+//! `<pid file>.scope` is next to it. It says which account, gateway, client id
+//! and audit log that rebalancer uses:
+//!
+//! ```text
+//! {"account":"DU1234567","host":"127.0.0.1","port":4002,"client_id":100,"audit_log":"/work/logs/audit.jsonl"}
+//! ```
+//!
+//! `--kill` has a configuration of its own. It compares the two, because it
+//! looks for orders only where its own configuration points.
+//!
 //! # Default Location
 //!
 //! By default, the PID file is located at `rebalancer.pid` in the working directory.
@@ -37,8 +47,10 @@
 //! `--kill` takes the lock of the rebalancer that is gone and holds it until it
 //! is done. `<pid file>.kill.lock` lets one `--kill` work at a time.
 
+use crate::config::{Config, shortened};
 use crate::error::{Error, Result};
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,6 +60,88 @@ const START_WAIT: Duration = Duration::from_secs(5);
 
 /// Default PID file path.
 pub const DEFAULT_PID_FILE: &str = "rebalancer.pid";
+
+/// Where a program looks for orders: the parts of its configuration that a kill
+/// must share with the rebalancer that it stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Scope {
+    account: String,
+    host: String,
+    port: u16,
+    client_id: i32,
+    audit_log: String,
+}
+
+impl Scope {
+    /// The scope of `config` for a program that uses the PID file `pid_path`.
+    /// A relative audit log is in the directory of that file.
+    pub(crate) fn new(config: &Config, pid_path: &Path) -> Result<Self> {
+        let workdir = std::path::absolute(pid_path).map_err(Error::Audit)?;
+        let workdir = workdir.parent().unwrap_or(&workdir);
+        let audit_log = crate::execution::resolve_audit_path(config, workdir);
+        // One file can have several names. Both programs must get the same one.
+        let audit_log = crate::audit::canonicalize_as_far_as_possible(&audit_log)?;
+        Ok(Self {
+            account: config.account.id.clone(),
+            host: config.connection.host.clone(),
+            port: config.connection.port,
+            client_id: config.connection.client_id,
+            audit_log: audit_log.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for Scope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "account {}, client id {} at {}:{}, audit log {}",
+            shortened(&self.account),
+            self.client_id,
+            self.host,
+            self.port,
+            self.audit_log
+        )
+    }
+}
+
+fn scope_path(pid_path: &Path) -> PathBuf {
+    with_suffix(pid_path, ".scope")
+}
+
+/// Say which scope the program in the PID file has. `None` removes the file: an
+/// older one is not about this program.
+///
+/// The caller holds the run lock and [`lock_start`], or no other program runs.
+pub(crate) fn write_scope(pid_path: &Path, scope: Option<&Scope>) -> Result<()> {
+    let path = scope_path(pid_path);
+    let Some(scope) = scope else {
+        return remove_if_there(&path).map_err(Error::Audit);
+    };
+    let text = serde_json::to_string(scope).map_err(|error| Error::Audit(error.into()))?;
+    replace_file(&path, &text)
+}
+
+/// The scope of the program in the PID file. `None`: that program did not say it.
+pub(crate) fn read_scope(pid_path: &Path) -> Option<Scope> {
+    let text = fs::read_to_string(scope_path(pid_path)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Remove what a rebalancer left when it crashed or was stopped by force. The
+/// caller holds the run lock.
+#[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
+pub(crate) fn remove_leftovers(pid_path: &Path, _nobody_runs: &HeldLock) -> std::io::Result<()> {
+    remove_if_there(pid_path)?;
+    remove_if_there(&scope_path(pid_path))
+}
+
+fn remove_if_there(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
 
 /// Write the current process ID to a PID file.
 ///
@@ -66,8 +160,13 @@ pub fn write_pid_file(path: &Path) -> Result<()> {
     if path.exists() {
         return retry_while_replaced(false, || overwrite_in_place(path, pid)).map_err(Error::Audit);
     }
+    replace_file(path, &format!("{pid:<10}"))
+}
+
+/// Write `text` to `<path>.tmp` and rename that file over `path`.
+fn replace_file(path: &Path, text: &str) -> Result<()> {
     let tmp = with_suffix(path, ".tmp");
-    fs::write(&tmp, format!("{pid:<10}")).map_err(Error::Audit)?;
+    fs::write(&tmp, text).map_err(Error::Audit)?;
     if let Err(error) = retry_while_replaced(false, || fs::rename(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(Error::Audit(error));
@@ -236,7 +335,25 @@ impl PidFileGuard {
     /// The lock stays held until drop. A second guard for the same path
     /// fails. Drop removes the PID file before it releases the lock. The
     /// empty lock file stays on disk.
+    ///
+    /// Nothing says which account this program uses. So a `--kill` that stops it
+    /// cannot report success. A program that sends orders uses
+    /// [`PidFileGuard::create_for`].
     pub fn create(path: PathBuf) -> Result<Self> {
+        Self::create_with(path, None)
+    }
+
+    /// As [`PidFileGuard::create`], for a program that works with `config`.
+    ///
+    /// `<path>.scope` then says which account, gateway, client id and audit log
+    /// the program uses. Drop removes that file too. A `--kill` with another configuration stops it, and
+    /// reports that it did not check the orders of this program.
+    pub fn create_for(path: PathBuf, config: &Config) -> Result<Self> {
+        let scope = Scope::new(config, &path)?;
+        Self::create_with(path, Some(&scope))
+    }
+
+    fn create_with(path: PathBuf, scope: Option<&Scope>) -> Result<Self> {
         let _start = lock_start(&path)?;
         // A kill must not need a new file: the disk can be full by then.
         drop(open_to_lock(&kill_lock_path(&path))?);
@@ -245,6 +362,12 @@ impl PidFileGuard {
             return Err(lock_error(error, &path));
         }
         write_pid_file(&path)?;
+        // The scope comes second. When this fails, the one that a crash left
+        // stays, and a kill still knows that nobody checked those orders.
+        if let Err(error) = write_scope(&path, scope) {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
         Ok(Self {
             path,
             lock: Some(lock),
@@ -327,16 +450,15 @@ impl Drop for PidFileGuard {
         if self.lock.is_none() {
             return;
         }
-        match fs::remove_file(&self.path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    error = %error,
-                    "failed to remove PID file"
-                );
-            }
+        // The PID goes first: a kill that still finds it can read the scope too.
+        if let Err(error) =
+            remove_if_there(&self.path).and_then(|()| remove_if_there(&scope_path(&self.path)))
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                error = %error,
+                "failed to remove PID file"
+            );
         }
         if let Some(lock) = self.lock.take() {
             release(&lock);
@@ -460,6 +582,42 @@ mod tests {
 
         let pid = read_pid_file(path).unwrap();
         assert_eq!(pid, std::process::id());
+    }
+
+    #[test]
+    fn a_guard_with_a_configuration_names_its_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rebalancer.pid");
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let config = Config::load(&example).unwrap();
+        let guard = PidFileGuard::create_for(path.clone(), &config).unwrap();
+        assert_eq!(read_pid_file(&path).unwrap(), std::process::id());
+        let named = read_scope(&path).unwrap();
+        assert_eq!(named, Scope::new(&config, &path).unwrap());
+        let workdir = dir.path().canonicalize().unwrap();
+        assert!(Path::new(&named.audit_log).starts_with(workdir));
+        // The log of the run is made after this. Its scope stays the same.
+        fs::create_dir_all(Path::new(&named.audit_log).parent().unwrap()).unwrap();
+        fs::write(&named.audit_log, "").unwrap();
+        assert_eq!(named, Scope::new(&config, &path).unwrap());
+        assert!(!named.to_string().contains(&config.account.id));
+        drop(guard);
+        assert_eq!(read_scope(&path), None);
+
+        // A crash left the scope of another program.
+        write_scope(&path, Some(&named)).unwrap();
+
+        let guard = PidFileGuard::create(path.clone()).unwrap();
+        assert_eq!(read_scope(&path), None);
+        drop(guard);
+
+        // A start that cannot say its scope is no start. It leaves no PID, and
+        // what a crash left stays.
+        write_scope(&path, Some(&named)).unwrap();
+        fs::create_dir(with_suffix(&scope_path(&path), ".tmp")).unwrap();
+        assert!(PidFileGuard::create_for(path.clone(), &config).is_err());
+        assert!(!path.exists());
+        assert_eq!(read_scope(&path), Some(named));
     }
 
     #[test]

@@ -41,12 +41,14 @@ impl<'a> Settlement<'a> {
         }
     }
 
-    /// Which of `orders` is meant: its index. `None` when none of them is.
+    /// Which of `orders` is meant: its index. `None` when none of them is, or when
+    /// nobody can tell.
     ///
     /// Two runs for one target use the same id, so the time tells their orders
-    /// apart. Only when one of the two times cannot be read, the rest decides.
+    /// apart. When one of the two times cannot be read, the rest decides, but only
+    /// if a single order fits.
     pub fn find<'o>(&self, orders: impl Iterator<Item = SentOrder<'o>>) -> Option<usize> {
-        let mut without_time = None;
+        let mut without_time = Vec::new();
         for (index, order) in orders.enumerate() {
             if !self.names(&order) {
                 continue;
@@ -54,10 +56,13 @@ impl<'a> Settlement<'a> {
             match self.sent_at.zip(order.sent_at) {
                 Some((settled, sent)) if settled == sent => return Some(index),
                 Some(_) => {}
-                None => without_time = without_time.or(Some(index)),
+                None => without_time.push(index),
             }
         }
-        without_time
+        match without_time[..] {
+            [only] => Some(only),
+            _ => None,
+        }
     }
 
     fn names(&self, order: &SentOrder<'_>) -> bool {
@@ -124,7 +129,7 @@ pub fn settle_orders(
     workdir: &Path,
     is_over: &mut dyn FnMut(&DanglingOrder) -> Result<bool>,
 ) -> Result<()> {
-    let path = config.audit_path();
+    let path = crate::execution::resolve_audit_path(config, workdir);
     audit::validate_audit_path(&path, workdir)?;
     let orders = orders_without_an_end(&path, &config.account.id)?;
     if orders.is_empty() {
@@ -132,15 +137,14 @@ pub fn settle_orders(
         return Ok(());
     }
     let mut audit = AuditLog::open_in(&path, workdir)?;
-    let mut left = 0;
     for order in &orders {
         if is_over(order)? {
             audit::log_order_settled(&mut audit, &config.account.id, order)?;
-            println!("Settled: {order}");
-        } else {
-            left += 1;
+            println!("Logged as over: {order}");
         }
     }
+    // Only the log counts, not the number of answers.
+    let left = orders_without_an_end(&path, &config.account.id)?.len();
     if left == 0 {
         Ok(())
     } else {

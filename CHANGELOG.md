@@ -230,7 +230,13 @@ prices with two decimals.
   stopped run could still arrive after it. `kill` now looks again after three seconds, and
   once more when it finds an order then. An order that comes even later is in the log
   already: `kill` fails when neither the log nor the broker shows the end of each logged
-  order, and names those that are left.
+  order, and names those that are left. When only the broker shows that end, `kill` can
+  succeed, but does not add the end to the log: before the next run, `rebalancer recover`
+  (or `settle`) is then still needed.
+- A `kill` with another configuration file than the rebalancer stopped it, then looked for
+  orders at its own account, gateway, client id and audit log, and could succeed while the
+  orders of that rebalancer were live. The new file `rebalancer.pid.scope` says which ones
+  the rebalancer uses. `kill` still stops it, but then fails and names them.
 - A `kill` that could not write the audit log, for example on a full disk, ended before it
   cancelled the orders. It now does all its work, and ends with an error that says that the
   log is incomplete. `cancel_order_with_write_ahead` too cancels before it reports the log.

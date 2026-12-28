@@ -69,12 +69,12 @@ Known limits:
   name that position. `recover` leaves it out, with a warning in the log.
 - **After a crash, an order can reach the broker late.** While the log has an order of the
   account without a known end, no run starts, also not with `--force`. `recover` asks the
-  broker for the end in a build with the `write_ahead_logging` feature. Without it, or
-  when the broker does not list the order, only a person can decide, with
-  `rebalancer settle`. When that person is wrong, a second order for the same shares can
-  follow: with `--force`, a run looks for open orders only once. So look for open orders in
-  TWS before you settle, and again before the next run. An audit log that was moved or
-  deleted cannot stop a run.
+  broker for the end in a build with the `write_ahead_logging` feature. Without it, when the
+  log of an older version has no id for the order, or when the broker does not list it, only
+  a person can decide, with `rebalancer settle`. When that person is wrong, a second order
+  for the same shares can follow: with `--force`, a run looks for open orders only once. So
+  look for open orders in TWS before you settle, and again before the next run. An audit log
+  that was moved or deleted cannot stop a run.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
   three seconds apart. Then it asks the broker for the end of each order that has none in the
   log, and fails when one is left: that order can still arrive. The default build does not ask
@@ -156,16 +156,25 @@ the IB Gateway paper-trading account.
 A run exits with 1 when an order was refused, cancelled, partly filled or skipped, and
 when the end of an order is unknown.
 
-`rebalancer kill` exits 3 when the process does not exit in time, or an order is open or
-has no known end. When no rebalancer runs, the default build also exits 3. A build with
-`guaranteed_kill_switch` then still cancels the open orders at the broker, and exits 0 when
-none of its own client id is left and each order in the log is over.
+`rebalancer kill` exits 3 when an order is open or has no known end. In the default
+build, it also exits 3 when the process does not exit in time; a build with
+`guaranteed_kill_switch` stops such a process by force and goes on. When no rebalancer
+runs, the default build also exits 3. A build with `guaranteed_kill_switch` then still
+cancels the open orders at the broker, and exits 0 when none of its own client id is
+left and each order in the log is over. When only the broker shows the end of such an
+order, the log still does not have it: the next run then needs `rebalancer recover` (or
+`settle`) first.
+
+`rebalancer kill` also exits 3 when the rebalancer had another configuration file, with
+another account, gateway, client id or audit log. It stops that rebalancer, but looks for
+orders only where its own configuration points.
 
 ## PID file
 
 `rebalancer run` writes `rebalancer.pid` in the working directory when it starts
-and removes that file when it exits, including after an error. `rebalancer kill`
-reads the PID from that file, and a lock tells it whether that process still is a
+and removes that file when it exits, including after an error. A second file,
+`rebalancer.pid.scope`, has the account, gateway, client id and audit log of that run.
+`rebalancer kill` reads both, and a lock tells whether that process still is a
 rebalancer. Version 0.10.2 and older have neither, so this `kill` cannot stop them: stop
 the old rebalancer and check its open orders **before** you upgrade.
 

@@ -54,7 +54,7 @@ For each order that was sent, or about to be sent, without a known end in the lo
 - The log does not say that, and the broker does not list the order: recovery ends with an error that names the order. It was never sent, it is still on its way, or its record is from an earlier day. An unchanged position does not tell which.
 - The broker does not answer: recovery ends with an error.
 
-After such an error, nothing is added for that order, and a person must settle it.
+After such an error, nothing is added for that order. When the broker only did not answer, run recovery again. Else a person must settle the order.
 
 ### Settle an order
 

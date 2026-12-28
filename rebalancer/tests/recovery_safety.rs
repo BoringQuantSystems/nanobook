@@ -1147,6 +1147,26 @@ fn a_failed_cancel_of_an_earlier_run_counts_until_no_order_is_open() {
     }
 }
 
+/// Two orders of one id, and the log has no readable time for them. An answer can
+/// mean either, so it ends none of them, and `settle` says so.
+#[test]
+fn an_answer_that_can_mean_two_orders_ends_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    // A relative directory is one of the working directory, as for a run.
+    let audit_path = config.audit_path();
+    config.logging.dir = ".".into();
+    let mut order = announced();
+    order["event"] = "order_sending".into();
+    order["ts"] = "unknown".into();
+    let line = format!("{order}\n");
+    for (log, is_settled) in [(line.repeat(2), false), (line, true)] {
+        std::fs::write(&audit_path, log).unwrap();
+        let result = settle_orders(&config, dir.path(), &mut |_| Ok(true));
+        assert_eq!(result.is_ok(), is_settled, "{result:?}");
+    }
+}
+
 /// Two runs for one target use the same client order id, so only the time tells
 /// their orders apart. Recovery and the check before a run read the same answer.
 #[test]
@@ -1158,8 +1178,8 @@ fn a_settlement_ends_the_order_of_its_time_only() {
         ("nb-1", first, vec![second]),
         ("nb-1", "2026-12-28T12:00:00Z", vec![first, second]),
         ("nb-2", second, vec![first, second]),
-        // Without a readable time, the first one is meant.
-        ("nb-1", "unknown", vec![second]),
+        // Without a readable time, nobody can tell which one is meant.
+        ("nb-1", "unknown", vec![first, second]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());

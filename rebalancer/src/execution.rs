@@ -284,7 +284,7 @@ fn prompt_yes_no() -> Result<bool> {
         .map_err(|e| Error::Aborted(format!("confirmation prompt failed: {e}")))
 }
 
-fn resolve_audit_path(config: &Config, workdir: &Path) -> PathBuf {
+pub(crate) fn resolve_audit_path(config: &Config, workdir: &Path) -> PathBuf {
     let path = config.audit_path();
     if path.is_absolute() {
         path
@@ -305,8 +305,10 @@ pub fn run_with_client(
 ) -> Result<()> {
     // Hold the PID guard before the completed-window check. Checked first, two
     // cron callers could both pass it and the second would submit the same window again.
-    let _pid_guard =
-        crate::pid_file::PidFileGuard::create(workdir.join(crate::pid_file::DEFAULT_PID_FILE))?;
+    let _pid_guard = crate::pid_file::PidFileGuard::create_for(
+        workdir.join(crate::pid_file::DEFAULT_PID_FILE),
+        config,
+    )?;
 
     if opts.cron_mode {
         let audit_path = resolve_audit_path(config, workdir);

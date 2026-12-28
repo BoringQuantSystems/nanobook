@@ -804,7 +804,7 @@ impl AuditLog {
 /// callers pass an audit path whose target directory doesn't exist
 /// yet (common on first run), while still resolving any symlinks
 /// present in the existing prefix.
-fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
     // Fast path: whole thing exists.
     if let Ok(p) = path.canonicalize() {
         return Ok(p);
