@@ -47,14 +47,20 @@ only in a build with the `binance` feature. The type stub now says so.
 - When a fill arrived while earlier reports still disagreed, the adapter did not wait the
   full two seconds for the final status. In very rare cases it returned `OrderUnconfirmed`
   too early.
-- When the connection was lost just after the last known report of an order, the adapter
-  could report the end of the order although a fill or a correction was still on its way.
-  This needed a refused order that IBKR held before, or executions that add up to the full
-  size without a status that says so. The result is now `ConnectionLost`.
+- When the connection was lost at a bad moment, broker 0.11.0 could return a wrong number of
+  shares as the final result, without an error. The result is now `ConnectionLost`. There
+  were two cases:
+  - IBKR held an order as inactive and then refused it, and a last fill was still on its way.
+    The result had **too few** filled shares. A program that orders the missing shares again
+    then holds too many.
+  - All shares were filled, and IBKR corrected one of these fills to fewer shares. The
+    result said that the order was filled completely, with **too many** shares.
 
-In the first two cases, a finished order looked open, and no order was sent twice. The third
-was found by random messages only, about once in 100 million sequences. The rebalancer has
-no change of its own: its new version makes sure that every installation gets this broker.
+In the first two points, a finished order looked open, and no order was sent twice. The
+lost-connection fault can lead to a wrong next order. It showed only in tests with random
+messages, about once in 100 million sequences. If you use broker 0.11.0, update. After a lost
+connection, compare the positions with TWS before the next order. The rebalancer has no
+change of its own: its new version makes sure that every installation gets this broker.
 
 ### nanobook-broker 0.11.0, nanobook-risk 0.9.0, nanobook-rebalancer 0.11.0
 
