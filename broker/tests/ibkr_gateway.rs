@@ -250,7 +250,9 @@ fn an_order_needs_an_account_when_the_login_has_several() {
     let fills = |gw: &mut Gateway, req: &[String]| {
         if req[0] == PLACE {
             let id = req[1].parse().unwrap();
-            gw.execution(CLIENT_ID, id, "e1.01.01", 100, "run-1");
+            // Without a chosen account, IBKR takes the only one of the login.
+            let account = if req[23].is_empty() { "DU1" } else { &req[23] };
+            gw.execution_in(account, CLIENT_ID, id, "e1.01.01", 100, "run-1");
             gw.commission("e1.01.01", "1.0");
             gw.status(id, "Filled", 100, 0);
         }
