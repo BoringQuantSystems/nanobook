@@ -264,8 +264,9 @@ fn test_multiple_crashes_sequence() {
             .build();
         broker.connect().unwrap();
 
+        // The broker does not list the order yet.
         let result = reconcile_incomplete_intents(&broker, &state1, &audit_path);
-        assert!(result.is_ok());
+        assert!(result.is_err());
 
         // Second crash: after OrderSubmitted
         {

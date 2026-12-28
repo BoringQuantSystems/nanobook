@@ -1127,15 +1127,37 @@ pub const ORDER_SENDING_EVENT: &str = "order_sending";
 /// Name of the event for a sent order without a confirmed end.
 pub const ORDER_UNCONFIRMED_EVENT: &str = "order_unconfirmed";
 
-/// Name of the event with the number of live orders that a run found at its start.
-/// A count of 0 settles every order that an earlier run left open.
+/// Name of the event with the live orders that a run found at its start. It does
+/// not settle an earlier order: one that is not in the list can still arrive.
 pub const OPEN_ORDERS_CHECKED_EVENT: &str = "open_orders_checked";
 
-/// Record which open orders the broker showed for `account`.
+/// Name of the event for an order that a person declared to be over.
+pub const ORDER_SETTLED_EVENT: &str = "order_settled";
+
+/// Record that a person looked at the broker, and that `order` is over.
 ///
-/// The record settles earlier orders of the same account without a known end:
-/// an order whose symbol is not in the list has ended. `symbols` holds `null`
-/// for an order without a readable symbol, which can be any order.
+/// The event counts for this order only.
+pub fn log_order_settled(
+    audit: &mut AuditLog,
+    account: &str,
+    order: &crate::kill::DanglingOrder,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_SETTLED_EVENT,
+        serde_json::json!({
+            "account": account,
+            "symbol": order.symbol,
+            "action": order.action,
+            "shares": order.shares,
+            "ibkr_id": order.ibkr_id,
+            "client_order_id": order.client_order_id,
+            "sent_at": crate::timestamp::to_rfc3339(order.timestamp),
+        }),
+    )
+}
+
+/// Record which open orders the broker showed for `account`. `symbols` holds
+/// `null` for an order without a readable symbol.
 pub fn log_open_orders_checked(
     audit: &mut AuditLog,
     account: &str,
@@ -1145,7 +1167,6 @@ pub fn log_open_orders_checked(
         .iter()
         .map(|order| order.symbol.as_ref().map(|symbol| symbol.as_str()))
         .collect();
-    // Recovery trusts this record, so it must survive a crash.
     audit.log_durable(
         OPEN_ORDERS_CHECKED_EVENT,
         serde_json::json!({
@@ -1154,24 +1175,6 @@ pub fn log_open_orders_checked(
             "symbols": symbols,
         }),
     )
-}
-
-/// True when an [`OPEN_ORDERS_CHECKED_EVENT`] with these fields shows that an
-/// earlier order in `symbol`, sent for `account`, is no longer open.
-///
-/// A record without the account or without the symbols settles nothing.
-pub(crate) fn open_orders_check_settles(
-    data: &serde_json::Value,
-    account: Option<&str>,
-    symbol: &str,
-) -> bool {
-    let checked = data.get("account").and_then(serde_json::Value::as_str);
-    checked.is_some()
-        && checked == account
-        && data
-            .get("symbols")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|open| open.iter().all(|s| s.as_str().is_some_and(|s| s != symbol)))
 }
 
 /// Record that an order is about to be sent. Durable before the call returns.

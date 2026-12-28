@@ -218,7 +218,9 @@ fn child_recover(scenario: &str) {
             let _ = run_recover(&config, &spec(), dry_run, None);
         }
         #[cfg(feature = "write_ahead_logging")]
-        "reconcile_not_needed" | "reconcile_needed" => child_recover_with_broker(&config, scenario),
+        "reconcile_not_needed" | "reconcile_needed" | "reconcile_unlisted" => {
+            child_recover_with_broker(&config, scenario)
+        }
         other => panic!("unknown scenario {other}"),
     }
 }
@@ -246,7 +248,7 @@ fn child_recover_with_broker(config: &Config, scenario: &str) {
                     }]}),
                 )
                 .unwrap(),
-            "reconcile_needed" => log
+            "reconcile_needed" | "reconcile_unlisted" => log
                 .log_checkpoint(
                     Checkpoint::OrderIntent,
                     2,
@@ -263,6 +265,17 @@ fn child_recover_with_broker(config: &Config, scenario: &str) {
         .fill_mode(FillMode::ImmediateFull)
         .build();
     broker.connect().unwrap();
+    if scenario == "reconcile_needed" {
+        broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+            id: nanobook_broker::types::OrderId(7),
+            symbol: Some(nanobook::Symbol::new("AAPL")),
+            status: nanobook_broker::types::OrderState::Filled,
+            filled_quantity: 50,
+            remaining_quantity: 0,
+            avg_fill_price_cents: 16_000,
+            client_order_id: Some("c1".into()),
+        }]);
+    }
     // A dry run does not reconcile. This child checks the real recover path.
     let _ = run_recover(config, &spec(), false, Some(&broker));
 }
@@ -345,4 +358,16 @@ fn recover_reconciles_only_incomplete_intents() {
         needed.contains("Broker reconciliation completed successfully."),
         "stdout:\n{needed}"
     );
+    assert!(needed.contains("Safe to restart"), "stdout:\n{needed}");
+
+    // The broker does not list the order: it can still arrive.
+    let unlisted = run_child(
+        "recover_reconciles_only_incomplete_intents",
+        "reconcile_unlisted",
+    );
+    assert!(
+        unlisted.contains("Broker reconciliation failed"),
+        "stdout:\n{unlisted}"
+    );
+    assert!(!unlisted.contains("Safe to restart"), "stdout:\n{unlisted}");
 }

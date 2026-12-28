@@ -87,6 +87,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_rebalancer::audit::Aud
 impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::audit::AuditLog
 pub const nanobook_rebalancer::audit::OPEN_ORDERS_CHECKED_EVENT: &str
 pub const nanobook_rebalancer::audit::ORDER_SENDING_EVENT: &str
+pub const nanobook_rebalancer::audit::ORDER_SETTLED_EVENT: &str
 pub const nanobook_rebalancer::audit::ORDER_UNCONFIRMED_EVENT: &str
 pub fn nanobook_rebalancer::audit::log_account_summary_intent(&mut nanobook_rebalancer::audit::AuditLog, time::offset_date_time::OffsetDateTime, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_account_summary_intent_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, time::offset_date_time::OffsetDateTime, &str) -> nanobook_rebalancer::error::Result<()>
@@ -112,6 +113,7 @@ pub fn nanobook_rebalancer::audit::log_order_filled_checkpoint(&mut nanobook_reb
 pub fn nanobook_rebalancer::audit::log_order_intent(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, time::offset_date_time::OffsetDateTime, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_intent_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &nanobook_rebalancer::diff::RebalanceOrder, &str, time::offset_date_time::OffsetDateTime, &str, &str) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_sending(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, &str) -> nanobook_rebalancer::error::Result<()>
+pub fn nanobook_rebalancer::audit::log_order_settled(&mut nanobook_rebalancer::audit::AuditLog, &str, &nanobook_rebalancer::kill::DanglingOrder) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_submitted(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, i32) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_submitted_checkpoint(&mut nanobook_rebalancer::audit::AuditLog, u64, &nanobook_rebalancer::diff::RebalanceOrder, i32) -> nanobook_rebalancer::error::Result<()>
 pub fn nanobook_rebalancer::audit::log_order_unconfirmed(&mut nanobook_rebalancer::audit::AuditLog, &nanobook_rebalancer::diff::RebalanceOrder, &str, &str) -> nanobook_rebalancer::error::Result<()>
@@ -595,6 +597,7 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_rebalancer::kill::KillWor
 pub struct nanobook_rebalancer::kill::DanglingOrder
 pub nanobook_rebalancer::kill::DanglingOrder::account: core::option::Option<alloc::string::String>
 pub nanobook_rebalancer::kill::DanglingOrder::action: alloc::string::String
+pub nanobook_rebalancer::kill::DanglingOrder::client_order_id: core::option::Option<alloc::string::String>
 pub nanobook_rebalancer::kill::DanglingOrder::ibkr_id: i32
 pub nanobook_rebalancer::kill::DanglingOrder::limit_price_cents: i64
 pub nanobook_rebalancer::kill::DanglingOrder::shares: i64
@@ -603,6 +606,8 @@ pub nanobook_rebalancer::kill::DanglingOrder::timestamp: time::offset_date_time:
 impl core::clone::Clone for nanobook_rebalancer::kill::DanglingOrder
 pub fn nanobook_rebalancer::kill::DanglingOrder::clone(&self) -> nanobook_rebalancer::kill::DanglingOrder
 impl core::fmt::Debug for nanobook_rebalancer::kill::DanglingOrder
+pub fn nanobook_rebalancer::kill::DanglingOrder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for nanobook_rebalancer::kill::DanglingOrder
 pub fn nanobook_rebalancer::kill::DanglingOrder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::marker::Freeze for nanobook_rebalancer::kill::DanglingOrder
 impl core::marker::Send for nanobook_rebalancer::kill::DanglingOrder
@@ -883,6 +888,9 @@ pub use nanobook_rebalancer::risk::RiskCheck
 pub use nanobook_rebalancer::risk::RiskReport
 pub use nanobook_rebalancer::risk::RiskStatus
 pub fn nanobook_rebalancer::risk::check_risk(&[nanobook_rebalancer::diff::RebalanceOrder], &nanobook_broker::types::Account, nanobook_rebalancer::config::AccountType, &[(nanobook::types::Symbol, f64)], &[(nanobook::types::Symbol, i64)], &rustc_hash::FxHashMap<nanobook::types::Symbol, i64>, &nanobook_rebalancer::config::RiskConfig) -> nanobook_risk::report::RiskReport
+pub mod nanobook_rebalancer::settle
+pub fn nanobook_rebalancer::settle::orders_without_an_end(&std::path::Path, &str) -> nanobook_rebalancer::error::Result<alloc::vec::Vec<nanobook_rebalancer::kill::DanglingOrder>>
+pub fn nanobook_rebalancer::settle::settle_orders(&nanobook_rebalancer::config::Config, &mut dyn core::ops::function::FnMut(&nanobook_rebalancer::kill::DanglingOrder) -> nanobook_rebalancer::error::Result<bool>) -> nanobook_rebalancer::error::Result<()>
 pub mod nanobook_rebalancer::target
 pub struct nanobook_rebalancer::target::Constraints
 pub nanobook_rebalancer::target::Constraints::max_leverage: core::option::Option<f64>

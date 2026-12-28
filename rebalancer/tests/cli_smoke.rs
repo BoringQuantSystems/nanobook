@@ -91,3 +91,30 @@ fn aborted_error_is_printed_as_its_bare_message() {
         "stderr was: {stderr}"
     );
 }
+
+/// Only a person at a terminal can say that an order is over.
+#[test]
+fn settle_without_a_terminal_settles_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = RefusedPort::new();
+    std::fs::write(dir.path().join("config.toml"), sample_config(&port)).unwrap();
+    std::fs::create_dir(dir.path().join("logs")).unwrap();
+    let log = dir.path().join("logs/audit.jsonl");
+    let settle = || {
+        Command::new(bin())
+            .current_dir(dir.path())
+            .stdin(std::process::Stdio::null())
+            .args(["--config", "config.toml", "--skip-validation", "settle"])
+            .output()
+            .unwrap()
+    };
+    // No log has no order.
+    assert_eq!(settle().status.code(), Some(0));
+
+    let sent = r#"{"event":"run_started","ts":"2026-01-02T00:00:00Z","account":"DU1"}
+{"event":"order_sending","ts":"2026-01-02T00:00:00Z","symbol":"A","action":"Buy","shares":5,"limit":10.0,"client_order_id":"x"}
+"#;
+    std::fs::write(&log, sent).unwrap();
+    assert_eq!(settle().status.code(), Some(3));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), sent);
+}

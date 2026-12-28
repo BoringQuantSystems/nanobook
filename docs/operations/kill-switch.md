@@ -31,7 +31,7 @@ The same holds when you go back to an older version.
 
 ### Graceful-only mode
 
-The default behavior is to signal the running process and let the graceful shutdown path end the current order, skip queued orders, and write a completion event. The command then reads the audit log. **It does not ask the broker.** It fails when an order in the log has no known end or when a line of the log cannot be read. An order of an earlier run counts too, until a later run of the same account found no open order in its symbol.
+The default behavior is to signal the running process and let the graceful shutdown path end the current order, skip queued orders, and write a completion event. The command then reads the audit log. **It does not ask the broker.** It fails when an order in the log has no known end or when a line of the log cannot be read. An order of an earlier run counts too, until `rebalancer recover` finds its end or a person ends it with `rebalancer settle`. Success therefore says only that the log has no such order. It does not say that nothing is open at the broker.
 
 Expected audit sequence:
 
@@ -64,7 +64,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Connect directly to the broker using configured connection settings.
    - Query cancellable open orders, including those that IBKR holds as inactive.
    - Cancel each order and verify cancellation with retry/backoff.
-   - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most.
+   - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most. An order that arrives later than that is not seen, and `kill` can then succeed although it is live. Its end stays unknown in the log, so it stops the next run.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
    - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read. With client id 0, an order that a person entered in TWS counts as one of others only as long as it has no order id of the API. Once TWS gave it one, it is an order of client 0, and `kill` cancels it.
    - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.

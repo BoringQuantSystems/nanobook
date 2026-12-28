@@ -5,8 +5,8 @@
 //! and all accounts share one audit log. The rebalancer talks to it through a
 //! [`Link`], and a random tape decides what happens: how an order ends, whether a
 //! report gets lost, when the program dies and where the log is cut then. A sent
-//! order can need up to [`SLOWEST_ORDER_MS`] to arrive. After every step the log
-//! and the answers of the rebalancer must agree with the truth.
+//! order can arrive much later, when other programs have run already. After every
+//! step the log and the answers of the rebalancer must agree with the truth.
 //!
 //! No order leaves the test: the world exists only in memory.
 
@@ -29,10 +29,11 @@ use nanobook_broker::{Broker, BrokerSide, ClientOrderId};
 use crate::audit::{EventAccounts, FREE_SPACE, parse_audit_events};
 use crate::broker::{BrokerGateway, BrokerResult};
 use crate::config::Config;
-use crate::execution::{RunOptions, ShutdownFlag, run_with};
+use crate::execution::{RunOptions, ShutdownFlag, run_with_client};
 use crate::kill::{DanglingOrder, verify_no_dangling_orders};
 use crate::random_tape::{Tape, play_all};
 use crate::recovery::{RecoveryAction, recover_with};
+use crate::settle::settle_orders;
 use crate::target::TargetSpec;
 
 const ACCOUNTS: [&str; 2] = ["DU1", "DU2"];
@@ -40,15 +41,11 @@ const SYMBOLS: [&str; 2] = ["A", "B"];
 /// A share costs 100 dollars and the equity stays at 1,000,000 dollars.
 const PRICE_CENTS: i64 = 10_000;
 const EQUITY_CENTS: i64 = 100_000_000;
-/// The rebalancer waits 3 s for an order that is still on its way.
-const SLOWEST_ORDER_MS: u64 = 2_500;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Life {
     /// Sent, but the broker does not have it yet.
-    OnItsWay {
-        arrives: u64,
-    },
+    OnItsWay,
     Working,
     Held,
     Filled,
@@ -67,9 +64,9 @@ struct TrueOrder {
     /// Shares, below 0 for a sale.
     shares: i64,
     filled: i64,
-    /// The position of the account before the order.
-    held_before: i64,
     life: Life,
+    /// When it arrives at the broker, if it was sent over a dying connection.
+    arrives: u64,
     /// The broker lists only the orders of the current day.
     is_of_today: bool,
     /// The broker has listed it as open.
@@ -115,8 +112,6 @@ struct World {
     orders: Vec<TrueOrder>,
     /// Shares by account and symbol.
     positions: BTreeMap<(&'static str, &'static str), i64>,
-    /// What each read of the positions showed since the log was last compared.
-    shown: Vec<BTreeMap<(&'static str, &'static str), i64>>,
     next_ids: BTreeMap<i32, i32>,
     log: PathBuf,
     /// The program may die in this step.
@@ -155,6 +150,16 @@ impl World {
         held.copied().unwrap_or_default()
     }
 
+    /// The connection is gone. No wait is long enough for each order that is on
+    /// its way then: one in four needs up to 50 s, which is several commands.
+    fn leave_on_its_way(&mut self, index: usize) {
+        let unit = if self.tape.one_in(4) { 200 } else { 10 };
+        let arrives = self.now + self.tape.below(250) as u64 * unit;
+        self.orders[index].arrives = arrives;
+        self.orders[index].life = Life::OnItsWay;
+        self.tell(&format!("the order arrives at {arrives}"));
+    }
+
     fn log_length(&self) -> u64 {
         std::fs::metadata(&self.log).map_or(0, |log| log.len())
     }
@@ -177,9 +182,8 @@ impl World {
     fn pass(&mut self, ms: u64) {
         self.now += ms;
         for index in 0..self.orders.len() {
-            if let Life::OnItsWay { arrives } = self.orders[index].life
-                && arrives <= self.now
-            {
+            let order = &self.orders[index];
+            if order.life == Life::OnItsWay && order.arrives <= self.now {
                 self.orders[index].life = Life::Working;
                 let text = format!("arrived: {:?}", self.orders[index]);
                 self.tell(&text);
@@ -331,10 +335,6 @@ impl BrokerGateway for Link<'_> {
 
     fn positions(&self) -> BrokerResult<Vec<Position>> {
         self.call("read the positions")?;
-        let mut world = self.world.borrow_mut();
-        let positions = world.positions.clone();
-        world.shown.push(positions);
-        drop(world);
         Ok(self.held())
     }
 
@@ -386,8 +386,8 @@ impl BrokerGateway for Link<'_> {
             symbol: symbol_name,
             shares: signed,
             filled: 0,
-            held_before: world.held(self.account, symbol_name),
             life: Life::Working,
+            arrives: 0,
             is_of_today: true,
             is_listed: false,
         };
@@ -433,10 +433,8 @@ impl BrokerGateway for Link<'_> {
                 });
             }
             13 => {
-                let delay = world.tape.below(SLOWEST_ORDER_MS as usize / 10) as u64 * 10;
-                let arrives = world.now + delay;
-                world.orders[index].life = Life::OnItsWay { arrives };
                 world.tell("connection lost");
+                world.leave_on_its_way(index);
                 return Err(BrokerError::ConnectionLost {
                     order_id: id,
                     filled_quantity: 0,
@@ -445,10 +443,8 @@ impl BrokerGateway for Link<'_> {
             14 | 15 if world.is_mortal => {
                 world.crashes += 1;
                 world.died_at = Some(world.log_length());
-                let delay = world.tape.below(SLOWEST_ORDER_MS as usize / 10) as u64 * 10;
-                let arrives = world.now + delay;
-                world.orders[index].life = Life::OnItsWay { arrives };
-                world.tell(&format!("the program dies, the order arrives at {arrives}"));
+                world.tell("the program dies");
+                world.leave_on_its_way(index);
                 resume_unwind(Box::new(Crash));
             }
             _ => world.fill(index, i64::MAX),
@@ -564,7 +560,7 @@ impl Broker for Link<'_> {
                 && order.symbol == symbol.as_str()
                 && order.reference.as_deref() == Some(client_order_id)
                 && order.is_of_today
-                && !matches!(order.life, Life::OnItsWay { .. })
+                && order.life != Life::OnItsWay
                 // An order that ended without a fill can lack a record.
                 && (order.is_open() || order.filled > 0 || order.life == Life::Refused)
         };
@@ -738,7 +734,7 @@ audit_file = "audit.jsonl"
         let open_before = self.open_in_log(link.account);
         let first_new = self.world.borrow().orders.len();
         let result = self.command(&link, |link| {
-            run_with(
+            run_with_client(
                 &self.config(link.account, link.client),
                 &spec,
                 &opts,
@@ -746,11 +742,17 @@ audit_file = "audit.jsonl"
                 &link.shutdown,
                 self.dir,
                 &mut || Ok(true),
-                &mut |delay| self.sleep(delay),
             )
             .map_err(|error| error.to_string())
         });
         self.tell(&format!("-> {result:?}"));
+        if !opts.dry_run && open_before.as_ref().is_none_or(|open| !open.is_empty()) {
+            let sent = self.world.borrow().orders.len() - first_new;
+            self.world.borrow_mut().require(
+                sent == 0 && !matches!(result, Some(Ok(()))),
+                format!("a run stops while the log has an order without an end: {open_before:?}"),
+            );
+        }
         if let Some(Err(error)) = &result
             && !error.contains("may be live")
         {
@@ -822,6 +824,58 @@ audit_file = "audit.jsonl"
         }
     }
 
+    /// Somebody looks at the broker and says of each order if it is over.
+    fn settle(&self) {
+        let account = ACCOUNTS[self.below(2)];
+        self.tell(&format!("== settle for {account}"));
+        let Some(open_before) = self.open_in_log(account) else {
+            return;
+        };
+        let mut left = 0;
+        let link = Link {
+            account,
+            ..self.link(BTreeMap::new())
+        };
+        let result = self.command(&link, |link| {
+            settle_orders(&self.config(account, link.client), &mut |known| {
+                let world = self.world.borrow();
+                let is_live = world.orders.iter().any(|order| {
+                    !order.is_over()
+                        && order.account == account
+                        && order.reference == known.client_order_id
+                });
+                drop(world);
+                left += usize::from(is_live);
+                self.tell(&format!("  {known}, over: {}", !is_live));
+                Ok(!is_live)
+            })
+            .map_err(|error| error.to_string())
+        });
+        self.tell(&format!("-> {result:?}"));
+        let open_after = self.open_in_log(account).map(|open| open.len());
+        if result == Some(Ok(())) && self.dir.join("audit.jsonl").exists() {
+            // Recovery reads the log on its own, and must come to the same answer.
+            let config = self.config(account, link.client);
+            let answer = recover_with(&config, true, None, &mut |_| {});
+            self.world.borrow_mut().require(
+                matches!(answer, Ok(RecoveryAction::Restart)),
+                format!("nothing stops a run after a complete settlement: {answer:?}"),
+            );
+        }
+        let mut world = self.world.borrow_mut();
+        match result {
+            Some(Ok(())) => world.require(
+                left == 0 && open_after == Some(0),
+                "a complete settlement leaves no order without an end",
+            ),
+            Some(Err(_)) => world.require(
+                open_after.is_none_or(|after| (left..=open_before.len()).contains(&after)),
+                "a settlement ends no order that is not over",
+            ),
+            None => {}
+        }
+    }
+
     #[cfg(feature = "guaranteed_kill_switch")]
     fn kill(&self) {
         let link = self.link(BTreeMap::new());
@@ -829,40 +883,16 @@ audit_file = "audit.jsonl"
             "== kill for {} as client {}",
             link.account, link.client
         ));
-        // No wait is long enough for each order that is on its way. One that
-        // comes later than the wait is missed, but only while no list shows it.
-        let mut late = None;
-        {
-            let mut world = self.world.borrow_mut();
-            let is_ours =
-                |order: &TrueOrder| order.account == link.account && order.client == link.client;
-            let on_its_way = world
-                .orders
-                .iter()
-                .position(|order| is_ours(order) && matches!(order.life, Life::OnItsWay { .. }));
-            if let Some(index) = on_its_way
-                && world.tape.one_in(2)
-            {
-                let arrives = world.now + SLOWEST_ORDER_MS + world.tape.below(200) as u64 * 10;
-                world.orders[index].life = Life::OnItsWay { arrives };
-                world.tell(&format!("the order on its way arrives only at {arrives}"));
-                late = Some(index);
-            }
-        }
+        // An order that comes later than the wait is missed, but only while no
+        // list shows it.
+        let started = self.world.borrow().now;
         let report = self.command(&link, |link| {
             crate::kill::cancel_and_look_again(link, &mut |delay| self.sleep(delay), |delay| {
                 self.sleep(delay);
             })
         });
         self.tell(&format!("-> {report:?}"));
-        let missed = late.filter(|&index| {
-            let world = self.world.borrow();
-            !world.orders[index].is_over() && !world.orders[index].is_listed
-        });
-        if let Some(index) = missed {
-            self.tell("the late order is cancelled by hand");
-            self.world.borrow_mut().orders[index].life = Life::Cancelled;
-        }
+        self.cancel_late_orders(started);
         let Some(report) = report.filter(|report| report.succeeded()) else {
             return;
         };
@@ -878,6 +908,22 @@ audit_file = "audit.jsonl"
             self.require_none_live("kill says that no order is open", |order| {
                 order.account == link.account
             });
+        }
+    }
+
+    /// Somebody cancels each order that came, or comes, after the wait of a kill
+    /// that began at `started`, if no list has shown it.
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn cancel_late_orders(&self, started: u64) {
+        let in_time = started + crate::recovery::LATE_ORDER_WAIT.as_millis() as u64;
+        let mut world = self.world.borrow_mut();
+        for index in 0..world.orders.len() {
+            let order = &mut world.orders[index];
+            if !order.is_over() && !order.is_listed && order.arrives > in_time {
+                order.life = Life::Cancelled;
+                let text = format!("a late order is cancelled by hand: {order:?}");
+                world.tell(&text);
+            }
         }
     }
 
@@ -919,6 +965,7 @@ audit_file = "audit.jsonl"
                         || order.is_over()
                         || dangling.iter().any(|known| {
                             known.symbol == order.symbol
+                                && known.client_order_id == order.reference
                                 && known.account.as_deref() == Some(order.account)
                         })
                 };
@@ -938,7 +985,6 @@ audit_file = "audit.jsonl"
         };
         let mut accounts = EventAccounts::default();
         let checked = std::mem::replace(&mut world.checked, events.len());
-        let shown = std::mem::take(&mut world.shown);
         for (index, event) in events.into_iter().enumerate() {
             let owner = accounts.owner_of(&event.event, &event.data);
             if index < checked {
@@ -961,21 +1007,11 @@ audit_file = "audit.jsonl"
                     is_true,
                     format!("the log tells the true end of an order: {:?}", event.data),
                 );
-            } else if event.data["reason"] == "not_found_at_broker" {
-                // Of an earlier day only the position is left. An equal trade
-                // of another program can hide the fill there.
-                let filled = meant
-                    .find(|order| {
-                        let place = (order.account, order.symbol);
-                        let was_hidden = shown.iter().any(|positions| {
-                            positions.get(&place).copied().unwrap_or(0) == order.held_before
-                        });
-                        order.filled > 0 && (order.is_of_today || !was_hidden)
-                    })
-                    .cloned();
+            } else if event.event == "order_failed" {
+                let is_of_recovery = event.data["reconciled"] == true;
                 world.require(
-                    filled.is_none(),
-                    format!("an order that filled is not \"not found\": {filled:?}"),
+                    !is_of_recovery,
+                    "recovery never says that an order was not sent",
                 );
             }
         }
@@ -997,7 +1033,7 @@ fn play(tape: &mut Tape) -> Result<(), String> {
         dir: dir.path(),
     };
     while world.borrow().tape.is_running() && world.borrow().broken.is_none() {
-        match game.below(8) {
+        match game.below(10) {
             0..3 => game.run(),
             3..5 => game.recover(),
             5 => {
@@ -1019,8 +1055,8 @@ fn play(tape: &mut Tape) -> Result<(), String> {
                     symbol,
                     shares: 5,
                     filled: 0,
-                    held_before: world.held(account, symbol),
                     life: Life::Working,
+                    arrives: 0,
                     is_of_today: true,
                     is_listed: false,
                 };
@@ -1038,6 +1074,7 @@ fn play(tape: &mut Tape) -> Result<(), String> {
                     }
                 }
             }
+            8..10 => game.settle(),
             _ => {}
         }
         game.check_log();

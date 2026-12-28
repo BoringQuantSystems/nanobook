@@ -65,21 +65,19 @@ fn one_open_order_does_not_submit_two_intents_of_the_same_quantity() {
     broker.set_open_order_statuses(vec![open_status(7, "MSFT", 50)]);
 
     let (state, _) = reconstruct_state(&path).unwrap();
-    reconcile_incomplete_intents(&broker, &state, &path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &path).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("AAPL: the broker does not list"), "{error}");
+    assert!(!error.contains("MSFT"), "{error}");
     let events = parse_audit_events(&path).unwrap();
-    assert_eq!(events.len(), 5);
-    assert_eq!(events[3].event, "order_failed");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].event, "order_submitted");
     assert_eq!(
         events[3].data.get("symbol").and_then(|v| v.as_str()),
-        Some("AAPL")
-    );
-    assert_eq!(events[4].event, "order_submitted");
-    assert_eq!(
-        events[4].data.get("symbol").and_then(|v| v.as_str()),
         Some("MSFT")
     );
     assert_eq!(
-        events[4].data.get("ibkr_id").and_then(|v| v.as_u64()),
+        events[3].data.get("ibkr_id").and_then(|v| v.as_u64()),
         Some(7)
     );
 }
@@ -105,41 +103,32 @@ fn open_orders_of_another_program_match_no_intent() {
         foreign(10, "MSFT", Some("other-2")),
     ];
 
-    // A changed position of an unknown order proves nothing, so both intents
-    // stay open and the audit does not change.
-    let mut broker = MockBroker::builder()
-        .with_position(nanobook::Symbol::new("AAPL"), 50, 160_00)
-        .with_position(nanobook::Symbol::new("MSFT"), 50, 160_00)
-        .build();
-    broker.connect().unwrap();
-    broker.set_open_order_statuses(rows.clone());
-    let (state, _) = reconstruct_state(&path).unwrap();
-    let err = reconcile_incomplete_intents(&broker, &state, &path).unwrap_err();
-    match err {
-        Error::Recovery(message) => {
-            assert!(
-                message.contains("Failed to reconcile 2 incomplete intents"),
-                "{message}"
-            );
-            assert!(message.contains("went from 0 to 50"), "{message}");
+    // Neither a changed position nor an unchanged one proves how an unknown
+    // order ended, so both intents stay open and the audit does not change.
+    for position in [50, 0] {
+        let mut broker = MockBroker::builder()
+            .with_position(nanobook::Symbol::new("AAPL"), position, 160_00)
+            .with_position(nanobook::Symbol::new("MSFT"), position, 160_00)
+            .build();
+        broker.connect().unwrap();
+        broker.set_open_order_statuses(rows.clone());
+        let (state, _) = reconstruct_state(&path).unwrap();
+        let err = reconcile_incomplete_intents(&broker, &state, &path).unwrap_err();
+        match err {
+            Error::Recovery(message) => {
+                assert!(
+                    message.contains("Failed to reconcile 2 incomplete intents"),
+                    "{message}"
+                );
+                assert!(message.contains("rebalancer settle"), "{message}");
+            }
+            other => panic!("expected Recovery, got {other:?}"),
         }
-        other => panic!("expected Recovery, got {other:?}"),
+        let events = parse_audit_events(&path).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.event != "order_submitted"));
+        assert!(events.iter().all(|event| event.event != "order_failed"));
     }
-    let events = parse_audit_events(&path).unwrap();
-    assert_eq!(events.len(), 3);
-    assert!(events.iter().all(|event| event.event != "order_submitted"));
-    assert!(events.iter().all(|event| event.event != "order_failed"));
-
-    // With unchanged positions the intents never became orders.
-    let mut broker = MockBroker::builder().build();
-    broker.connect().unwrap();
-    broker.set_open_order_statuses(rows);
-    reconcile_incomplete_intents(&broker, &state, &path).unwrap();
-    let events = parse_audit_events(&path).unwrap();
-    assert_eq!(events.len(), 5);
-    assert!(events.iter().all(|event| event.event != "order_submitted"));
-    assert_eq!(events[3].event, "order_failed");
-    assert_eq!(events[4].event, "order_failed");
 }
 
 #[test]
@@ -219,15 +208,13 @@ fn reconciliation_summary_counts_intents_missing_at_the_broker() {
     let capture = LogCapture::default();
     capture
         .run(|| reconcile_incomplete_intents(&broker, &state, &path))
-        .unwrap();
+        .unwrap_err();
 
     let events = parse_audit_events(&path).unwrap();
-    assert_eq!(events.len(), 5);
-    assert_eq!(events[3].event, "order_failed");
-    assert_eq!(events[4].event, "order_failed");
+    assert_eq!(events.len(), 3);
     let text = capture.text();
     assert!(
-        text.contains("Broker reconciliation complete: 2 reconciled, 0 failed"),
+        text.contains("Broker reconciliation complete: 0 reconciled, 2 failed"),
         "log was: {text}"
     );
 }

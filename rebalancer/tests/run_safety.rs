@@ -21,6 +21,7 @@ use nanobook_rebalancer::execution::{
     RunOptions, ShutdownFlag, execute_order_with_write_ahead, run_with_client,
 };
 use nanobook_rebalancer::kill::verify_no_dangling_orders;
+use nanobook_rebalancer::settle::settle_orders;
 use nanobook_rebalancer::target::TargetSpec;
 
 type Answer = std::result::Result<OrderOutcome, BrokerError>;
@@ -497,6 +498,59 @@ fn nothing_is_opened_after_a_closing_trade_that_did_not_fill() {
         assert!(run.logged("order_skipped"));
         assert!(!run.logged("cron_completed"));
     }
+}
+
+/// The order can arrive after the check of the open orders. A new run plans the
+/// same trade, so it must not start before the end of the order is known.
+#[test]
+fn an_order_without_a_known_end_stops_every_later_run() {
+    let mut run = Run::new();
+    let sim = Sim::new();
+    let buy = target(BUY_A);
+    sim.answers
+        .borrow_mut()
+        .push_back(Err(BrokerError::ConnectionLost {
+            order_id: 7,
+            filled_quantity: 0,
+        }));
+    run.go(&sim, &buy).unwrap_err();
+    assert_eq!(sim.sent().len(), 1);
+
+    // The broker lists no open order, and the position is unchanged.
+    for force in [true, false, true] {
+        run.opts.force = force;
+        let events = run.events().len();
+        let result = run.go_with(&sim, &buy, &mut || Ok(true));
+        let Err(Error::Order(message)) = result else {
+            panic!("{result:?}");
+        };
+        for part in ["1000 A @ $", "id ", "recover", "settle"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(message.to_lowercase().contains("buy"), "{message}");
+        assert_eq!(sim.sent().len(), 1, "the trade is not sent twice");
+        assert_eq!(run.events().len(), events, "nothing is added to the log");
+    }
+
+    // A dry run only warns, and it settles nothing.
+    run.opts.dry_run = true;
+    run.go(&sim, &buy).unwrap();
+    run.opts.dry_run = false;
+    run.go(&sim, &buy).unwrap_err();
+    assert_eq!(sim.sent().len(), 1);
+
+    // An answer about it counts for this order only.
+    settle_orders(&run.config(), &mut |_| Ok(true)).unwrap();
+    sim.answers
+        .borrow_mut()
+        .push_back(Err(BrokerError::ConnectionLost {
+            order_id: 8,
+            filled_quantity: 0,
+        }));
+    run.go(&sim, &buy).unwrap_err();
+    assert_eq!(sim.sent().len(), 2);
+    run.go(&sim, &buy).unwrap_err();
+    assert_eq!(sim.sent().len(), 2, "the later order stops a run too");
 }
 
 #[test]

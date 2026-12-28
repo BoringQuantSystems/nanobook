@@ -24,6 +24,7 @@ mod random_tape;
 pub mod reconcile;
 pub mod recovery;
 pub mod risk;
+pub mod settle;
 pub mod target;
 #[cfg(test)]
 mod test_port;

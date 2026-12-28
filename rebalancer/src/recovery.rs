@@ -14,7 +14,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 
 /// An order that was sent just before its program ended can still be on its way
-/// to the broker. Before an empty list of open orders counts, wait this long.
+/// to the broker. Give it this long before the list of open orders is read.
 pub(crate) const LATE_ORDER_WAIT: Duration = Duration::from_secs(3);
 
 /// Recovery action to take after a crash.
@@ -234,7 +234,7 @@ pub fn compare_broker_state(
 
     // Check for missing orders (in reconstructed state but not in broker)
     for recovered_order in &recovered_state.orders {
-        if recovered_order.submitted && !recovered_order.filled {
+        if recovered_order.submitted && recovered_order.has_unknown_end() {
             let is_missing = !broker_orders
                 .iter()
                 .any(|broker_order| recovered_order.is_same_as(broker_order));
@@ -458,16 +458,14 @@ fn retry_query<T>(
 ///   the filled quantity.
 /// - The log has `OrderSubmitted` already: only the end is appended. A recovery
 ///   that stopped halfway, or that found a live order, can thus run again.
-/// - The log has `OrderSubmitted`, but the broker does not list the order any
-///   more: nothing is appended, and the order stays unclear.
-/// - The broker never knew the order **and** the position is still the one
-///   from before the run: `OrderFailed` is appended.
+/// - The broker does not list the order: nothing is appended, and the order stays
+///   unclear. It can still be on its way, and a broker lists only the orders and
+///   fills of the current day.
 ///
 /// # Errors
 ///
-/// [`Error::Recovery`] when an order stays unclear, which needs a manual
-/// review. A broker lists only the orders and fills of the current day, so "not
-/// known" with a changed position does not mean "not sent".
+/// [`Error::Recovery`] when an order stays unclear. Then a person must look at
+/// the broker, and settle the order with [`crate::settle::settle_orders`].
 #[cfg(feature = "write_ahead_logging")]
 pub fn reconcile_incomplete_intents(
     broker: &dyn Broker,
@@ -528,38 +526,13 @@ fn reconcile_with(
         let found = retry_query(&mut *sleep, || broker.find_order(&order.symbol, id));
         let status = match found {
             Ok(Some(status)) => status,
-            Ok(None) if order.submitted => {
-                // It stays without a known end, which needs a manual review.
-                unclear.push(format!(
-                    "{symbol}: the broker accepted order {id} and lists it no more"
-                ));
-                continue;
-            }
+            // It can still be on its way, or its record is gone since midnight.
             Ok(None) => {
-                let before = recovered_state
-                    .positions
-                    .iter()
-                    .find(|position| position.symbol == order.symbol)
-                    .map_or(0, |position| position.quantity);
-                match quantity_at_broker(broker, &order.symbol) {
-                    Ok(now) if now == before => {
-                        tracing::info!("{symbol}: unknown to the broker, position unchanged");
-                        append(
-                            Checkpoint::OrderFailed,
-                            serde_json::json!({
-                                "symbol": symbol,
-                                "client_order_id": id,
-                                "reason": "not_found_at_broker",
-                                "reconciled": true,
-                            }),
-                        )?;
-                    }
-                    Ok(now) => unclear.push(format!(
-                        "{symbol}: the broker does not know order {id}, but the position \
-                         went from {before} to {now}"
-                    )),
-                    Err(error) => unclear.push(format!("{symbol}: {error}")),
-                }
+                unclear.push(if order.submitted {
+                    format!("{symbol}: the broker accepted order {id} and lists it no more")
+                } else {
+                    format!("{symbol}: the broker does not list order {id}")
+                });
                 continue;
             }
             Err(error) => {
@@ -615,7 +588,8 @@ fn reconcile_with(
         Ok(())
     } else {
         Err(Error::Recovery(format!(
-            "Failed to reconcile {} incomplete intents: {}",
+            "Failed to reconcile {} incomplete intents: {}. Look in the broker's own interface. \
+             When such an order is over, run `rebalancer settle`",
             unclear.len(),
             unclear.join("; ")
         )))
@@ -652,17 +626,6 @@ fn ids_of_several_runs(
         }
     }
     Ok(reused)
-}
-
-#[cfg(feature = "write_ahead_logging")]
-fn quantity_at_broker(broker: &dyn Broker, symbol: &Symbol) -> Result<i64> {
-    let positions = broker
-        .positions()
-        .map_err(|error| broker_unreadable("positions", &error))?;
-    Ok(positions
-        .iter()
-        .find(|position| position.symbol == *symbol)
-        .map_or(0, |position| position.quantity))
 }
 
 impl RecoveredOrder {
@@ -791,7 +754,7 @@ impl RecoveredState {
         // If crashed after order submission but before fills, need manual review.
         // This holds also when the run stopped in a read-only request (positions,
         // quotes, account summary): the request is harmless, the order is not.
-        let has_unfilled_orders = self.orders.iter().any(|o| o.submitted && !o.filled);
+        let has_unfilled_orders = self.orders.iter().any(RecoveredOrder::has_unknown_end);
         if has_unfilled_orders {
             return RecoveryAction::ManualReview;
         }
@@ -807,13 +770,10 @@ impl Default for RecoveredState {
     }
 }
 
-/// Orders of earlier runs without a known end. A new run settles them only when
-/// it has seen that the broker does not show them as open any more.
+/// Orders of earlier runs without a known end.
 #[derive(Default)]
 struct EarlierOrders {
     orders: Vec<RecoveredOrder>,
-    /// The positions in their symbols from before they were sent.
-    positions: Vec<CurrentPosition>,
     /// The log names an order that `orders` cannot show.
     unclear_orders: bool,
     /// A cancel failed or was not answered. Its order can be any open order.
@@ -829,36 +789,12 @@ impl EarlierOrders {
             self.open_cancel |= state.has_open_cancel();
         }
         self.unclear_orders |= state.unclear_orders;
-        let open: Vec<RecoveredOrder> = state
-            .orders
-            .into_iter()
-            .filter(RecoveredOrder::has_unknown_end)
-            .collect();
-        self.positions.extend(
-            state
-                .positions
-                .into_iter()
-                .filter(|position| open.iter().any(|order| order.symbol == position.symbol)),
-        );
-        self.orders.extend(open);
-    }
-
-    /// A position counts only for the order that was sent after it was read.
-    fn forget_settled_positions(&mut self) {
-        let orders = &self.orders;
-        self.positions
-            .retain(|position| orders.iter().any(|order| order.symbol == position.symbol));
+        let orders = state.orders.into_iter();
+        self.orders
+            .extend(orders.filter(RecoveredOrder::has_unknown_end));
     }
 
     fn merge_into(self, state: &mut RecoveredState) {
-        self.orders.iter().for_each(|order| {
-            state.positions.retain(|p| p.symbol != order.symbol);
-        });
-        state.positions.extend(
-            self.positions
-                .into_iter()
-                .filter(|p| self.orders.iter().any(|order| order.symbol == p.symbol)),
-        );
         // The last run can be complete, but the log as a whole is not.
         state.run_completed &= !self.orders.iter().any(RecoveredOrder::has_unknown_end);
         if self.unclear_orders {
@@ -881,8 +817,8 @@ impl EarlierOrders {
 /// the recommended recovery action.
 ///
 /// The state is that of the last run and of its account. Orders of earlier runs
-/// without a known end are part of it, until a later run finds that the broker
-/// does not show them as open any more.
+/// without a known end are part of it, until recovery finds their end at the
+/// broker or a person settles them.
 pub fn reconstruct_state(
     audit_log_path: &std::path::Path,
 ) -> Result<(RecoveredState, RecoveryAction)> {
@@ -915,25 +851,32 @@ fn reconstruct_state_for(
         if !crate::audit::same_account(owner.as_deref(), account.as_deref()) {
             continue;
         }
+        // No open order: then a cancel without an answer has nothing left to end.
+        #[cfg(feature = "write_ahead_logging")]
         if event.event == crate::audit::OPEN_ORDERS_CHECKED_EVENT {
             let none_open = event.data["symbols"].as_array().is_some_and(Vec::is_empty);
             if owner == account && event.data["count"] == 0 && none_open {
-                earlier.unclear_orders = false;
-                #[cfg(feature = "write_ahead_logging")]
-                {
-                    earlier.open_cancel = false;
-                }
+                earlier.open_cancel = false;
             }
-            earlier.orders.retain(|order| {
-                !crate::audit::open_orders_check_settles(
-                    &event.data,
-                    account.as_deref(),
-                    order.symbol.as_str(),
-                )
-            });
-            earlier.forget_settled_positions();
+            continue;
         }
         let text = |key: &str| event.data.get(key).and_then(|value| value.as_str());
+
+        if event.event == crate::audit::ORDER_SETTLED_EVENT {
+            let id = text("client_order_id");
+            let is_meant = |order: &&mut RecoveredOrder| {
+                order.has_unknown_end()
+                    && text("symbol") == Some(order.symbol.as_str())
+                    && order.client_order_id.as_deref() == id
+                    && (id.is_some() || event.data["ibkr_id"] == order.ibkr_id)
+            };
+            let mut orders = earlier.orders.iter_mut().chain(&mut state.orders);
+            if let Some(order) = orders.find(is_meant) {
+                order.failed = true;
+                order.failure_reason = Some("settled by a person".into());
+            }
+            continue;
+        }
 
         // A build without write-ahead logging writes its own event before it
         // sends an order. It has the fields of `order_intent`.
@@ -1233,6 +1176,16 @@ fn reconstruct_state_for(
     }
 
     earlier.merge_into(&mut state);
+    if state.unclear_orders {
+        // The list of orders without an end also has those that `orders` cannot
+        // show. When a person has settled them all, nothing is unclear any more.
+        let listed = crate::kill::verify_no_dangling_orders(audit_log_path);
+        state.unclear_orders = listed.map_or(true, |orders| {
+            orders.iter().any(|order| {
+                crate::audit::same_account(order.account.as_deref(), account.as_deref())
+            })
+        });
+    }
     state.account = account;
     let recovery_action = state.determine_recovery_action();
     Ok((state, recovery_action))
@@ -1592,6 +1545,7 @@ pub(crate) fn recover_with(
             println!("The crash occurred at an ambiguous point.");
             println!("Please review broker state and decide on the appropriate action.");
             println!("IMPORTANT: Verify IBKR TWS for open orders and positions before proceeding.");
+            println!("When every order without a known end is over, run: rebalancer settle");
             if discrepancy_report.is_some() {
                 println!(
                     "\nNOTE: Discrepancies detected between broker and reconstructed state. Review the comparison above carefully."

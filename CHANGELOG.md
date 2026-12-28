@@ -34,10 +34,13 @@ bindings. The READMEs of the crates name the tests that those parts have.
 
 Known limits: two runs for one account from two different directories do not see each
 other, so always start the rebalancer in the same directory. A fraction of a share is not
-in the plan. `recover` and `run` wait three seconds for an order that an earlier program
-sent last, and so does `kill` with the `guaranteed_kill_switch` feature. They do not see
-it when it reaches the broker later, and when a `run` sees no open order in that symbol,
-the log counts the old order as over. With `restricted_to`, `cancel_order` of the IBKR
+in the plan. After a crash, an order can reach the broker late. No `run` starts before the
+log has the end of that order. When the broker has no record of it, a person decides with
+`rebalancer settle`. When that person is wrong, a second order for the same shares can
+follow, above all with `--force`, which does not look a second time. So look for open orders
+in TWS before you settle, and again before the next run. `kill` with the
+`guaranteed_kill_switch` feature waits three seconds for a late order, and can exit with 0
+when one comes later. The default `kill` reads only the log. With `restricted_to`, `cancel_order` of the IBKR
 client cannot cancel an order that this connection did not send or list while IBKR does
 not answer the request for the open orders. The websocket client for Binance is a building
 block, not a complete feed.
@@ -200,10 +203,11 @@ prices with two decimals.
   without a runner. A runner that hangs is stopped by force first. On Linux, the signal
   goes to that process only, also when its process number was given to another program.
 - `recover` matched an order at the broker by its quantity. It now uses the client order
-  id. It reports an error when the broker does not answer or the position changed.
-  An order of an earlier run without a known end stays in view until a later run of the
-  same account finds that the broker does not show it as open any more. `kill` uses the
-  same rule. An interrupted `recover` can run again.
+  id. It reports an error when the broker does not answer. When the broker does not list
+  the order, that is an error too: before, `recover` took it for an order that was never
+  sent. An order of an earlier run without a known end stays in view until `recover` finds
+  its end or a person settles it. `kill` uses the same rule. An interrupted `recover` can
+  run again.
 - `recover` could call it safe to start again when a later run had stopped while it read
   the account, although an earlier order had no known end. That is now a manual review.
 - A fill without a usable order id could settle another order in `recover` and `kill`. It
@@ -212,8 +216,7 @@ prices with two decimals.
   account could settle the order of the other in `kill`, and `--cron-mode` skipped the
   window for the second account. Every record in the log now names its account, and each
   account counts only its own orders and windows.
-- `recover` could compare an order with the position from before an earlier order that was
-  already settled. It also used one answer of the broker for two orders with the same id,
+- `recover` used one answer of the broker for two orders with the same id,
   also when they came from different runs. That is now a manual review.
 - `recover` could write down an end for an order that IBKR still held as inactive.
 - `recover` compared the log only with the open orders of its own client id, and could call
@@ -247,9 +250,13 @@ prices with two decimals.
   hold the lock, `kill` now says so and does not end as a success, also in the log.
 - When a run stopped or lost the connection just after it sent an order, the order could
   still be on its way. The next run then saw no open order and could send a second one, and
-  `recover` could call a restart safe. When the log has an order without a known end, both
-  now wait three seconds before they read the open orders. A run reads its cash and its
-  positions after that, so a fill in between is in both.
+  `recover` could call a restart safe. An empty list proves nothing about such an order. So
+  no run starts now, also not with `--force`, while the log has an order of the account
+  without a known end. The error names each order. `recover` asks the broker for its end.
+  When the broker cannot tell, look in TWS, then run the new command `rebalancer settle`. It
+  asks about each order, and each answer counts for one order only.
+- A run reads the open orders before its cash and its positions, so a fill in between is in
+  both.
 - A successful `kill` did not tell that orders of other programs were still open in the
   account. It cannot cancel them, but it now counts them in the log and gives a warning.
 - With client id 0, `kill` failed when an order from TWS without an order id of the API was
@@ -287,8 +294,14 @@ prices with two decimals.
   order in it that has no known end. The older version ignores them and could use their
   sequence numbers again.
 
+- The first `run` can stop because of an old order in the audit log. Look at the broker,
+  then run `rebalancer settle`.
+
 #### Changed: check your code if
 
+- you start `run` from a scheduler: after an order without a known end, it now fails until
+  `recover` or `settle` has ended that order in the log;
+- you build a `DanglingOrder`: it has the new field `client_order_id`;
 - you implement `BrokerGateway`: `open_orders` is new, and `execute_limit_order` has the
   new last argument `stop`;
 - you implement `Broker` and use `recover`: `all_open_orders` is new. Without it, `recover`

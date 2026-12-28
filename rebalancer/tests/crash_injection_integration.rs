@@ -115,21 +115,10 @@ fn test_crash_after_order_intent_before_broker_call() {
     #[cfg(feature = "write_ahead_logging")]
     {
         let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-        assert!(result.is_ok(), "Reconciliation should succeed");
-
-        // Verify audit log was updated with OrderFailed
-        let events = parse_audit_events(&audit_path).unwrap();
-        let failed_events: Vec<_> = events
-            .iter()
-            .filter(|e| e.event == "order_failed")
-            .collect();
-        assert_eq!(failed_events.len(), 1, "Should have one OrderFailed event");
-
-        // Verify the failure reason indicates order not found at broker
-        let failed_event = &failed_events[0];
-        // The error_type field might be in a different location or named differently
-        // Just verify that the event exists and has some data
-        assert!(!failed_event.data.is_null(), "OrderFailed should have data");
+        // The order can still be on its way: nobody knows that it was not sent.
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("does not list"), "{error}");
+        assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 5);
     }
 
     // Verify no duplicate order was submitted
@@ -451,8 +440,9 @@ fn test_multiple_sequential_crashes() {
         broker.connect().unwrap();
 
         let (state, _) = reconstruct_state(&audit_path).unwrap();
+        // The broker does not list the order yet.
         let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-        assert!(result.is_ok());
+        assert!(result.is_err());
     }
 
     // Second crash: after OrderSubmitted (simulating process crashed again after reconciliation)

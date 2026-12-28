@@ -14,6 +14,7 @@ use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::execution::{self, RunOptions};
 use nanobook_rebalancer::pid_file::{DEFAULT_PID_FILE, PidFileGuard};
 use nanobook_rebalancer::recovery;
+use nanobook_rebalancer::settle;
 use nanobook_rebalancer::target::TargetSpec;
 use nanobook_rebalancer::validator;
 
@@ -88,6 +89,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Declare that orders without a known end are over
+    ///
+    /// Use it when `recover` cannot tell how an order ended. First look in the
+    /// broker's own interface: an order that is live there, or that can still
+    /// arrive, is not over. The command asks about each order and logs the answer.
+    Settle,
 }
 
 fn main() {
@@ -172,13 +180,7 @@ fn main() {
 
             // A live rebalancer still changes the state, and the gateway
             // refuses a second connection with its client id.
-            let _guard = match PidFileGuard::create(DEFAULT_PID_FILE.into()) {
-                Ok(guard) => guard,
-                Err(e) => {
-                    eprintln!("Error: {e}");
-                    process::exit(nanobook_rebalancer::error::exit_code(&e));
-                }
-            };
+            let _guard = only_program();
 
             // Try to connect to broker for state comparison
             let mut broker = IbkrBroker::new(
@@ -201,6 +203,21 @@ fn main() {
 
             recovery::run_recover(&config, &spec, dry_run, broker_ref)
         }
+        Command::Settle => {
+            // A live rebalancer adds orders to the log.
+            let _guard = only_program();
+            println!(
+                "Look in the broker's own interface first. An order is over when it is filled, \
+                 cancelled or refused there, or when it is not there and can no longer arrive."
+            );
+            settle::settle_orders(&config, &mut |order| {
+                dialoguer::Confirm::new()
+                    .with_prompt(format!("{order}. Is this order over?"))
+                    .default(false)
+                    .interact()
+                    .map_err(|e| Error::Aborted(format!("confirmation prompt failed: {e}")))
+            })
+        }
     };
 
     if let Err(e) = result {
@@ -217,4 +234,12 @@ fn main() {
         }
         process::exit(nanobook_rebalancer::error::exit_code(&e));
     }
+}
+
+/// Hold the PID file, or end the program when another rebalancer holds it.
+fn only_program() -> PidFileGuard {
+    PidFileGuard::create(DEFAULT_PID_FILE.into()).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        process::exit(nanobook_rebalancer::error::exit_code(&e));
+    })
 }

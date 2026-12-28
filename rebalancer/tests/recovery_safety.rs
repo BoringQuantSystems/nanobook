@@ -15,6 +15,7 @@ use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::recovery::{
     RecoveredOrder, RecoveryAction, reconstruct_state, run_recover,
 };
+use nanobook_rebalancer::settle::{orders_without_an_end, settle_orders};
 use nanobook_rebalancer::target::TargetSpec;
 
 fn config(dir: &std::path::Path) -> Config {
@@ -94,8 +95,16 @@ fn an_announced_order_needs_a_look_at_the_broker() {
     assert!(is_manual_review(run_recover(&config, &spec(), false, None)));
 }
 
+/// The event for a person's answer about `order`.
+fn settled(account: &str, order: serde_json::Value) -> (&'static str, serde_json::Value) {
+    let mut order = order;
+    order["account"] = account.into();
+    ("order_settled", order)
+}
+
+/// That the broker showed no open order proves nothing: it can still arrive.
 #[test]
-fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
+fn an_order_of_an_earlier_run_counts_until_a_person_settles_it() {
     let started = |account: &str| ("run_started", serde_json::json!({"account": account}));
     let checked = |account: &str, open: &[&str]| {
         (
@@ -103,13 +112,32 @@ fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
             serde_json::json!({"account": account, "count": open.len(), "symbols": open}),
         )
     };
-    for (later, settled) in [
+    let with = |key: &str, value: &str| {
+        let mut order = announced();
+        order[key] = value.into();
+        order
+    };
+    for (later, is_settled) in [
         // The new run stopped before it asked the broker.
         (vec![started("DU1")], false),
         (vec![started("DU1"), checked("DU1", &["AAPL"])], false),
         (vec![started("DU2"), checked("DU2", &[])], false),
-        (vec![started("DU1"), checked("DU1", &["MSFT"])], true),
-        (vec![started("DU1"), checked("DU1", &[])], true),
+        (vec![started("DU1"), checked("DU1", &["MSFT"])], false),
+        (vec![started("DU1"), checked("DU1", &[])], false),
+        (vec![settled("DU2", announced())], false),
+        (vec![settled("DU1", with("symbol", "MSFT"))], false),
+        (vec![settled("DU1", with("client_order_id", "nb-2"))], false),
+        (vec![settled("DU1", announced())], true),
+        (vec![started("DU1"), settled("DU1", announced())], true),
+        // It counts for one order, not for a later one with the same id.
+        (
+            vec![
+                settled("DU1", announced()),
+                started("DU1"),
+                ("order_sending", announced()),
+            ],
+            false,
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -119,13 +147,87 @@ fn an_order_of_an_earlier_run_counts_until_the_broker_shows_that_it_is_over() {
 
         // The configured account is DU1.
         let result = run_recover(&config, &spec(), true, None);
-        assert_eq!(result.is_ok(), settled, "{later:?}");
-        if later[0] == started("DU1") {
+        assert_eq!(result.is_ok(), is_settled, "{later:?}");
+        let open = orders_without_an_end(&config.audit_path(), "DU1").unwrap();
+        assert_eq!(open.is_empty(), is_settled, "{later:?}");
+        if later[0] != started("DU2") {
             let (state, action) = reconstruct_state(&config.audit_path()).unwrap();
-            assert_eq!(state.orders.is_empty(), settled, "{later:?}");
-            assert_eq!(action == RecoveryAction::Restart, settled, "{later:?}");
+            let is_open = state.orders.iter().any(RecoveredOrder::has_unknown_end);
+            assert_eq!(!is_open, is_settled, "{later:?}");
+            assert_eq!(action == RecoveryAction::Restart, is_settled, "{later:?}");
         }
     }
+}
+
+/// `settle` asks about each order, and an answer counts for that order only.
+#[test]
+fn a_person_settles_one_order_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path());
+    let start = |account: &str| ("run_started", serde_json::json!({"account": account}));
+    let sent = |id: i64| {
+        let order = serde_json::json!({
+            "symbol": "AAPL", "action": "Buy", "shares": 50, "limit": 160.0, "ibkr_id": id
+        });
+        ("order_submitted", order)
+    };
+    let accepted = (
+        "order_submitted",
+        serde_json::json!({"symbol": "AAPL", "ibkr_id": 9}),
+    );
+    let announced = ("order_sending", announced());
+    // Two runs used one id. An older version left two orders without an id.
+    write_log(
+        &config,
+        dir.path(),
+        &[
+            start("DU2"),
+            announced.clone(),
+            start("DU1"),
+            announced.clone(),
+            accepted,
+            start("DU1"),
+            announced,
+            start("DU1"),
+            sent(11),
+            sent(12),
+        ],
+    );
+    let path = config.audit_path();
+    let open = |account: &str| -> Vec<i32> {
+        let orders = orders_without_an_end(&path, account).unwrap();
+        orders.iter().map(|order| order.ibkr_id).collect()
+    };
+    assert_eq!(open("DU1"), [9, 0, 11, 12]);
+
+    let mut asked = Vec::new();
+    let result = settle_orders(&config, &mut |order| {
+        asked.push(order.to_string());
+        Ok([0, 11].contains(&order.ibkr_id))
+    });
+    assert!(
+        matches!(&result, Err(Error::Aborted(m)) if m.contains("2 of 4")),
+        "{result:?}"
+    );
+    assert!(
+        asked[0].starts_with("Buy 50 AAPL @ $160.00, IBKR order number 9, id nb-1, sent at 20"),
+        "{asked:?}"
+    );
+    assert!(asked[1].contains("number unknown, id nb-1"), "{asked:?}");
+    assert!(asked[2].contains("number 11, id unknown"), "{asked:?}");
+    assert_eq!(open("DU1"), [9, 12]);
+    assert_eq!(open("DU2"), [0], "the order of the other account stays");
+
+    // A prompt that cannot be shown settles nothing.
+    let result = settle_orders(&config, &mut |_| Err(Error::Aborted("no terminal".into())));
+    assert!(matches!(result, Err(Error::Aborted(_))));
+    assert_eq!(open("DU1"), [9, 12]);
+
+    settle_orders(&config, &mut |_| Ok(true)).unwrap();
+    assert!(open("DU1").is_empty());
+    let (_, action) = reconstruct_state(&path).unwrap();
+    assert_eq!(action, RecoveryAction::Restart);
+    settle_orders(&config, &mut |_| panic!("nothing is left to ask")).unwrap();
 }
 
 /// An order that recovery cannot show must not look like "no order".
@@ -155,15 +257,11 @@ fn an_order_that_cannot_be_shown_needs_a_manual_review() {
         write_log(&config, dir.path(), &log);
         let action = reconstruct_state(&config.audit_path()).unwrap().1;
         assert_eq!(action, RecoveryAction::ManualReview, "{order:?}");
-        // A later run hides it only when the broker shows no open order.
-        for (count, symbols, expected) in [
-            (1, &["AAPL"][..], RecoveryAction::ManualReview),
-            // A record that contradicts itself proves nothing.
-            (0, &["AAPL"], RecoveryAction::ManualReview),
-            (0, &[], RecoveryAction::Restart),
-        ] {
-            let checked = serde_json::json!({"account": "DU1", "count": count, "symbols": symbols});
-            let mut log = log.clone();
+        // A later run does not hide it, also when the broker shows no open order.
+        for symbols in [&["AAPL"][..], &[]] {
+            let checked = serde_json::json!({
+                "account": "DU1", "count": symbols.len(), "symbols": symbols
+            });
             log.extend([
                 start.clone(),
                 ("open_orders_checked", checked),
@@ -172,8 +270,12 @@ fn an_order_that_cannot_be_shown_needs_a_manual_review() {
             std::fs::remove_file(config.audit_path()).unwrap();
             write_log(&config, dir.path(), &log);
             let action = reconstruct_state(&config.audit_path()).unwrap().1;
-            assert_eq!(action, expected, "{order:?}, {count} open");
+            assert_eq!(action, RecoveryAction::ManualReview, "{order:?}");
         }
+        // A person who looked can end it.
+        settle_orders(&config, &mut |_| Ok(true)).unwrap();
+        let action = reconstruct_state(&config.audit_path()).unwrap().1;
+        assert_eq!(action, RecoveryAction::Restart, "{order:?}");
     }
 }
 
@@ -819,67 +921,6 @@ fn reconciling_an_account_leaves_the_records_of_the_others_alone() {
     let last = &events.last().unwrap().data;
     assert_eq!(last["filled"], 20);
     assert!(last["avg_price"].is_null() && last["avg_price_cents"].is_null());
-}
-
-/// An order is compared with the position from before it was sent, never with
-/// that of an earlier order in the same symbol.
-#[cfg(feature = "write_ahead_logging")]
-#[test]
-fn a_settled_order_takes_its_position_with_it() {
-    let position = |quantity: i64| {
-        serde_json::json!({
-            "positions": [{"symbol": "AAPL", "qty": quantity, "avg_cost": 150.0}],
-            "equity": 100_000.0
-        })
-    };
-    for now in [0, 100] {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
-        let started = || ("run_started", serde_json::json!({"account": "DU1"}));
-        let sending = |action: &str, id: &str| {
-            let order = serde_json::json!({
-                "symbol": "AAPL", "action": action, "shares": 100, "limit": 160.0,
-                "client_order_id": id
-            });
-            ("order_sending", order)
-        };
-        let none_open = serde_json::json!({"account": "DU1", "count": 0, "symbols": []});
-        write_log(
-            &config,
-            dir.path(),
-            &[
-                started(),
-                ("positions_fetched", position(100)),
-                sending("Sell", "nb-1"),
-                // The sale filled. The next run starts without a position.
-                started(),
-                ("open_orders_checked", none_open),
-                (
-                    "positions_fetched",
-                    serde_json::json!({"positions": [], "equity": 100_000.0}),
-                ),
-                sending("Buy", "nb-2"),
-                started(),
-            ],
-        );
-        let mut broker = MockBroker::builder()
-            .with_position(Symbol::new("AAPL"), now, 15_000)
-            .build();
-        broker.connect().unwrap();
-        let result = run_recover(&config, &spec(), false, Some(&broker));
-        let events = nanobook_rebalancer::audit::parse_audit_events(&config.audit_path()).unwrap();
-        if now == 0 {
-            // The purchase was never sent.
-            assert!(result.is_ok(), "{result:?}");
-            assert_eq!(events.last().unwrap().event, "order_failed", "{result:?}");
-        } else {
-            assert!(
-                matches!(&result, Err(Error::Recovery(m)) if m.contains("from 0 to 100")),
-                "{result:?}"
-            );
-            assert_eq!(events.len(), 8, "nothing is added to the log");
-        }
-    }
 }
 
 /// Two runs for one target send the same client order id. The broker's answer

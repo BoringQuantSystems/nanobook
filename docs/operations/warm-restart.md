@@ -39,9 +39,11 @@ A loss of power can leave half a line at the end of the log. `run` and `recover`
 | `ManualReview` | Submitted/cancelled/filled state is ambiguous | Inspect broker state and decide manually |
 | `Rollback` | Broker state contains orphan or unexpected orders | Cancel/resolve broker orders before restarting |
 
-Recovery reads the last run of the configured account: the next run reads the real positions itself. An order of an earlier run without a known end also counts, until a later run of the same account logs in `open_orders_checked` that the broker shows no open order in that symbol.
+Recovery reads the last run of the configured account: the next run reads the real positions itself. An order of an earlier run without a known end also counts, until the log has its end.
 
-When the log has an order without a known end, `run` and `recover` wait three seconds before they read the open orders, because an order can still be on its way to the broker. They do not see an order that arrives later than that. When a check by `run` shows no open order of the account in that symbol, the log counts the old order as over, and `recover` does not look it up again. The run reads the positions after the check, so a fill before it is in them. If you doubt it, look in TWS.
+**No run starts while the log has an order of the account without a known end**, also not with `--force` or `--cron-mode`. The error names the order: side, shares, symbol, limit, the order number of IBKR if the log has it, the client order id and the time. That the broker shows no open order does not end it: it can still be on its way, and IBKR lists only the orders of the current day. A new run would plan the same trade again. A dry run only warns.
+
+Recovery waits three seconds before it reads the open orders, because such an order can arrive just then.
 
 For each order that was sent, or about to be sent, without a known end in the log, recovery asks the broker with the client order id of that order, never by quantity:
 
@@ -49,12 +51,26 @@ For each order that was sent, or about to be sent, without a known end in the lo
 - The order is live, or IBKR holds it as inactive: `order_submitted` is added to the log if it is missing, and the result is `ManualReview`. Run recovery again when the order is over.
 - The order ended: `order_filled` with the filled quantity is added, and `order_submitted` if it is missing.
 - The log says that the broker accepted the order, but the broker does not list it any more: recovery ends with an error that names the order.
-- The log does not say that, the broker does not know the order, and the position did not change: `order_failed` with the reason `not_found_at_broker` is added.
-- The broker does not know the order but the position changed, or the broker does not answer: recovery ends with an error, and nothing is added for that order. IBKR reports orders and executions of the current day only. So a fill of an earlier day shows only in the position, and an equal trade of another program can hide it there. The next run reads the real positions.
+- The log does not say that, and the broker does not list the order: recovery ends with an error that names the order. It was never sent, it is still on its way, or its record is from an earlier day. An unchanged position does not tell which.
+- The broker does not answer: recovery ends with an error.
+
+After such an error, nothing is added for that order, and a person must settle it.
+
+### Settle an order
+
+1. Look for the order in TWS or in the broker's own reports. Look at the positions too.
+2. If it is open, cancel it or let it finish.
+3. If it is not there, make sure that it cannot arrive any more: TWS is connected to IBKR again, and enough time has passed. If you are not sure, wait, and look again. A "no" costs nothing.
+4. Run `rebalancer settle`. It asks about each order without a known end and needs a terminal. For each "yes", it adds `order_settled` to the log. That counts for this one order, not for a later one in the same symbol. A "no" changes nothing.
+5. Look for open orders in TWS once more before the next run.
+
+`settle` does not ask the broker. When the answer is wrong and the order arrives late, a second order for the same shares can go out. A run stops for an open order that the broker shows at its start and, without `--force`, right after the prompt. With `--force`, it does not look a second time. So do not start a run with `--force` right after `settle`.
+
+### Limits of recovery
 
 Recovery compares the log with every live order of the account, also those of TWS and of other API clients. An order that is live at the broker while the log does not know it, or says that it is over, needs a manual review.
 
-When recovery cannot connect to the broker, it reads the log only. It then never says that a restart is safe: look for open orders in the broker's own interface first. The next run asks the broker again before it sends an order.
+When recovery cannot connect to the broker, it reads the log only. It then never says that a restart is safe: look for open orders in the broker's own interface first. The next run does not start while an order has no known end, and it asks the broker for open orders before it sends one.
 
 With `--dry-run`, recovery does not ask the broker about single orders and adds nothing to the log.
 
@@ -112,7 +128,7 @@ Expected action: `Restart`, after confirming the broker has no unexpected open o
 
 Audit log includes `order_submitted`, but no fill or completion event.
 
-Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, `recover` without `--dry-run` looks the order up first and adds its end to the log, and the action is `Restart` when it is over. An order without a client order id in the log cannot be looked up and stays in `ManualReview`. Otherwise check broker order status. If filled, update expectations from broker positions. If still open and not wanted, cancel it before restarting.
+Expected action: `ManualReview`. With the `write_ahead_logging` feature and a broker, `recover` without `--dry-run` looks the order up first and adds its end to the log, and the action is `Restart` when it is over. An order without a client order id in the log cannot be looked up and stays in `ManualReview`. Otherwise [settle the order](#settle-an-order). If it is still open and not wanted, cancel it first.
 
 ### Broker has an orphan order
 

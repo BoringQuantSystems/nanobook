@@ -67,12 +67,17 @@ Known limits:
 - The account can hold US-dollar stocks only. With an option, a bond, a stock in another
   currency or a symbol of more than 8 bytes, `run`, `positions` and `reconcile` stop and
   name that position. `recover` leaves it out, with a warning in the log.
-- After an order without a known end, `run` and `recover` wait three seconds before they
-  read the open orders. They do not see an order that reaches the broker later than that.
-  When a run sees no open order in that symbol, the log counts the old order as over, and
-  `recover` and `kill` do not name it again. If you doubt it, look in TWS.
+- **After a crash, an order can reach the broker late.** While the log has an order of the
+  account without a known end, no run starts, also not with `--force`. `recover` asks the
+  broker for the end. When the broker does not list the order, only a person can decide, with
+  `rebalancer settle`. When that person is wrong, a second order for the same shares can
+  follow: with `--force`, a run looks for open orders only once. So look for open orders in
+  TWS before you settle, and again before the next run. An audit log that was moved or
+  deleted cannot stop a run.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
-  three seconds apart. It does not see an order that reaches the broker later than that.
+  three seconds apart. It does not see an order that reaches the broker later than that,
+  and can then exit with 0. The default build does not ask the broker at all: its exit code 0
+  says only that the log has no order without a known end.
   It cancels only the orders of its own client id. Orders of TWS and of other programs
   stay open, and `kill` gives a warning with their number, or says that it could not
   read them. Client id 0 is an exception: when TWS gave an order from its own window an
@@ -98,6 +103,7 @@ A run does not start, or stops before the first order, when:
 
 - the account has an open order in a symbol of the run, from any program or by hand,
   also one that IBKR holds as inactive;
+- the audit log has an order of the account without a known end;
 - the open orders, the positions or a price cannot be read;
 - a quote is older than `quote_staleness_threshold_sec`, also after the prompt. Without
   a live bid or ask, the time of the last trade counts;
@@ -111,7 +117,8 @@ position, and one opens the new position after all closing trades. Both count fo
 Between two orders:
 
 - An order with an unknown end stops the run. It is never sent again. The audit log
-  gets `order_unconfirmed`. Check the account, then use `rebalancer recover`.
+  gets `order_unconfirmed`. The next run does not start before the end is known: use
+  `rebalancer recover`, and `rebalancer settle` when the broker cannot tell.
 - When a trade that closes a position does not fill completely, no new position is
   opened in this run (`order_skipped`).
 - When an order is refused, cancelled or partly filled, the run goes on, but it ends
@@ -127,6 +134,7 @@ rebalancer run target.json              # Plan, confirm, execute
 rebalancer run target.json --force      # No confirmation prompt (automation)
 rebalancer reconcile target.json        # Compare actual and target positions
 rebalancer recover target.json          # Recover after a crash from the audit log
+rebalancer settle                       # Say which orders without a known end are over
 rebalancer kill                         # Stop a running rebalancer and check for open orders
 ```
 

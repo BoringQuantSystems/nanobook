@@ -661,19 +661,11 @@ fn test_broker_reconciliation_incomplete_intent_not_found() {
     // Reconstruct state
     let (state, _) = reconstruct_state(&audit_path).unwrap();
 
-    // Run reconciliation (this should not find the order and append OrderFailed)
-    let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-
-    // Reconciliation should succeed
-    if let Err(e) = result {
-        panic!("Reconciliation failed: {:?}", e);
-    }
-
-    // Verify audit log was updated with OrderFailed event
-    let audit_contents = fs::read_to_string(&audit_path).unwrap();
-    assert!(audit_contents.contains("order_failed"));
-    assert!(audit_contents.contains("not_found_at_broker"));
-    assert!(audit_contents.contains("reconciled"));
+    // Run reconciliation. It cannot know that the order was not sent.
+    let before = fs::read_to_string(&audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("test_client_123"), "{error}");
+    assert_eq!(fs::read_to_string(&audit_path).unwrap(), before);
 }
 
 #[cfg(feature = "write_ahead_logging")]
@@ -752,22 +744,16 @@ fn test_broker_reconciliation_mixed_intents() {
     // Run reconciliation
     let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
 
-    // Reconciliation should succeed (only MSFT is incomplete)
-    assert!(result.is_ok());
-
-    // MSFT (25 shares) is incomplete and no open order started at 25 shares,
-    // so it is marked failed. The 25 filled plus 25 open order is a 50-share order.
+    // The broker lists the AAPL order. The 25 open shares of it are not the
+    // order for 25 MSFT, which stays without an end.
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("MSFT: the broker does not list order client_msft_456"),
+        "{error}"
+    );
+    assert!(!error.contains("AAPL"), "{error}");
     let events = nanobook_rebalancer::audit::parse_audit_events(&audit_path).unwrap();
-    let last = events.last().unwrap();
-    assert_eq!(last.event, "order_failed");
-    assert_eq!(
-        last.data.get("symbol").and_then(|v| v.as_str()),
-        Some("MSFT")
-    );
-    assert_eq!(
-        last.data.get("reason").and_then(|v| v.as_str()),
-        Some("not_found_at_broker")
-    );
+    assert_eq!(events.len(), 4);
 }
 
 #[cfg(feature = "write_ahead_logging")]
@@ -962,7 +948,7 @@ fn reconcile_reports_a_submitted_order_that_the_broker_lists_no_more() {
 
 #[cfg(feature = "write_ahead_logging")]
 #[test]
-fn reconcile_appends_submitted_and_failed_in_sequence() {
+fn reconcile_appends_what_it_found_and_names_the_rest() {
     use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
 
     let dir = tempfile::tempdir().unwrap();
@@ -981,30 +967,21 @@ fn reconcile_appends_submitted_and_failed_in_sequence() {
         client_order_id: Some("a".to_string()),
     }]);
     let (state, _) = reconstruct_state(&audit_path).unwrap();
-    reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("MSFT"), "{error}");
     let events = parse_audit_events(&audit_path).unwrap();
-    assert_eq!(
-        events[3..]
-            .iter()
-            .map(|e| e.sequence_number.unwrap())
-            .collect::<Vec<_>>(),
-        vec![4, 5]
-    );
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].sequence_number, Some(4));
     assert_eq!(events[3].event, "order_submitted");
     assert_eq!(
         events[3].data.get("symbol").and_then(|v| v.as_str()),
         Some("AAPL")
     );
-    assert_eq!(events[4].event, "order_failed");
-    assert_eq!(
-        events[4].data.get("symbol").and_then(|v| v.as_str()),
-        Some("MSFT")
-    );
 }
 
 #[cfg(feature = "write_ahead_logging")]
 #[test]
-fn reconcile_appends_failed_when_broker_has_no_open_orders() {
+fn reconcile_appends_nothing_when_the_broker_lists_no_order() {
     use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1015,17 +992,10 @@ fn reconcile_appends_failed_when_broker_has_no_open_orders() {
         .build();
     broker.connect().unwrap();
     let (state, _) = reconstruct_state(&audit_path).unwrap();
-    reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
-    let events = parse_audit_events(&audit_path).unwrap();
-    assert_eq!(
-        events[3..]
-            .iter()
-            .map(|e| e.sequence_number.unwrap())
-            .collect::<Vec<_>>(),
-        vec![4, 5]
-    );
-    assert_eq!(events[3].event, "order_failed");
-    assert_eq!(events[4].event, "order_failed");
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("AAPL") && error.contains("MSFT"), "{error}");
+    assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 3);
 }
 
 #[cfg(feature = "write_ahead_logging")]
@@ -1224,15 +1194,25 @@ audit_file = "audit.jsonl"
     }
     let mut broker = MockBroker::builder().build();
     broker.connect().unwrap();
+    // Not listed: no proof of anything.
+    let error = run_recover(&config, &spec, false, Some(&broker)).unwrap_err();
+    assert!(error.to_string().contains("rebalancer settle"), "{error}");
+    assert_eq!(parse_audit_events(&config.audit_path()).unwrap().len(), 2);
+
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(7),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Filled,
+        filled_quantity: 50,
+        remaining_quantity: 0,
+        avg_fill_price_cents: 16_000,
+        client_order_id: Some("c".to_string()),
+    }]);
     run_recover(&config, &spec, false, Some(&broker)).unwrap();
     let events = parse_audit_events(&config.audit_path()).unwrap();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     let last = events.last().unwrap();
-    assert_eq!(last.event, "order_failed");
-    assert_eq!(
-        last.data.get("reason").and_then(|v| v.as_str()),
-        Some("not_found_at_broker")
-    );
+    assert_eq!(last.event, "order_filled");
     assert_eq!(
         last.data.get("reconciled").and_then(|v| v.as_bool()),
         Some(true)

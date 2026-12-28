@@ -778,6 +778,7 @@ rebalancer run target.json --force --cron-mode  # Reject a second run for a wind
 rebalancer reconcile target.json      # Compare actual vs target
 rebalancer recover target.json        # Recover from crash using audit log
 rebalancer recover target.json --dry-run  # Show the recovery plan only
+rebalancer settle                     # Say which orders without a known end are over
 rebalancer kill                       # SIGTERM the running rebalancer, check for dangling orders
 ```
 
@@ -787,7 +788,7 @@ All commands read `config.toml` from the current directory; `--config <path>` se
 
 The rebalancer and the broker adapters were tested with simulated brokers only; the current version was never run against a real account, live or paper. Read "What is not fully tested" in the [rebalancer README](../rebalancer/README.md) before you send an order.
 
-The rebalancer includes crash recovery via audit log reconstruction. After a process crash or TWS restart, use `rebalancer recover` to reconstruct state and determine the appropriate recovery action (Restart, Resume, ManualReview, or Rollback).
+The rebalancer includes crash recovery via audit log reconstruction. After a process crash or TWS restart, use `rebalancer recover` to reconstruct state and determine the appropriate recovery action (Restart, Resume, ManualReview, or Rollback). No run starts while the log has an order without a known end. When the broker cannot tell how it ended, look in TWS, then use `rebalancer settle`.
 
 ### target.json
 

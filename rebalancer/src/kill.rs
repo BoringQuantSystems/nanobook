@@ -34,8 +34,8 @@
 //! ```
 
 use crate::audit::{
-    AuditLog, EventAccounts, OPEN_ORDERS_CHECKED_EVENT, ORDER_SENDING_EVENT,
-    log_kill_completed_with_summary, log_kill_requested, open_orders_check_settles, same_account,
+    AuditLog, EventAccounts, ORDER_SENDING_EVENT, ORDER_SETTLED_EVENT,
+    log_kill_completed_with_summary, log_kill_requested, same_account,
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -59,8 +59,10 @@ pub struct DanglingOrder {
     pub account: Option<String>,
     /// Symbol of the order
     pub symbol: String,
-    /// IBKR order ID
+    /// IBKR order ID. 0 when the log does not show that the broker accepted it.
     pub ibkr_id: i32,
+    /// Id that the order carried. `None` in the log of an older version.
+    pub client_order_id: Option<String>,
     /// Action (buy/sell)
     pub action: String,
     /// Number of shares
@@ -69,6 +71,25 @@ pub struct DanglingOrder {
     pub limit_price_cents: i64,
     /// Timestamp when the order was submitted
     pub timestamp: OffsetDateTime,
+}
+
+impl std::fmt::Display for DanglingOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} {} @ ${:.2}, IBKR order number {}, id {}, sent at {}",
+            self.action,
+            self.shares,
+            self.symbol,
+            self.limit_price_cents as f64 / 100.0,
+            match self.ibkr_id {
+                0 => "unknown".to_string(),
+                id => id.to_string(),
+            },
+            self.client_order_id.as_deref().unwrap_or("unknown"),
+            crate::timestamp::to_rfc3339(self.timestamp),
+        )
+    }
 }
 
 /// Verify no dangling orders remain in the audit log.
@@ -80,8 +101,9 @@ pub struct DanglingOrder {
 /// - `order_intent` or `order_sending` without `order_submitted` or
 ///   `order_failed` after it: the end of the order is unknown. `ibkr_id` is 0.
 ///
-/// A later `open_orders_checked` settles an order of the same account when the
-/// broker showed no open order in that symbol. A later run alone settles nothing.
+/// A later `order_settled` ends the one order that it names. A later run settles
+/// nothing, also not when the broker showed it no open order: an order can still be
+/// on its way then.
 ///
 /// This reads only the audit log. It does not ask the broker.
 ///
@@ -106,7 +128,6 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
     struct Logged {
         order: DanglingOrder,
         run: usize,
-        client_order_id: Option<String>,
         submitted: bool,
     }
     let mut run = 0_usize;
@@ -133,9 +154,9 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
         // id belongs to the last order of the same run without one: a run sends
         // one order at a time.
         let answered = |logged: &[Logged]| match text("client_order_id") {
-            Some(id) => logged
-                .iter()
-                .rposition(|entry| is_own(entry) && entry.client_order_id.as_ref() == Some(&id)),
+            Some(id) => logged.iter().rposition(|entry| {
+                is_own(entry) && entry.order.client_order_id.as_ref() == Some(&id)
+            }),
             None => logged
                 .iter()
                 .rposition(|entry| is_own(entry) && entry.run == run && !entry.submitted),
@@ -145,7 +166,6 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
             "order_intent" | ORDER_SENDING_EVENT => logged.push(Logged {
                 order: dangling_order_from(&event, owner.clone())?,
                 run,
-                client_order_id: text("client_order_id"),
                 submitted: false,
             }),
             "order_failed" => {
@@ -163,7 +183,6 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                     None => logged.push(Logged {
                         order,
                         run,
-                        client_order_id: text("client_order_id"),
                         submitted: true,
                     }),
                 }
@@ -184,13 +203,28 @@ pub fn verify_no_dangling_orders(audit_path: &Path) -> Result<Vec<DanglingOrder>
                     logged.remove(index);
                 }
             }
-            OPEN_ORDERS_CHECKED_EVENT => logged.retain(|entry| {
-                !open_orders_check_settles(
-                    &event,
-                    entry.order.account.as_deref(),
-                    &entry.order.symbol,
-                )
-            }),
+            ORDER_SETTLED_EVENT => {
+                let named = dangling_order_from(&event, owner.clone())?;
+                let is_meant = |entry: &Logged| {
+                    is_own(entry)
+                        && entry.order.symbol == named.symbol
+                        && entry.order.client_order_id == named.client_order_id
+                        // Only these are left to tell orders without an id apart.
+                        && (named.client_order_id.is_some()
+                            || (entry.order.ibkr_id, entry.order.shares)
+                                == (named.ibkr_id, named.shares))
+                };
+                // Two runs for one target use the same id. The time tells them
+                // apart, unless it cannot be read.
+                let sent_at = text("sent_at").and_then(|ts| crate::timestamp::parse(&ts).ok());
+                let settled = logged
+                    .iter()
+                    .position(|entry| is_meant(entry) && Some(entry.order.timestamp) == sent_at)
+                    .or_else(|| logged.iter().position(is_meant));
+                if let Some(index) = settled {
+                    logged.remove(index);
+                }
+            }
             _ => {}
         }
     }
@@ -241,6 +275,7 @@ fn dangling_order_from(event: &Value, account: Option<String>) -> Result<Danglin
                 .and_then(|id| i32::try_from(id).ok())
                 .ok_or_else(|| Error::AuditValidation("an ibkr_id is out of range".into()))?,
         },
+        client_order_id: event["client_order_id"].as_str().map(str::to_string),
         action: text("action"),
         shares: event.get("shares").and_then(Value::as_i64).unwrap_or(0),
         limit_price_cents: f64_cents_checked(limit_dollars, "limit")
@@ -1945,19 +1980,20 @@ timeout_secs = {timeout_secs}
     }
 
     #[test]
-    fn a_start_check_settles_only_what_the_broker_no_longer_shows() {
+    fn a_start_check_settles_nothing() {
         let check = |fields: &str| {
             dangling_after(&format!(
                 r#"{{"event":"run_started","ts":"2024-01-02T00:00:00Z","account":"U1"}}
 {{"event":"open_orders_checked","ts":"2024-01-02T00:00:00Z",{fields}}}"#
             ))
         };
-        let settled = check(r#""account":"U1","count":0,"symbols":[]"#);
-        assert!(settled.is_empty(), "{settled:?}");
-        assert_eq!(check(r#""account":"U1","count":1,"symbols":["B"]"#), ["B"]);
-        // An order without a readable symbol can be any of them.
-        let unknown = check(r#""account":"U1","count":1,"symbols":[null]"#);
-        assert_eq!(unknown, ["A", "B", "C"]);
+        // An order that the broker does not show can still be on its way.
+        for symbols in ["", r#""B""#, "null"] {
+            let left = check(&format!(
+                r#""account":"U1","count":0,"symbols":[{symbols}]"#
+            ));
+            assert_eq!(left, ["A", "B", "C"]);
+        }
         // Orders of another account say nothing about this one.
         let other = check(r#""account":"U2","count":0,"symbols":[]"#);
         assert_eq!(other, ["A", "B", "C"]);
