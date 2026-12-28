@@ -644,6 +644,7 @@ oid = broker.submit_order("AAPL", "buy", 100, order_type="limit", limit_price_ce
                           client_order_id="rebalance-2026-02-08-AAPL")
 quote = broker.quote("AAPL")     # Dict with symbol, bid_cents, ask_cents, last_cents, volume
 
+# Only in a build with the `binance` feature, not in the wheels on PyPI.
 broker = nanobook.BinanceBroker(api_key, secret_key, testnet=True, quote_asset="USDT")
 ```
 

@@ -142,13 +142,15 @@ impl<'a> Market<'a> {
         self.outbox.sort_by_key(|(due, _)| *due);
     }
 
-    /// Only a status shows that a correction got lost. While another execution
-    /// is on its way, the wrong sum can agree with every status.
+    /// Only a status shows that a correction got lost. While an execution that
+    /// the tracker has not seen is on its way, the wrong sum can agree with every
+    /// status.
     fn hides_the_loss(&self, event: &OrderEvent) -> bool {
         let is_execution = |event: &OrderEvent| matches!(event, OrderEvent::Execution { .. });
         let is_correction =
             matches!(event, OrderEvent::Execution { id, .. } if !id.ends_with(".01"));
-        is_correction && self.outbox.iter().any(|(_, sent)| is_execution(sent))
+        let is_unseen = |event: &OrderEvent| is_execution(event) && !self.delivered.contains(event);
+        is_correction && self.outbox.iter().any(|(_, sent)| is_unseen(sent))
     }
 
     fn delay(&mut self) -> u64 {

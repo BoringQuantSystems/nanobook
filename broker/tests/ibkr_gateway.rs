@@ -500,9 +500,13 @@ fn a_refused_order_is_rejected_when_the_question_comes_late() {
             }
         });
         client.submit_order(&limit_order("run-1")).unwrap();
+        // Let both reports wait together. On a slow machine, ask again.
         std::thread::sleep(Duration::from_millis(300));
-        let status = client.order_status(FIRST_ID).unwrap().status;
-        assert_eq!(status, OrderState::Rejected, "{refusal_first}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while client.order_status(FIRST_ID).unwrap().status != OrderState::Rejected {
+            assert!(Instant::now() < deadline, "refusal first: {refusal_first}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

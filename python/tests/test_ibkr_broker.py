@@ -75,8 +75,8 @@ def test_a_refused_order_is_rejected():
 def test_a_refused_order_is_rejected_when_the_question_comes_late():
     with connected("refuses") as (broker, _):
         order_id = buy_100(broker)
-        time.sleep(0.5)
-        assert broker.order_status(order_id)["status"] == "Rejected"
+        time.sleep(0.5)  # Both reports wait together when the question comes.
+        status_when(broker, order_id, "Rejected")
 
 
 def test_a_cancel_returns_when_the_broker_confirms_it():

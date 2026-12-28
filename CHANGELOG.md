@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
 ## [0.20.1] - 2026-12-28
 
 This release brings the rebuilt order handling to the Python package. The order book, the
@@ -37,7 +39,8 @@ The methods and their arguments stay the same. Their behavior changes:
   Before, they mixed the accounts. The Python package has no way to select an account yet.
 
 `BinanceBroker` is not in the wheels on PyPI, in this version and in earlier ones. It exists
-only in a build with the `binance` feature. The type stub now says so.
+only in a build with the `binance` feature. The type stub no longer declares it, so a type
+checker now finds its use with a wheel from PyPI.
 
 ### nanobook-broker 0.11.1, nanobook-rebalancer 0.11.1
 
@@ -45,7 +48,8 @@ only in a build with the `binance` feature. The type stub now says so.
   when the program asked for the status only after the refusal. `execute_limit_order` could
   return `OrderUnconfirmed` for such an order.
 - When a fill arrived while earlier reports still disagreed, the adapter did not wait the
-  full two seconds for the final status. In very rare cases it returned `OrderUnconfirmed`
+  full two seconds for the final status. The same happened after a correction of only the
+  price. In very rare cases it returned `OrderUnconfirmed`
   too early.
 - When the connection was lost at a bad moment, broker 0.11.0 could return a wrong number of
   shares as the final result, without an error. The result is now `ConnectionLost`. There

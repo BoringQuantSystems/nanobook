@@ -713,6 +713,7 @@ fn settle(
         (
             tracker.end(),
             tracker.executed(),
+            tracker.avg_price(),
             is_contradictory,
             has_final_status,
         )
@@ -720,8 +721,8 @@ fn settle(
     let mut last_end = end_of(tracker);
     loop {
         // The wait starts again when an order fills or ends after an early
-        // refusal, when a fill or a correction changes the shares, or when the
-        // final status comes. The late reports of the real end are still to
+        // refusal, when a fill or a correction changes the shares or the price, or
+        // when the final status comes. The late reports of the real end are still to
         // come.
         let end = end_of(tracker);
         if end != last_end {
@@ -1915,6 +1916,22 @@ mod tests {
         let report = s.run(100.0, 30_000).unwrap();
         assert_eq!(report.outcome, OrderOutcome::Filled);
         assert_eq!(report.commission, 3.0);
+    }
+
+    /// The corrected status needs the same time as any other late report.
+    #[test]
+    fn a_price_correction_in_the_settle_time_has_time_for_its_status() {
+        let mut s = script(vec![
+            (100, exec("a.1.01", 60.0, 10.0)),
+            (100, exec("b.1.01", 40.0, 10.0)),
+            (100, status("Filled", 100.0, 10.0)),
+            (100, fee("a.1.01", 1.0)),
+            (1_000, exec("b.1.02", 40.0, 11.0)),
+            (1_000, fee("b.1.02", 1.0)),
+            (2_500, status("Filled", 100.0, 10.4)),
+        ]);
+        let report = s.run(100.0, 30_000).unwrap();
+        assert!((report.avg_price - 10.4).abs() < 1e-9);
     }
 
     /// The time for late reports starts again when the end changes.

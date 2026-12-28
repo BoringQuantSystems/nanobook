@@ -11,7 +11,7 @@ use crate::types::parse_symbol;
 ///
 /// Tested with a simulated gateway only, never with a real account, live or
 /// paper. A login with more than one account is not supported: ``positions``
-/// and ``account`` then raise ``RuntimeError``.
+/// and ``account`` raise ``RuntimeError`` when the answer names a second account.
 ///
 /// Args:
 ///     host: TWS/Gateway hostname (e.g., "127.0.0.1")
@@ -110,9 +110,11 @@ impl PyIbkrBroker {
     /// Returns the broker-assigned order ID. The order is sent, not yet
     /// accepted: ``order_status`` tells what became of it.
     ///
-    /// Raises ``RuntimeError`` when the order was not sent, and also when the
-    /// connection failed during the send. The text of the second case says
-    /// that the order may still be live.
+    /// Raises ``ValueError`` for an unknown side or order type, a missing
+    /// price, or an invalid symbol or client order ID. Raises ``RuntimeError``
+    /// when the broker refuses to send the order, and when the connection failed
+    /// during the send. The text of the last case says that the order may still
+    /// be live.
     #[pyo3(signature = (symbol, side, quantity, order_type="market", limit_price_cents=None, client_order_id=None, stop_price_cents=None))]
     // The argument list is the Python-facing keyword API, so it is shaped by
     // what callers type rather than by Rust ergonomics. Collapsing it into a
