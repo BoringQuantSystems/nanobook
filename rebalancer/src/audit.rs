@@ -618,6 +618,14 @@ impl AuditLog {
             opts.mode(0o600);
         }
         let file = opts.open(path)?;
+        // A file that is on the disk is lost all the same when the names of its new
+        // directories are not.
+        let workdir = workdir.canonicalize()?;
+        let path_on_disk = path.canonicalize()?;
+        let is_inside = |entry: &&Path| **entry != workdir && entry.starts_with(&workdir);
+        for entry in path_on_disk.ancestors().take_while(is_inside) {
+            sync_directory_of(entry)?;
+        }
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -796,6 +804,31 @@ impl AuditLog {
     pub fn validate_checkpoints(&mut self) -> Result<()> {
         let events = parse_audit_events(&self.path)?;
         validate_checkpoints_from_parsed(&events)
+    }
+}
+
+/// Bring the name of `path` in its directory to the disk.
+///
+/// A sync of the file itself does not do that. Windows has no such call, and some
+/// file systems, such as network ones, refuse it.
+pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let parent = match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    };
+    match fs::File::open(parent)?.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
     }
 }
 
@@ -1767,6 +1800,17 @@ pub fn log_idempotency_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_directory_of_a_file_is_brought_to_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_directory_of(&dir.path().join("file")).unwrap();
+        // The working directory.
+        sync_directory_of(Path::new("file")).unwrap();
+        if cfg!(unix) {
+            assert!(sync_directory_of(&dir.path().join("missing/file")).is_err());
+        }
+    }
 
     #[test]
     fn an_event_after_a_failed_write_gets_its_own_line() {

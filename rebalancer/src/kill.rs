@@ -823,10 +823,11 @@ impl Found {
         };
         Err(Error::Aborted(format!(
             "{before}The rebalancer that is gone did not have the configuration of this kill. It \
-             had {}. So its orders were not checked and can still be open. Look in the broker's \
-             own interface and cancel what is open there. {next}If its orders are over and {pid} or {pid}.scope is still there, \
+             had {}. So its orders were not checked and can still be open. {}. {next}If its \
+             orders are over and {pid} or {pid}.scope is still there, \
              remove both files",
             self.not_checked.join("; and another one had "),
+            pid_file::LOOK_FIRST,
             pid = pid_file::DEFAULT_PID_FILE,
         )))
     }
@@ -1029,6 +1030,14 @@ pub(crate) fn cancel_and_account_for(
 #[cfg(feature = "guaranteed_kill_switch")]
 fn cancel_with_ibkr(config: &Config) -> Result<ForcefulCancelReport> {
     const CONNECT_ATTEMPTS: usize = 3;
+    // A kill that cannot stop a rebalancer there does nothing at the broker either.
+    if cfg!(windows) {
+        return Err(Error::Aborted(
+            "The kill switch does not work on Windows. No order was cancelled: stop the \
+             rebalancer and cancel its orders in the broker's own interface"
+                .into(),
+        ));
+    }
     let mut broker = IbkrBroker::new(
         &config.connection.host,
         config.connection.port,

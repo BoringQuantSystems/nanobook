@@ -157,7 +157,9 @@ A run exits with 1 when an order was refused, cancelled, partly filled or skippe
 when the end of an order is unknown.
 
 `rebalancer kill` exits 3 when an order of its own client id stays open, or when an order
-in the log has no known end. Open orders of TWS or of other programs give a warning only.
+has no known end. The default build looks for that end in the log only; a build with
+`guaranteed_kill_switch` also asks the broker. Open orders of TWS or of other programs
+give a warning only.
 In the default build, it also exits 3 when the process does not exit in time; a build with
 `guaranteed_kill_switch` stops such a process by force and goes on. When no rebalancer
 runs, the default build also exits 3. A build with `guaranteed_kill_switch` then still
@@ -181,8 +183,9 @@ one, or none. The second one also stays while the audit log has an order without
 end. `run`, `recover` and `settle` with another configuration then stop with exit code 3,
 until `recover` or `settle` with that configuration has found an end for each of its
 orders. When the second file is missing or cannot be read, no configuration can do that:
-look at the broker first, then remove both files. Version 0.10.2 and older have neither, so this `kill` cannot stop
-them: stop the old rebalancer and check its open orders **before** you upgrade.
+look at the broker first, until each order of that run is over, then remove both files.
+Version 0.10.2 and older have neither, so this `kill` cannot stop them: stop the old
+rebalancer and check its open orders **before** you upgrade.
 
 ## Limit prices
 

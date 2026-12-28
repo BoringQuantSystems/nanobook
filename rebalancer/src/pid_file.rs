@@ -99,6 +99,10 @@ impl Scope {
             audit_log: audit_log.to_string_lossy().into_owned(),
         })
     }
+
+    pub(crate) fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|error| Error::Audit(error.into()))
+    }
 }
 
 impl Scope {
@@ -141,7 +145,7 @@ pub(crate) fn write_scope(pid_path: &Path, scope: &Scope) -> Result<()> {
 
     let path = scope_path(pid_path);
     let tmp = with_suffix(&path, ".tmp");
-    let text = serde_json::to_string(scope).map_err(|error| Error::Audit(error.into()))?;
+    let text = scope.to_json()?;
     let write = || {
         // An old file keeps its permissions, so it goes first.
         remove_if_there(&tmp)?;
@@ -154,13 +158,21 @@ pub(crate) fn write_scope(pid_path: &Path, scope: &Scope) -> Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        // Without this, a power cut can take the new name of the file away.
+        crate::audit::sync_directory_of(&path)
     };
     write().map_err(|error| {
         let _ = fs::remove_file(&tmp);
         Error::Audit(error)
     })
 }
+
+/// What must come before a person removes the files. They hold back a start that
+/// does not know the log of the earlier run.
+pub(crate) const LOOK_FIRST: &str = "Start nothing yet. In the broker's own interface, cancel \
+    what is open, and make sure that each order of the earlier rebalancer is over. One that was \
+    sent just before its end can still arrive";
 
 /// Refuse a start while the files that a program left say another scope, or none
 /// that can be read. Its orders can be live, and nothing else names it.
@@ -181,8 +193,8 @@ fn refuse_foreign_leftovers(pid_path: &Path, scope: Option<&Scope>) -> Result<bo
             return Err(Error::Aborted(format!(
                 "An earlier rebalancer left {pid} or {pid}.scope in this directory, but \
                  {pid}.scope is missing or cannot be read. So its account and its audit log are \
-                 not known, and its orders can still be open. Look in the broker's own interface, \
-                 cancel what is open there, then remove {pid} and {pid}.scope"
+                 not known, and its orders can still be open. {LOOK_FIRST}, then remove {pid} and \
+                 {pid}.scope"
             )));
         }
     };
@@ -191,8 +203,7 @@ fn refuse_foreign_leftovers(pid_path: &Path, scope: Option<&Scope>) -> Result<bo
         "The last rebalancer in this directory crashed, was stopped by force, or ended with an \
          order that has no known end. It had {had}. That is not the configuration of this \
          command, and its orders can still be open. Run `rebalancer recover` or `rebalancer settle` with the configuration file of that \
-         rebalancer. Without that file, look in the broker's own interface, cancel what is open \
-         there, then remove {pid} and {pid}.scope"
+         rebalancer. Without that file: {LOOK_FIRST}, then remove {pid} and {pid}.scope"
     )))
 }
 
@@ -446,10 +457,8 @@ impl PidFileGuard {
             return Err(lock_error(error, &path));
         }
         let crashed = refuse_foreign_leftovers(&path, scope)?;
-        if let Some(scope) = scope {
-            write_scope(&path, scope)?;
-        }
-        if let Err(error) = write_pid_file(&path) {
+        let written = scope.map_or(Ok(()), |scope| write_scope(&path, scope));
+        if let Err(error) = written.and_then(|()| write_pid_file(&path)) {
             // Nothing was sent. Only the scope of a crash has to stay.
             if scope.is_some() && !crashed {
                 let _ = fs::remove_file(scope_path(&path));

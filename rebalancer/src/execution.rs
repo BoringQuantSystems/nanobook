@@ -175,12 +175,18 @@ pub fn remaining_orders_after(current_index: usize, total_orders: usize) -> usiz
 
 /// Derive the stable broker-side idempotency key for a computed rebalance order.
 ///
+/// `sender` tells apart the rebalancers that can trade in one account. A run gives
+/// its account, gateway, client id and audit log. Without them, two rebalancers
+/// with one target would send orders with equal ids, and the end of the one
+/// would count as the end of the other.
+///
 /// Trades on the short side have a scope of their own. When a position changes
 /// from long to short, the order that closes it and the order that opens the new
 /// one have the same symbol and side, and can have the same size.
 pub fn derive_client_order_id(
     target: &TargetSpec,
     order: &RebalanceOrder,
+    sender: &str,
 ) -> Result<ClientOrderId> {
     let side = action_to_side(order.action);
     let qty = u64::try_from(order.shares)
@@ -189,6 +195,8 @@ pub fn derive_client_order_id(
     if matches!(order.action, Action::SellShort | Action::BuyCover) {
         scope.push_str("\0short");
     }
+    scope.push_str("\0sender\0");
+    scope.push_str(sender);
 
     Ok(ClientOrderId::derive(
         &scope,
@@ -305,10 +313,9 @@ pub fn run_with_client(
 ) -> Result<()> {
     // Hold the PID guard before the completed-window check. Checked first, two
     // cron callers could both pass it and the second would submit the same window again.
-    let _pid_guard = crate::pid_file::PidFileGuard::create_for(
-        workdir.join(crate::pid_file::DEFAULT_PID_FILE),
-        config,
-    )?;
+    let pid_path = workdir.join(crate::pid_file::DEFAULT_PID_FILE);
+    let sender = crate::pid_file::Scope::new(config, &pid_path)?.to_json()?;
+    let _pid_guard = crate::pid_file::PidFileGuard::create_for(pid_path, config)?;
 
     if opts.cron_mode {
         let audit_path = resolve_audit_path(config, workdir);
@@ -605,7 +612,7 @@ pub fn run_with_client(
 
         submitted += 1;
 
-        let client_order_id = derive_client_order_id(target, order)?;
+        let client_order_id = derive_client_order_id(target, order, &sender)?;
         let order_sequence = next_checkpoint_sequence(&mut checkpoint_sequence);
 
         let execution_result = execute_order_with_write_ahead(

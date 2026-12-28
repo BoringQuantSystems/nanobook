@@ -91,6 +91,9 @@ prices with two decimals.
   It now has the time of that trade, and a halted share has no quote.
 - `positions` left out some positions without a way to see them. The new `all_positions`
   names them.
+- `find_order` took an order of another API client with the same client order id for the one
+  that it was asked for. It is now an error when an open order or an execution is from another
+  client. IBKR does not name the client of a completed order, so use each id for one client.
 - `find_order` mixed the fills of two finished orders with the same client order id. That
   is now an error, also for two open orders. It no longer counts the fills of another
   account of the same login, or of an option or a stock in another currency. An order that
@@ -240,6 +243,13 @@ prices with two decimals.
   stays after a crash, and while the log has an order without a known end. It then stops
   `run`, `recover` and `settle` with another configuration, because the orders of the
   earlier run need a look first.
+- Two rebalancers with one target in one account, but with other client ids or audit logs,
+  gave their orders the same client order ids. `recover` and `kill` could then take the end of
+  the order of one for the end of the order of the other. The ids now differ.
+- After a power cut, a new audit log or `rebalancer.pid.scope` could be missing, because only
+  the file was brought to the disk and not its name in the directory.
+- On Windows, a `kill` with `guaranteed_kill_switch` that found no rebalancer asked the broker
+  to cancel orders, although `kill` does not work there. It now does nothing and says so.
 - The audit log could be made outside the working directory with a path such as
   `new/../../logs`, when `new` did not exist yet, or with a link to a missing file.
 - A `kill` that could not write the audit log, for example on a full disk, ended before it
@@ -311,8 +321,11 @@ prices with two decimals.
   then run `rebalancer settle`.
 - The rebalancer 0.10.2 and older never writes `rebalancer.pid`, so a normal upgrade finds
   none. When your own program wrote one there, for example with `write_pid_file`, every start
-  and `kill` fail until it is gone. Look at the broker first and cancel what is open there,
-  then remove `rebalancer.pid`.
+  and `kill` fail until it is gone. Look at the broker first, cancel what is open there and
+  make sure that each order is over, then remove `rebalancer.pid`.
+- Before you go back to an older rebalancer, run `rebalancer recover` or `rebalancer settle`
+  of this version until each order in the audit log has its end. The older version ignores an
+  order without a known end and can send it again.
 - Give each account its own working directory. Two accounts in one directory can block each
   other (see below).
 
@@ -326,8 +339,10 @@ prices with two decimals.
   crash or a forced stop, and while an order of that run has no known end. `recover` or
   `settle` with the configuration of that run removes them, when each of its orders is over;
 - you write or copy `rebalancer.pid` yourself: when `rebalancer.pid.scope` is missing or
-  cannot be read, `run`, `recover`, `settle` and `kill` fail. Look at the broker, then remove
-  both files;
+  cannot be read, `run`, `recover`, `settle` and `kill` fail. Look at the broker, until each
+  order of the earlier run is over, then remove both files;
+- you call `derive_client_order_id`: it also takes the sender. The client order ids of a run
+  now depend on its account, gateway, client id and audit log;
 - you call `PidFileGuard::create`: it now also fails while a `rebalancer.pid.scope` is there.
   `PidFileGuard::create_for` is new and takes the configuration;
 - you build a `DanglingOrder`: it has the new field `client_order_id`;

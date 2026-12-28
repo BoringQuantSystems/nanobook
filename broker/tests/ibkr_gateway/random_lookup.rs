@@ -360,6 +360,12 @@ fn check_lookup(
             let filled = found.filled_quantity;
             let is_price_right = [0, 5_050].contains(&found.avg_fill_price_cents)
                 && (filled > 0 || found.avg_fill_price_cents == 0);
+            // The order of another client is no answer. IBKR does not name the client
+            // in a completed record, so only one without a fill can look like ours.
+            let can_be_ours = |seen: &&Seen| {
+                let order = now(seen);
+                order.client == CLIENT_ID || (order.is_recorded && order.fills.is_empty())
+            };
             let fits = |seen: &&Seen| {
                 let moments = &now(seen).recent;
                 // Until the correction arrives, IBKR shows the old number of a
@@ -398,7 +404,7 @@ fn check_lookup(
             if !is_price_right {
                 return Err("the answer has the price of the fills");
             }
-            if before.iter().filter(fits).count() == 0 {
+            if before.iter().filter(can_be_ours).filter(fits).count() == 0 {
                 return Err("the answer fits an order");
             }
             Ok(())
@@ -414,6 +420,18 @@ fn check_lookup(
                 return Err("one order alone is never ambiguous");
             }
             Ok(())
+        }
+        Err(error) if error.contains("not by client") => {
+            let was_seen = |seen: &Seen| {
+                let order = now(seen);
+                let was_open = |m: &Moment| matches!(m.life, Life::Held | Life::Working);
+                order.client != CLIENT_ID
+                    && (!order.fills.is_empty() || order.recent.iter().any(was_open))
+            };
+            match before.iter().any(was_seen) {
+                true => Ok(()),
+                false => Err("only the order of another client is refused for its client"),
+            }
         }
         Err(error)
             if error.contains("no settled record")

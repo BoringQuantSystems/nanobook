@@ -47,6 +47,7 @@ Recovery waits three seconds before it reads the open orders, because such an or
 
 For each order that was sent, or about to be sent, without a known end in the log, recovery asks the broker with the client order id of that order, never by quantity:
 
+- An open order or an execution with this id is from another API client: it proves nothing about the order in the log, so recovery ends with an error. A run of this version gives its orders ids that no rebalancer with another configuration uses. An older version did not, and IBKR does not name the client of a completed order. When two rebalancers of an older version traded one account with one target, look up such orders by hand.
 - The log has no client order id for the order, because an older version wrote it: the broker is not asked, nothing is added, and the result is `ManualReview`. Look the order up in the broker's own interface.
 - The order is live, or IBKR holds it as inactive: `order_submitted` is added to the log if it is missing, and the result is `ManualReview`. Run recovery again when the order is over.
 - The order ended: `order_filled` with the filled quantity is added, and `order_submitted` if it is missing.

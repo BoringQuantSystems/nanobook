@@ -1165,6 +1165,10 @@ impl IbkrClient {
     ///
     /// # Errors
     ///
+    /// Also when an open order or an execution with this client order id is from
+    /// another API client. IBKR does not name the client of a completed order. So
+    /// the id must be one that only this client uses.
+    ///
     /// Also when the order was open during the look and IBKR does not tell how it
     /// ended, when the executions hold more shares than an open order or a completed
     /// record can have, and when several orders carry the client order id and one answer cannot
@@ -1270,7 +1274,28 @@ impl IbkrClient {
         if open.len() > 1 {
             return Err(ambiguous(symbol, client_order_id, open.len()));
         }
+        if let Some(order) = open.first() {
+            self.require_own(symbol, client_order_id, order.client_id)?;
+        }
         Ok(open.pop())
+    }
+
+    /// Refuse an order that another API client sent with the id of ours. It proves
+    /// nothing about ours, which can still be on its way.
+    fn require_own(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+        sender: i32,
+    ) -> Result<(), BrokerError> {
+        if sender == self.client_id {
+            return Ok(());
+        }
+        Err(BrokerError::Order(format!(
+            "an order in {symbol} with the client order id {client_order_id} was sent by API \
+             client {sender}, not by client {}: look it up in TWS",
+            self.client_id
+        )))
     }
 
     /// Executions of the current day for one client order id, and IBKR's own
@@ -1303,6 +1328,7 @@ impl IbkrClient {
                 // reports of the whole login.
                 && self.is_our_account(&data.execution.account_number)
             {
+                self.require_own(symbol, client_order_id, data.execution.client_id)?;
                 perm_ids.insert(data.execution.perm_id);
                 fills.apply(&OrderEvent::Execution {
                     id: data.execution.execution_id.clone(),

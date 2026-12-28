@@ -18,6 +18,10 @@ fn target_spec() -> TargetSpec {
 }
 
 fn rebalance_ids(target: &TargetSpec) -> Vec<String> {
+    rebalance_ids_of(target, "client 1")
+}
+
+fn rebalance_ids_of(target: &TargetSpec, sender: &str) -> Vec<String> {
     let current = vec![CurrentPosition {
         symbol: Symbol::new("AAPL"),
         quantity: 100,
@@ -36,7 +40,7 @@ fn rebalance_ids(target: &TargetSpec) -> Vec<String> {
     orders
         .iter()
         .map(|order| {
-            derive_client_order_id(target, order)
+            derive_client_order_id(target, order, sender)
                 .unwrap()
                 .as_str()
                 .to_string()
@@ -53,6 +57,18 @@ fn idempotency_same_target_spec_yields_same_client_order_ids() {
 
     assert!(!first.is_empty());
     assert_eq!(first, second);
+}
+
+/// Two rebalancers in one account can have the same target. The broker must not
+/// show the order of one as the order of the other.
+#[test]
+fn idempotency_another_sender_has_other_client_order_ids() {
+    let target = target_spec();
+    let ids = rebalance_ids(&target);
+    let of_other = rebalance_ids_of(&target, "client 2");
+
+    assert_eq!(ids.len(), of_other.len());
+    assert!(ids.iter().all(|id| !of_other.contains(id)));
 }
 
 #[test]

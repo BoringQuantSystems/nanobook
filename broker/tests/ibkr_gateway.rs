@@ -1133,6 +1133,36 @@ fn a_lookup_refuses_orders_that_share_a_client_order_id() {
     assert_eq!(one.filled_quantity, 100);
 }
 
+/// The orders of another client prove nothing about ours with the same id, which can
+/// still be on its way.
+#[test]
+fn a_lookup_never_takes_the_order_of_another_client() {
+    let (client, _) = connect(|gw, req| match req[0].as_str() {
+        ALL_OPEN_ORDERS => {
+            gw.open_order(CLIENT_ID + 1, 7, "DU1", "open-elsewhere", "Submitted");
+            gw.send("53|1|");
+        }
+        EXECUTIONS => {
+            gw.execution(CLIENT_ID + 1, 8, "E8", 100, "filled-elsewhere");
+            gw.execution(CLIENT_ID, 9, "E9", 100, "ours");
+            gw.send(&format!("55|1|{}|", req[2]));
+        }
+        COMPLETED_ORDERS => {
+            let perm = perm_id(CLIENT_ID + 1, 8).to_string();
+            gw.completed_order_with("filled-elsewhere", "Filled", 100, &perm);
+            gw.completed_order(9, "ours", "Filled", 100);
+            gw.send("102|");
+        }
+        _ => {}
+    });
+    for id in ["open-elsewhere", "filled-elsewhere"] {
+        let error = client.find_order(&aapl(), id).unwrap_err().to_string();
+        assert!(error.contains("not by client"), "{error}");
+    }
+    let ours = client.find_order(&aapl(), "ours").unwrap().unwrap();
+    assert_eq!(ours.filled_quantity, 100);
+}
+
 /// The answer for the client order id "late". The server shows `opened` only
 /// after it was asked for the completed orders.
 fn find_late(

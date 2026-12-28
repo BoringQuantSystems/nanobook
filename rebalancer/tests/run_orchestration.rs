@@ -423,6 +423,55 @@ fn confirm_no_places_no_orders() {
     );
 }
 
+/// Two rebalancers with one target, account and symbol list. Each must find its own
+/// orders at the broker, never those of the other.
+#[test]
+fn rebalancers_that_differ_send_orders_with_other_ids() {
+    let ids_of = |change: fn(&mut Config)| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        change(&mut config);
+        let shutdown = ShutdownFlag::new();
+        let filled = || (0..3).map(|_| ExecOutcome::Filled).collect();
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), filled());
+            run_with_client(
+                &config,
+                &spec_three(),
+                &opts(true, false, false),
+                &broker,
+                &shutdown,
+                dir.path(),
+                &mut || Ok(true),
+            )
+            .unwrap();
+            let mut ids: Vec<String> = parse_audit_events(&config.audit_path())
+                .unwrap()
+                .iter()
+                .filter_map(|event| event.data["client_order_id"].as_str())
+                .map(str::to_string)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            runs.push(ids);
+        }
+        // A second run of the same rebalancer adds no new id.
+        assert_eq!(runs[0], runs[1]);
+        assert_eq!(runs[0].len(), 3);
+        runs.remove(0)
+    };
+    // Each has a directory, and so an audit log, of its own.
+    let all = [
+        ids_of(|_| {}),
+        ids_of(|_| {}),
+        ids_of(|config| config.connection.client_id += 1),
+    ]
+    .concat();
+    let different: std::collections::HashSet<_> = all.iter().collect();
+    assert_eq!(different.len(), all.len());
+}
+
 #[test]
 fn dry_run_places_no_orders_and_skips_confirm() {
     let dir = tempfile::tempdir().unwrap();

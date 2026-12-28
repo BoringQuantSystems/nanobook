@@ -25,7 +25,7 @@ normally. Treat live execution on Windows as unsupported until this gap closes.
 2. Check in the broker's own interface that no order is open.
 3. Replace the program for `run`, `recover` and `kill` at the same time.
 
-The same holds when you go back to an older version.
+When you go back to an older version, there is one more step. The older version starts also when the audit log has an order without a known end, and can send that order again. An empty list at the broker is no proof: the order can still be on its way. So, after step 1, run `rebalancer recover` or `rebalancer settle` of the **new** version until each order in the log has its end. Only then go on with the steps 2 and 3.
 
 ## Use the configuration of the rebalancer
 
@@ -40,7 +40,7 @@ A rebalancer that crashed, or that was stopped by force, leaves `rebalancer.pid`
 - `run`, `recover` and `settle` with another configuration refuse to start and name the one of that run. Its orders can still be open, and nothing else would say so.
 - `recover` or `settle` with the configuration of that run removes the files, when its log has an end for each order. A successful `kill` with `guaranteed_kill_switch` removes them too, and so does the next run with that configuration, when it ends with a known end for each order.
 - When a file cannot be removed, for example because the directory is read-only, the log of the program has a warning and the file stays. `kill` and a start with another configuration then fail, although nothing is open.
-- When you do not have that configuration any more, when `rebalancer.pid.scope` cannot be read, or after such a warning, look in the broker's own interface and cancel what is open there. Then remove both files by hand.
+- When you do not have that configuration any more, when `rebalancer.pid.scope` cannot be read, or after such a warning, start nothing yet. In the broker's own interface, cancel what is open, and make sure that each order of the earlier rebalancer is over. An empty list alone is no proof, because an order that was sent just before the end can still arrive: check as you would for [`rebalancer settle`](warm-restart.md#settle-an-order). Only then remove both files by hand. They hold back a start with another audit log, which knows nothing of these orders.
 
 A comparison of text decides: `localhost` and `127.0.0.1` count as two gateways.
 
