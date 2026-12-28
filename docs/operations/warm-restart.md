@@ -41,7 +41,7 @@ A loss of power can leave half a line at the end of the log. `run` and `recover`
 
 Recovery reads the last run of the configured account: the next run reads the real positions itself. An order of an earlier run without a known end also counts, until a later run of the same account logs in `open_orders_checked` that the broker shows no open order in that symbol.
 
-When the log has an order without a known end, `run` and `recover` wait three seconds before they read the open orders, because an order can still be on its way to the broker. They do not see an order that arrives later than that.
+When the log has an order without a known end, `run` and `recover` wait three seconds before they read the open orders, because an order can still be on its way to the broker. They do not see an order that arrives later than that. After such a check by `run`, the log counts the old order as over, and `recover` does not look it up again. The run reads the positions after the check, so a fill before it is in them. If you doubt it, look in TWS.
 
 For each order that was sent, or about to be sent, without a known end in the log, recovery asks the broker with the client order id of that order, never by quantity:
 

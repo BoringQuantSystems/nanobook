@@ -75,7 +75,9 @@ limit orders of Binance to buy. They do not cover:
 - Binance: sells, market orders, balances, quotes and the websocket. The websocket has fixed
   tests only, in `src/binance/websocket.rs` and `tests/binance_websocket.rs`;
 - IBKR: connecting and reconnecting, account values, positions and quotes. Reconnecting has
-  fixed tests only, in `tests/ibkr_reconnect.rs` and `tests/ibkr_f6_reconnect_drill.rs`;
+  two fixed tests in `tests/ibkr_gateway.rs`: one that works and one that fails. The tests in
+  `tests/ibkr_reconnect.rs` and `tests/ibkr_f6_reconnect_drill.rs` do not reconnect the
+  adapter: they check its states and errors, and a stand-in for the gateway;
 - the Python bindings.
 
 ## Credential handling

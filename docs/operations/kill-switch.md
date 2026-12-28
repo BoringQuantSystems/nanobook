@@ -66,7 +66,7 @@ When the forceful kill feature is enabled, `rebalancer kill` uses a two-phase wo
    - Cancel each order and verify cancellation with retry/backoff.
    - Wait three seconds and look again: the last order of the stopped runner can arrive late. When this look finds an order, look once more, five times at most.
    - Append phase-completion and final `kill_completed` events. The method is `forced` when an order was cancelled or the runner had to be stopped by force.
-   - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read.
+   - Count the live orders of other API clients and of TWS in the account. IBKR lets only their sender cancel them, so `kill` leaves them open and gives a warning. `kill_phase2_completed` has their number in `orders_of_others_count`, or `null` when they could not be read. With client id 0, an order that a person entered in TWS counts as one of others only as long as it has no order id of the API. Once TWS gave it one, it is an order of client 0, and `kill` cancels it.
    - Fail when an order of this client id remains, when a cancel is not confirmed, or when the order list cannot be read.
 
 In both modes, a kill goes on when it cannot write the audit log, for example on a full disk. At the end it fails with an error that says what it did and that the log is incomplete.

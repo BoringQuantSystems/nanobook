@@ -69,11 +69,14 @@ Known limits:
   name that position. `recover` leaves it out, with a warning in the log.
 - After an order without a known end, `run` and `recover` wait three seconds before they
   read the open orders. They do not see an order that reaches the broker later than that.
+  When a run sees no open order in that symbol, the log counts the old order as over, and
+  `recover` and `kill` do not name it again. If you doubt it, look in TWS.
 - With the `guaranteed_kill_switch` feature, `rebalancer kill` looks for open orders twice,
   three seconds apart. It does not see an order that reaches the broker later than that.
   It cancels only the orders of its own client id. Orders of TWS and of other programs
   stay open, and `kill` gives a warning with their number, or says that it could not
-  read them.
+  read them. Client id 0 is an exception: when TWS gave an order from its own window an
+  order id of the API, that order counts as one of client 0, and `kill` cancels it.
 - Whole shares only. A fraction of a share stays in the account, is not in the plan and
   gives a warning in the log.
 
