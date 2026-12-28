@@ -1,12 +1,13 @@
 //! Local Binance order cache persistence.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use nanobook::Symbol;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use super::CachedOrder;
 use crate::error::BrokerError;
@@ -15,13 +16,77 @@ use crate::types::{BrokerSide, OrderId, OrderState};
 #[derive(Debug, Clone, Default)]
 pub struct BinanceOrderCache {
     pub orders: HashMap<OrderId, CachedOrder>,
+    /// Orders that left `orders` before their end was known. An order of
+    /// another pair with the same id took their place, or a poll did not list
+    /// them. `BinanceBroker::reconcile_state` asks Binance how they ended.
+    unsettled: Vec<(OrderId, CachedOrder)>,
 }
 
 impl BinanceOrderCache {
     pub fn new() -> Self {
-        Self {
-            orders: HashMap::new(),
+        Self::default()
+    }
+
+    /// Add an order. An order of another pair with the same id stays on record
+    /// until its end is known.
+    pub(super) fn insert(&mut self, order_id: OrderId, order: CachedOrder) {
+        let symbol = order.symbol;
+        self.unsettled
+            .retain(|(id, other)| (*id, other.symbol) != (order_id, symbol));
+        if let Some(earlier) = self.orders.insert(order_id, order)
+            && earlier.symbol != symbol
+        {
+            self.keep_unsettled(order_id, earlier);
         }
+    }
+
+    fn keep_unsettled(&mut self, order_id: OrderId, order: CachedOrder) {
+        let is_known = self
+            .unsettled
+            .iter()
+            .any(|(id, known)| (*id, known.symbol) == (order_id, order.symbol));
+        if order.status.is_live() && !is_known {
+            self.unsettled.push((order_id, order));
+        }
+    }
+
+    /// Replace `orders` with a list of the open orders, or with a saved cache. An
+    /// order that was live and is not in it stays on record until its end is known.
+    pub(super) fn replace_with(&mut self, newer: Self) {
+        let earlier = std::mem::replace(self, newer);
+        for (order_id, order) in earlier.orders.into_iter().chain(earlier.unsettled) {
+            if self
+                .orders
+                .get(&order_id)
+                .is_none_or(|listed| listed.symbol != order.symbol)
+            {
+                self.keep_unsettled(order_id, order);
+            }
+        }
+    }
+
+    /// Every order on record.
+    pub(super) fn all(&self) -> impl Iterator<Item = (OrderId, &CachedOrder)> {
+        self.orders
+            .iter()
+            .map(|(order_id, order)| (*order_id, order))
+            .chain(self.unsettled.iter().map(|(id, order)| (*id, order)))
+    }
+
+    /// Record what Binance says about one order. The id alone can belong to an
+    /// order of another pair.
+    pub(super) fn set_status(&mut self, order_id: OrderId, symbol: Symbol, status: OrderState) {
+        if let Some(order) = self.orders.get_mut(&order_id)
+            && order.symbol == symbol
+        {
+            order.status = status;
+        }
+        for (id, order) in &mut self.unsettled {
+            if (*id, order.symbol) == (order_id, symbol) {
+                order.status = status;
+            }
+        }
+        self.unsettled.retain(|(_, order)| order.status.is_live());
     }
 
     pub fn save_to_disk(&self, path: &Path) -> Result<(), BrokerError> {
@@ -33,9 +98,8 @@ impl BinanceOrderCache {
             })?;
         }
         let entries: Vec<CachedOrderRecord> = self
-            .orders
-            .iter()
-            .map(|(order_id, order)| CachedOrderRecord::from_cached(*order_id, order))
+            .all()
+            .map(|(order_id, order)| CachedOrderRecord::from_cached(order_id, order))
             .collect();
         let json = serde_json::to_string_pretty(&entries).map_err(|e| {
             BrokerError::Other(format!("failed to serialize Binance order cache: {e}"))
@@ -57,7 +121,16 @@ impl BinanceOrderCache {
         let mut cache = Self::new();
         for entry in entries {
             let (order_id, order) = entry.into_cached()?;
-            cache.orders.insert(order_id, order);
+            // The orders of `orders` come first in the file.
+            match cache.orders.entry(order_id) {
+                Entry::Vacant(place) => {
+                    place.insert(order);
+                }
+                Entry::Occupied(_) if order.status.is_live() => {
+                    cache.unsettled.push((order_id, order));
+                }
+                Entry::Occupied(_) => {}
+            }
         }
         Ok(cache)
     }
@@ -72,7 +145,8 @@ struct CachedOrderRecord {
     status: String,
     binance_order_id: String,
     client_order_id: Option<String>,
-    submitted_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    submitted_at: OffsetDateTime,
 }
 
 impl CachedOrderRecord {
@@ -129,6 +203,7 @@ fn serialize_status(status: OrderState) -> &'static str {
         OrderState::Pending => "pending",
         OrderState::Submitted => "submitted",
         OrderState::PartiallyFilled => "partially_filled",
+        OrderState::Held => "held",
         OrderState::Filled => "filled",
         OrderState::Cancelled => "cancelled",
         OrderState::Rejected => "rejected",
@@ -140,6 +215,7 @@ fn deserialize_status(status: &str) -> Result<OrderState, BrokerError> {
         "pending" => Ok(OrderState::Pending),
         "submitted" => Ok(OrderState::Submitted),
         "partially_filled" => Ok(OrderState::PartiallyFilled),
+        "held" => Ok(OrderState::Held),
         "filled" => Ok(OrderState::Filled),
         "cancelled" => Ok(OrderState::Cancelled),
         "rejected" => Ok(OrderState::Rejected),

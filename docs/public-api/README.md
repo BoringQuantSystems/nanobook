@@ -24,6 +24,11 @@ because it reads as a guarantee while describing an API that has moved on.
 
 ## Provenance
 
+The lists of nanobook-broker, nanobook-risk and nanobook-rebalancer were regenerated on
+2026-12-26 for broker 0.11.0, risk 0.9.0 and rebalancer 0.11.0, with the same tool and
+toolchain as below. The changelog names what was removed. The list of nanobook-risk did
+not change.
+
 Last regenerated 2026-12-25 for the 0.20.0 bump, with `cargo-public-api` 0.52.0
 on `nightly-2026-08-05` (rustc 1.99.0-nightly). Nothing was removed from any
 crate. Only `nanobook.txt` has real additions: the backtest execution records

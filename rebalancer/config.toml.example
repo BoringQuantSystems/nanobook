@@ -10,15 +10,15 @@ type = "margin"          # "cash" or "margin"
 
 [execution]
 order_interval_ms = 100  # Min delay between orders (rate limiting)
-limit_offset_bps = 5     # Buy at ask+5bps, sell at bid-5bps
-order_timeout_secs = 300  # Cancel unfilled orders after 5 min
+limit_offset_bps = 5     # Buy at mid+5bps, sell at mid-5bps
+order_timeout_secs = 300  # Cancel what is left of an order after 5 min
 max_orders_per_run = 50
 
 [risk]
 max_position_pct = 0.25   # Max 25% in any single name
 max_leverage = 1.5         # Max gross exposure / equity
 min_trade_usd = 100.0      # Skip tiny trades
-max_trade_usd = 100000.0   # Block huge trades (require --force)
+max_trade_usd = 100000.0   # Warn above this size. A warning does not stop a run
 allow_short = true
 max_short_pct = 0.30       # Max 30% total short exposure
 

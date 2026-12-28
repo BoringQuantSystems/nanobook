@@ -4,6 +4,8 @@
 //! and prices, computes the diff, and executes limit orders with risk checks
 //! and an audit trail.
 
+#![forbid(unsafe_code)]
+
 pub mod audit;
 pub mod broker;
 pub mod clock_skew;
@@ -14,8 +16,17 @@ pub mod execution;
 pub mod kill;
 pub mod observability;
 pub mod pid_file;
+mod process;
+#[cfg(test)]
+mod random_orders;
+#[cfg(test)]
+mod random_tape;
 pub mod reconcile;
 pub mod recovery;
 pub mod risk;
+pub mod settle;
 pub mod target;
+#[cfg(test)]
+mod test_port;
+mod timestamp;
 pub mod validator;

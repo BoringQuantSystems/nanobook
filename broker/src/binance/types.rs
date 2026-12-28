@@ -34,6 +34,8 @@ pub struct OrderInfo {
     pub orig_qty: String,
     #[serde(default)]
     pub executed_qty: String,
+    #[serde(default)]
+    pub client_order_id: String,
 }
 
 /// Binance account info response.
@@ -43,6 +45,8 @@ pub struct AccountInfo {
     pub balances: Vec<BalanceInfo>,
     #[serde(default)]
     pub positions: Vec<PositionInfo>,
+    /// Not returned by `GET /api/v3/account`; the field stays empty on the real
+    /// service. Open orders come from `BinanceClient::open_orders`.
     #[serde(default)]
     pub open_orders: Vec<OrderInfo>,
     #[serde(default)]
@@ -60,16 +64,18 @@ pub struct DiscrepancyReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Discrepancy {
     /// Order exists on broker but not in local cache.
-    OrphanOrder { order_id: OrderId },
+    OrphanOrder { order_id: OrderId, pair: String },
     /// Order exists in local cache but not on broker.
-    MissingOrder { order_id: OrderId },
+    MissingOrder { order_id: OrderId, pair: String },
     /// Order status differs between local cache and broker.
     OrderStatusMismatch {
         order_id: OrderId,
+        pair: String,
         local_status: String,
         broker_status: OrderState,
     },
     /// Position quantity differs between local cache and broker.
+    /// `BinanceBroker::reconcile_state` does not report it: it compares orders only.
     PositionMismatch {
         symbol: Symbol,
         local_quantity: i64,
@@ -87,6 +93,13 @@ pub struct OrderResponse {
     pub executed_qty: String,
     #[serde(default)]
     pub cummulative_quote_qty: String,
+    #[serde(default)]
+    pub orig_qty: String,
+    #[serde(default)]
+    pub client_order_id: String,
+    /// When Binance created the order, in milliseconds. Only a lookup has it.
+    #[serde(default)]
+    pub time: Option<u64>,
 }
 
 /// Binance ticker response.

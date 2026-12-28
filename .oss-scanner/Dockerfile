@@ -2,13 +2,15 @@
 # The scanner builds this file with the repository as the build context, then runs
 # the image without network access. Everything the tests and fuzz targets need is
 # fetched here.
-FROM rust:1-bookworm
+# Images are pinned by hash, so a changed tag cannot change the build. Move the tag
+# and its hash forward together.
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates git python3 clang pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 /uv /uvx /usr/local/bin/
 
 # Number of parallel compile jobs. The scanner's build machine has 16 CPUs.
 ARG JOBS=4

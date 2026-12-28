@@ -63,6 +63,13 @@ impl MockBroker {
 }
 
 impl BrokerGateway for MockBroker {
+    fn open_orders(
+        &self,
+    ) -> nanobook_rebalancer::broker::BrokerResult<Vec<nanobook_broker::types::BrokerOrderStatus>>
+    {
+        Ok(Vec::new())
+    }
+
     fn account_summary(&self) -> Result<nanobook_broker::types::Account, BrokerError> {
         unimplemented!()
     }
@@ -122,6 +129,7 @@ impl BrokerGateway for MockBroker {
         _limit_price_cents: i64,
         _client_order_id: Option<&ClientOrderId>,
         _timeout: Duration,
+        _stop: &dyn Fn() -> bool,
     ) -> Result<nanobook_broker::ibkr::orders::OrderResult, BrokerError> {
         unimplemented!()
     }
@@ -134,7 +142,7 @@ fn test_positions_fetch_with_write_ahead() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 2;
     let target_spec = "test_target";
 
@@ -180,7 +188,7 @@ fn test_quotes_fetch_with_write_ahead() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 3;
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL"), Symbol::new("MSFT")];
@@ -219,7 +227,7 @@ fn test_positions_fetch_failure() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 2;
     let target_spec = "test_target";
 
@@ -248,7 +256,7 @@ fn test_quotes_fetch_failure() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let sequence_number = 3;
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL"), Symbol::new("MSFT")];
@@ -287,7 +295,7 @@ fn test_positions_intent_to_result_ratio() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let target_spec = "test_target";
 
     // Simulate successful fetch
@@ -333,7 +341,7 @@ fn test_quotes_intent_to_result_ratio() {
     let audit_path = dir.path().join("test_audit.jsonl");
     let mut audit = AuditLog::open_in(&audit_path, dir.path()).unwrap();
 
-    let timestamp = chrono::Utc::now();
+    let timestamp = time::OffsetDateTime::now_utc();
     let target_spec = "test_target";
     let symbols = vec![Symbol::new("AAPL")];
     let staleness_threshold_sec = 30;

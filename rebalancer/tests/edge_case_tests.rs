@@ -261,12 +261,12 @@ fn test_multiple_crashes_sequence() {
     {
         let mut broker = MockBroker::builder()
             .fill_mode(FillMode::ImmediateFull)
-            .with_position(Symbol::new("AAPL"), 100, 150_00)
             .build();
         broker.connect().unwrap();
 
+        // The broker does not list the order yet.
         let result = reconcile_incomplete_intents(&broker, &state1, &audit_path);
-        assert!(result.is_ok());
+        assert!(result.is_err());
 
         // Second crash: after OrderSubmitted
         {
@@ -348,7 +348,9 @@ fn test_broker_unexpected_order_state() {
         side: BrokerSide::Buy,
         quantity: 50,
         order_type: BrokerOrderType::Market,
-        client_order_id: None,
+        client_order_id: Some(
+            nanobook_broker::types::ClientOrderId::new("client_aapl_unexpected").unwrap(),
+        ),
     };
     broker.submit_order(&order).unwrap();
 

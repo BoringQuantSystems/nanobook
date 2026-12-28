@@ -224,6 +224,26 @@ fn test_mock_broker_submit_order() {
 }
 
 #[test]
+fn a_partly_filled_mock_order_keeps_its_size() {
+    let mut broker = MockBroker::new();
+    broker.connect().unwrap();
+    let order = BrokerOrder {
+        symbol: Symbol::new("BTCUSDT"),
+        side: BrokerSide::Buy,
+        quantity: 101,
+        order_type: BrokerOrderType::Market,
+        client_order_id: None,
+    };
+    let id = broker.submit_order(&order).unwrap();
+    broker.binance().simulate_partial_fill("1").unwrap();
+    let status = broker.order_status(id).unwrap();
+    assert_eq!(
+        (status.filled_quantity, status.remaining_quantity),
+        (50, 51)
+    );
+}
+
+#[test]
 fn test_mock_broker_submit_order_with_client_order_id() {
     let mut broker = MockBroker::new();
     broker.connect().unwrap();
@@ -344,4 +364,25 @@ fn test_mock_binance_order_ids_are_monotonic() {
     assert_eq!(id1, "1");
     assert_eq!(id2, "2");
     assert_eq!(id3, "3");
+}
+
+#[test]
+fn test_mock_broker_open_orders_carry_id_and_symbol() {
+    let mut broker = MockBroker::new();
+    broker.connect().unwrap();
+    let order = BrokerOrder {
+        symbol: Symbol::new("BTC"),
+        side: BrokerSide::Buy,
+        order_type: BrokerOrderType::Market,
+        quantity: 100,
+        client_order_id: None,
+    };
+    let first = broker.submit_order(&order).unwrap();
+    let second = broker.submit_order(&order).unwrap();
+    broker.cancel_order(first).unwrap();
+
+    let open = broker.open_orders().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, second);
+    assert_eq!(open[0].symbol, Some(Symbol::new("BTC")));
 }

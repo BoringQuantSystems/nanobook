@@ -33,7 +33,9 @@ impl nanobook_broker::binance::client::BinanceClient
 pub fn nanobook_broker::binance::client::BinanceClient::account_info(&self) -> core::result::Result<nanobook_broker::binance::types::AccountInfo, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::book_ticker(&self, &str) -> core::result::Result<nanobook_broker::binance::types::BookTicker, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::cancel_order(&self, &str, u64) -> core::result::Result<(), nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::binance::client::BinanceClient::new(&str, &str, bool) -> Self
+pub fn nanobook_broker::binance::client::BinanceClient::new(&str, &str, bool) -> core::result::Result<Self, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::client::BinanceClient::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::binance::types::OrderInfo>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::client::BinanceClient::order_by_client_id(&self, &str, &str) -> core::result::Result<core::option::Option<nanobook_broker::binance::types::OrderResponse>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::order_status(&self, &str, u64) -> core::result::Result<nanobook_broker::binance::types::OrderResponse, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::ping(&self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::client::BinanceClient::submit_order(&self, &str, &str, &str, &str, core::option::Option<&str>, core::option::Option<&str>, core::option::Option<&str>) -> core::result::Result<nanobook_broker::binance::types::OrderResponse, nanobook_broker::error::BrokerError>
@@ -50,12 +52,15 @@ pub mod nanobook_broker::binance::types
 pub enum nanobook_broker::binance::types::Discrepancy
 pub nanobook_broker::binance::types::Discrepancy::MissingOrder
 pub nanobook_broker::binance::types::Discrepancy::MissingOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::MissingOrder::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::broker_status: nanobook_broker::OrderState
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::local_status: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::OrderStatusMismatch::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::OrphanOrder
 pub nanobook_broker::binance::types::Discrepancy::OrphanOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::types::Discrepancy::OrphanOrder::pair: alloc::string::String
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch::broker_quantity: i64
 pub nanobook_broker::binance::types::Discrepancy::PositionMismatch::local_quantity: i64
@@ -138,6 +143,7 @@ impl core::marker::UnsafeUnpin for nanobook_broker::binance::types::DiscrepancyR
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::binance::types::DiscrepancyReport
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::binance::types::DiscrepancyReport
 pub struct nanobook_broker::binance::types::OrderInfo
+pub nanobook_broker::binance::types::OrderInfo::client_order_id: alloc::string::String
 pub nanobook_broker::binance::types::OrderInfo::executed_qty: alloc::string::String
 pub nanobook_broker::binance::types::OrderInfo::order_id: u64
 pub nanobook_broker::binance::types::OrderInfo::orig_qty: alloc::string::String
@@ -156,11 +162,14 @@ impl core::marker::UnsafeUnpin for nanobook_broker::binance::types::OrderInfo
 impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::binance::types::OrderInfo
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::binance::types::OrderInfo
 pub struct nanobook_broker::binance::types::OrderResponse
+pub nanobook_broker::binance::types::OrderResponse::client_order_id: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::cummulative_quote_qty: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::executed_qty: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::order_id: u64
+pub nanobook_broker::binance::types::OrderResponse::orig_qty: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::status: alloc::string::String
 pub nanobook_broker::binance::types::OrderResponse::symbol: alloc::string::String
+pub nanobook_broker::binance::types::OrderResponse::time: core::option::Option<u64>
 impl core::fmt::Debug for nanobook_broker::binance::types::OrderResponse
 pub fn nanobook_broker::binance::types::OrderResponse::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<'de> serde_core::de::Deserialize<'de> for nanobook_broker::binance::types::OrderResponse
@@ -311,12 +320,15 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::binance::Connecti
 pub enum nanobook_broker::binance::Discrepancy
 pub nanobook_broker::binance::Discrepancy::MissingOrder
 pub nanobook_broker::binance::Discrepancy::MissingOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::MissingOrder::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::broker_status: nanobook_broker::OrderState
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::local_status: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::OrderStatusMismatch::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::OrphanOrder
 pub nanobook_broker::binance::Discrepancy::OrphanOrder::order_id: nanobook_broker::OrderId
+pub nanobook_broker::binance::Discrepancy::OrphanOrder::pair: alloc::string::String
 pub nanobook_broker::binance::Discrepancy::PositionMismatch
 pub nanobook_broker::binance::Discrepancy::PositionMismatch::broker_quantity: i64
 pub nanobook_broker::binance::Discrepancy::PositionMismatch::local_quantity: i64
@@ -341,6 +353,7 @@ impl nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::block_reconciliation(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::cache_order(&self, nanobook_broker::OrderId, nanobook::types::Symbol, i64, nanobook_broker::BrokerSide, core::option::Option<alloc::string::String>)
 pub fn nanobook_broker::binance::BinanceBroker::cached_positions(&self) -> alloc::vec::Vec<nanobook_broker::Position>
+pub fn nanobook_broker::binance::BinanceBroker::cancel_order_in(&self, &nanobook::types::Symbol, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::check_duplicate_client_order_id(&self, &str) -> bool
 pub fn nanobook_broker::binance::BinanceBroker::clear_cache(&self)
 pub fn nanobook_broker::binance::BinanceBroker::connection_mode(&self) -> nanobook_broker::binance::ConnectionMode
@@ -362,20 +375,23 @@ pub fn nanobook_broker::binance::BinanceBroker::submit_order_with_sequence(&self
 pub fn nanobook_broker::binance::BinanceBroker::switch_to_rest_mode(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::switch_to_websocket_mode(&mut self)
 pub fn nanobook_broker::binance::BinanceBroker::unblock_reconciliation(&mut self)
-pub fn nanobook_broker::binance::BinanceBroker::update_cached_order_status(&self, nanobook_broker::OrderId, nanobook_broker::OrderState)
+pub fn nanobook_broker::binance::BinanceBroker::update_cached_order_status(&self, nanobook_broker::OrderId, nanobook::types::Symbol, nanobook_broker::OrderState)
+pub fn nanobook_broker::binance::BinanceBroker::update_order_cache_from_open_orders(&self, &[nanobook_broker::binance::types::OrderInfo]) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::update_state_from_account_info(&self, &nanobook_broker::binance::types::AccountInfo) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::with_audit_log_path(self, std::path::PathBuf) -> Self
 pub fn nanobook_broker::binance::BinanceBroker::with_connection_mode(self, nanobook_broker::binance::ConnectionMode) -> Self
 pub fn nanobook_broker::binance::BinanceBroker::with_quote_asset(self, &str) -> Self
-pub fn nanobook_broker::binance::BinanceBroker::with_sequence_number(self, u64) -> Self
 impl core::ops::drop::Drop for nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::drop(&mut self)
 impl nanobook_broker::Broker for nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -412,7 +428,7 @@ pub nanobook_broker::binance::CachedOrder::client_order_id: core::option::Option
 pub nanobook_broker::binance::CachedOrder::quantity: i64
 pub nanobook_broker::binance::CachedOrder::side: nanobook_broker::BrokerSide
 pub nanobook_broker::binance::CachedOrder::status: nanobook_broker::OrderState
-pub nanobook_broker::binance::CachedOrder::submitted_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub nanobook_broker::binance::CachedOrder::submitted_at: time::offset_date_time::OffsetDateTime
 pub nanobook_broker::binance::CachedOrder::symbol: nanobook::types::Symbol
 impl core::clone::Clone for nanobook_broker::binance::CachedOrder
 pub fn nanobook_broker::binance::CachedOrder::clone(&self) -> nanobook_broker::binance::CachedOrder
@@ -463,14 +479,24 @@ pub nanobook_broker::error::BrokerError::NonFiniteValue::field: &'static str
 pub nanobook_broker::error::BrokerError::NonFiniteValue::value: f64
 pub nanobook_broker::error::BrokerError::NotConnected
 pub nanobook_broker::error::BrokerError::Order(alloc::string::String)
+pub nanobook_broker::error::BrokerError::OrderRejected
+pub nanobook_broker::error::BrokerError::OrderRejected::order_id: core::option::Option<u64>
+pub nanobook_broker::error::BrokerError::OrderRejected::reason: alloc::string::String
+pub nanobook_broker::error::BrokerError::OrderUnconfirmed
+pub nanobook_broker::error::BrokerError::OrderUnconfirmed::filled_quantity: u64
+pub nanobook_broker::error::BrokerError::OrderUnconfirmed::order_id: core::option::Option<u64>
+pub nanobook_broker::error::BrokerError::OrderUnconfirmed::reason: alloc::string::String
 pub nanobook_broker::error::BrokerError::Other(alloc::string::String)
 pub nanobook_broker::error::BrokerError::RateLimit
 pub nanobook_broker::error::BrokerError::ReconnectFailed
 pub nanobook_broker::error::BrokerError::ReconnectFailed::attempts: u32
 pub nanobook_broker::error::BrokerError::ReconnectFailed::reason: alloc::string::String
+pub nanobook_broker::error::BrokerError::Stopped
 pub nanobook_broker::error::BrokerError::ValueOutOfRange
 pub nanobook_broker::error::BrokerError::ValueOutOfRange::field: &'static str
 pub nanobook_broker::error::BrokerError::ValueOutOfRange::value: f64
+impl nanobook_broker::error::BrokerError
+pub fn nanobook_broker::error::BrokerError::order_may_be_live(&self) -> bool
 impl core::error::Error for nanobook_broker::error::BrokerError
 impl core::fmt::Debug for nanobook_broker::error::BrokerError
 pub fn nanobook_broker::error::BrokerError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -509,24 +535,36 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::CachedOrder
 pub struct nanobook_broker::ibkr::client::IbkrClient
 impl nanobook_broker::ibkr::client::IbkrClient
+pub fn nanobook_broker::ibkr::client::IbkrClient::account_id(&self) -> core::option::Option<&str>
 pub fn nanobook_broker::ibkr::client::IbkrClient::account_summary(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::ibkr::client::IbkrOpenOrder>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::all_positions(&self) -> core::result::Result<nanobook_broker::ibkr::client::IbkrPositions, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cache_order(&self, i32, nanobook::types::Symbol, i64, alloc::string::String) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::cached_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::ibkr::client::CachedOrder>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::cancel_order(&self, i32) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::clear_order_cache(&self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::connect(&str, u16, i32) -> core::result::Result<Self, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::dedup_cache(&self) -> &std::sync::poison::mutex::Mutex<std::collections::hash::map::HashMap<nanobook_broker::ibkr::client::OrderCallbackKey, std::time::Instant>>
+pub fn nanobook_broker::ibkr::client::IbkrClient::execute_limit_order(&self, nanobook::types::Symbol, nanobook_broker::BrokerSide, i64, i64, core::option::Option<&nanobook_broker::ClientOrderId>, core::time::Duration, &dyn core::ops::function::Fn() -> bool) -> core::result::Result<nanobook_broker::ibkr::orders::OrderResult, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::get_cached_order(&self, i32) -> core::result::Result<core::option::Option<nanobook_broker::ibkr::client::CachedOrder>, nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::ibkr::client::IbkrClient::inner(&self) -> &ibapi::client::sync::Client
+pub fn nanobook_broker::ibkr::client::IbkrClient::inner(&self) -> core::result::Result<&ibapi::client::sync::Client, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::is_duplicate_callback(&self, i32, &str, f64) -> bool
+pub fn nanobook_broker::ibkr::client::IbkrClient::is_reliable(&self) -> bool
 pub fn nanobook_broker::ibkr::client::IbkrClient::mid_price(&self, &nanobook::types::Symbol) -> core::result::Result<i64, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::order_status(&self, i32) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::prices(&self, &[nanobook::types::Symbol]) -> core::result::Result<alloc::vec::Vec<(nanobook::types::Symbol, i64)>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::reconnect(&mut self, &str, u16, i32) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::record_processed_callback(&self, i32, &str, f64) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::client::IbkrClient::restricted_to(self, &str) -> Self
 pub fn nanobook_broker::ibkr::client::IbkrClient::submit_order(&self, &nanobook_broker::BrokerOrder) -> core::result::Result<nanobook_broker::OrderId, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::client::IbkrClient::update_cached_order_status(&self, i32, alloc::string::String) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+impl core::ops::drop::Drop for nanobook_broker::ibkr::client::IbkrClient
+pub fn nanobook_broker::ibkr::client::IbkrClient::drop(&mut self)
 impl !core::marker::Freeze for nanobook_broker::ibkr::client::IbkrClient
 impl core::marker::Send for nanobook_broker::ibkr::client::IbkrClient
 impl core::marker::Sync for nanobook_broker::ibkr::client::IbkrClient
@@ -534,6 +572,37 @@ impl core::marker::Unpin for nanobook_broker::ibkr::client::IbkrClient
 impl core::marker::UnsafeUnpin for nanobook_broker::ibkr::client::IbkrClient
 impl !core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::IbkrClient
 impl !core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::IbkrClient
+pub struct nanobook_broker::ibkr::client::IbkrOpenOrder
+pub nanobook_broker::ibkr::client::IbkrOpenOrder::account: alloc::string::String
+pub nanobook_broker::ibkr::client::IbkrOpenOrder::client_id: i32
+pub nanobook_broker::ibkr::client::IbkrOpenOrder::is_usd_stock: bool
+pub nanobook_broker::ibkr::client::IbkrOpenOrder::perm_id: i32
+pub nanobook_broker::ibkr::client::IbkrOpenOrder::status: nanobook_broker::BrokerOrderStatus
+impl core::clone::Clone for nanobook_broker::ibkr::client::IbkrOpenOrder
+pub fn nanobook_broker::ibkr::client::IbkrOpenOrder::clone(&self) -> nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::fmt::Debug for nanobook_broker::ibkr::client::IbkrOpenOrder
+pub fn nanobook_broker::ibkr::client::IbkrOpenOrder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::marker::Send for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::marker::Sync for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::marker::Unpin for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::marker::UnsafeUnpin for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::IbkrOpenOrder
+impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::IbkrOpenOrder
+pub struct nanobook_broker::ibkr::client::IbkrPositions
+pub nanobook_broker::ibkr::client::IbkrPositions::left_out: alloc::vec::Vec<alloc::string::String>
+pub nanobook_broker::ibkr::client::IbkrPositions::positions: alloc::vec::Vec<nanobook_broker::Position>
+impl core::clone::Clone for nanobook_broker::ibkr::client::IbkrPositions
+pub fn nanobook_broker::ibkr::client::IbkrPositions::clone(&self) -> nanobook_broker::ibkr::client::IbkrPositions
+impl core::fmt::Debug for nanobook_broker::ibkr::client::IbkrPositions
+pub fn nanobook_broker::ibkr::client::IbkrPositions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Send for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Sync for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::Unpin for nanobook_broker::ibkr::client::IbkrPositions
+impl core::marker::UnsafeUnpin for nanobook_broker::ibkr::client::IbkrPositions
+impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::client::IbkrPositions
+impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::client::IbkrPositions
 pub struct nanobook_broker::ibkr::client::OrderCallbackKey
 pub nanobook_broker::ibkr::client::OrderCallbackKey::filled_quantity: i64
 pub nanobook_broker::ibkr::client::OrderCallbackKey::order_id: i32
@@ -619,14 +688,11 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::ibkr::orders::
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::ibkr::orders::OrderResult
 pub fn nanobook_broker::ibkr::orders::broker_order_status_from_ibkr_parts(i32, &str, f64, f64, f64) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::orders::broker_order_status_from_order_data(&ibapi::orders::OrderData) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::ibkr::orders::cancel_order(&ibapi::client::sync::Client, i32) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::orders::encode_order(&nanobook_broker::BrokerOrder, core::option::Option<&nanobook_broker::BestQuote>) -> core::result::Result<(f64, f64), nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::ibkr::orders::execute_limit_order(&ibapi::client::sync::Client, nanobook::types::Symbol, nanobook_broker::BrokerSide, i64, i64, core::option::Option<&nanobook_broker::ClientOrderId>, core::time::Duration, core::option::Option<&nanobook_broker::ibkr::orders::CallbackDedupCache>) -> core::result::Result<nanobook_broker::ibkr::orders::OrderResult, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::orders::map_ibkr_order_status(&str) -> nanobook_broker::OrderState
 pub fn nanobook_broker::ibkr::orders::rate_limit_delay(u64)
 pub fn nanobook_broker::ibkr::orders::reconcile_filled_order(i32, &str) -> core::result::Result<bool, nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::ibkr::orders::reconcile_partial_fill(i32, nanobook::types::Symbol, i64, i64, &[nanobook_broker::Position], nanobook_broker::BrokerSide) -> core::result::Result<nanobook_broker::ibkr::orders::OrderResult, nanobook_broker::error::BrokerError>
-pub fn nanobook_broker::ibkr::orders::submit_order(&ibapi::client::sync::Client, &nanobook_broker::BrokerOrder, core::option::Option<&nanobook_broker::BestQuote>) -> core::result::Result<nanobook_broker::OrderId, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::orders::reconcile_partial_fill(i32, nanobook::types::Symbol, i64, i64, i64, &[nanobook_broker::Position], nanobook_broker::BrokerSide) -> core::result::Result<nanobook_broker::ibkr::orders::OrderResult, nanobook_broker::error::BrokerError>
 pub type nanobook_broker::ibkr::orders::CallbackDedupCache = std::sync::poison::mutex::Mutex<std::collections::hash::map::HashMap<nanobook_broker::ibkr::orders::OrderCallbackKey, std::time::Instant>>
 pub enum nanobook_broker::ibkr::ConnectionState
 pub nanobook_broker::ibkr::ConnectionState::Connected
@@ -701,13 +767,17 @@ pub fn nanobook_broker::ibkr::IbkrBroker::new(&str, u16, i32) -> Self
 pub fn nanobook_broker::ibkr::IbkrBroker::reconcile_state(&mut self) -> core::result::Result<nanobook_broker::ibkr::DiscrepancyReport, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::reconnect(&mut self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::reconnect_with_backoff(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::restricted_to(self, &str) -> Self
 pub fn nanobook_broker::ibkr::IbkrBroker::unblock_reconciliation(&mut self)
 impl nanobook_broker::Broker for nanobook_broker::ibkr::IbkrBroker
 pub fn nanobook_broker::ibkr::IbkrBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -738,13 +808,17 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::mock::FillMode
 pub struct nanobook_broker::mock::MockBroker
 impl nanobook_broker::mock::MockBroker
 pub fn nanobook_broker::mock::MockBroker::builder() -> nanobook_broker::mock::MockBrokerBuilder
+pub fn nanobook_broker::mock::MockBroker::set_open_order_statuses(&self, alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>)
 pub fn nanobook_broker::mock::MockBroker::submitted_orders(&self) -> alloc::vec::Vec<nanobook_broker::mock::RecordedOrder>
 impl nanobook_broker::Broker for nanobook_broker::mock::MockBroker
 pub fn nanobook_broker::mock::MockBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
@@ -829,10 +903,13 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerSide
 pub enum nanobook_broker::types::OrderState
 pub nanobook_broker::types::OrderState::Cancelled
 pub nanobook_broker::types::OrderState::Filled
+pub nanobook_broker::types::OrderState::Held
 pub nanobook_broker::types::OrderState::PartiallyFilled
 pub nanobook_broker::types::OrderState::Pending
 pub nanobook_broker::types::OrderState::Rejected
 pub nanobook_broker::types::OrderState::Submitted
+impl nanobook_broker::OrderState
+pub fn nanobook_broker::OrderState::is_live(self) -> bool
 impl core::clone::Clone for nanobook_broker::OrderState
 pub fn nanobook_broker::OrderState::clone(&self) -> nanobook_broker::OrderState
 impl core::cmp::Eq for nanobook_broker::OrderState
@@ -903,10 +980,14 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::BrokerOrder
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerOrder
 pub struct nanobook_broker::types::BrokerOrderStatus
 pub nanobook_broker::types::BrokerOrderStatus::avg_fill_price_cents: i64
+pub nanobook_broker::types::BrokerOrderStatus::client_order_id: core::option::Option<alloc::string::String>
 pub nanobook_broker::types::BrokerOrderStatus::filled_quantity: u64
 pub nanobook_broker::types::BrokerOrderStatus::id: nanobook_broker::OrderId
 pub nanobook_broker::types::BrokerOrderStatus::remaining_quantity: u64
 pub nanobook_broker::types::BrokerOrderStatus::status: nanobook_broker::OrderState
+pub nanobook_broker::types::BrokerOrderStatus::symbol: core::option::Option<nanobook::types::Symbol>
+impl nanobook_broker::BrokerOrderStatus
+pub fn nanobook_broker::BrokerOrderStatus::is_live(&self) -> bool
 impl core::clone::Clone for nanobook_broker::BrokerOrderStatus
 pub fn nanobook_broker::BrokerOrderStatus::clone(&self) -> nanobook_broker::BrokerOrderStatus
 impl core::fmt::Debug for nanobook_broker::BrokerOrderStatus
@@ -1018,14 +1099,24 @@ pub nanobook_broker::BrokerError::NonFiniteValue::field: &'static str
 pub nanobook_broker::BrokerError::NonFiniteValue::value: f64
 pub nanobook_broker::BrokerError::NotConnected
 pub nanobook_broker::BrokerError::Order(alloc::string::String)
+pub nanobook_broker::BrokerError::OrderRejected
+pub nanobook_broker::BrokerError::OrderRejected::order_id: core::option::Option<u64>
+pub nanobook_broker::BrokerError::OrderRejected::reason: alloc::string::String
+pub nanobook_broker::BrokerError::OrderUnconfirmed
+pub nanobook_broker::BrokerError::OrderUnconfirmed::filled_quantity: u64
+pub nanobook_broker::BrokerError::OrderUnconfirmed::order_id: core::option::Option<u64>
+pub nanobook_broker::BrokerError::OrderUnconfirmed::reason: alloc::string::String
 pub nanobook_broker::BrokerError::Other(alloc::string::String)
 pub nanobook_broker::BrokerError::RateLimit
 pub nanobook_broker::BrokerError::ReconnectFailed
 pub nanobook_broker::BrokerError::ReconnectFailed::attempts: u32
 pub nanobook_broker::BrokerError::ReconnectFailed::reason: alloc::string::String
+pub nanobook_broker::BrokerError::Stopped
 pub nanobook_broker::BrokerError::ValueOutOfRange
 pub nanobook_broker::BrokerError::ValueOutOfRange::field: &'static str
 pub nanobook_broker::BrokerError::ValueOutOfRange::value: f64
+impl nanobook_broker::error::BrokerError
+pub fn nanobook_broker::error::BrokerError::order_may_be_live(&self) -> bool
 impl core::error::Error for nanobook_broker::error::BrokerError
 impl core::fmt::Debug for nanobook_broker::error::BrokerError
 pub fn nanobook_broker::error::BrokerError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -1079,10 +1170,13 @@ impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerSide
 pub enum nanobook_broker::OrderState
 pub nanobook_broker::OrderState::Cancelled
 pub nanobook_broker::OrderState::Filled
+pub nanobook_broker::OrderState::Held
 pub nanobook_broker::OrderState::PartiallyFilled
 pub nanobook_broker::OrderState::Pending
 pub nanobook_broker::OrderState::Rejected
 pub nanobook_broker::OrderState::Submitted
+impl nanobook_broker::OrderState
+pub fn nanobook_broker::OrderState::is_live(self) -> bool
 impl core::clone::Clone for nanobook_broker::OrderState
 pub fn nanobook_broker::OrderState::clone(&self) -> nanobook_broker::OrderState
 impl core::cmp::Eq for nanobook_broker::OrderState
@@ -1153,10 +1247,14 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::BrokerOrder
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::BrokerOrder
 pub struct nanobook_broker::BrokerOrderStatus
 pub nanobook_broker::BrokerOrderStatus::avg_fill_price_cents: i64
+pub nanobook_broker::BrokerOrderStatus::client_order_id: core::option::Option<alloc::string::String>
 pub nanobook_broker::BrokerOrderStatus::filled_quantity: u64
 pub nanobook_broker::BrokerOrderStatus::id: nanobook_broker::OrderId
 pub nanobook_broker::BrokerOrderStatus::remaining_quantity: u64
 pub nanobook_broker::BrokerOrderStatus::status: nanobook_broker::OrderState
+pub nanobook_broker::BrokerOrderStatus::symbol: core::option::Option<nanobook::types::Symbol>
+impl nanobook_broker::BrokerOrderStatus
+pub fn nanobook_broker::BrokerOrderStatus::is_live(&self) -> bool
 impl core::clone::Clone for nanobook_broker::BrokerOrderStatus
 pub fn nanobook_broker::BrokerOrderStatus::clone(&self) -> nanobook_broker::BrokerOrderStatus
 impl core::fmt::Debug for nanobook_broker::BrokerOrderStatus
@@ -1248,40 +1346,52 @@ impl core::panic::unwind_safe::RefUnwindSafe for nanobook_broker::Quote
 impl core::panic::unwind_safe::UnwindSafe for nanobook_broker::Quote
 pub trait nanobook_broker::Broker
 pub fn nanobook_broker::Broker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::Broker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::Broker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::Broker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::Broker::submit_order(&self, &nanobook_broker::BrokerOrder) -> core::result::Result<nanobook_broker::OrderId, nanobook_broker::error::BrokerError>
 impl nanobook_broker::Broker for nanobook_broker::binance::BinanceBroker
 pub fn nanobook_broker::binance::BinanceBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::binance::BinanceBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::binance::BinanceBroker::submit_order(&self, &nanobook_broker::BrokerOrder) -> core::result::Result<nanobook_broker::OrderId, nanobook_broker::error::BrokerError>
 impl nanobook_broker::Broker for nanobook_broker::ibkr::IbkrBroker
 pub fn nanobook_broker::ibkr::IbkrBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::ibkr::IbkrBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::ibkr::IbkrBroker::submit_order(&self, &nanobook_broker::BrokerOrder) -> core::result::Result<nanobook_broker::OrderId, nanobook_broker::error::BrokerError>
 impl nanobook_broker::Broker for nanobook_broker::mock::MockBroker
 pub fn nanobook_broker::mock::MockBroker::account(&self) -> core::result::Result<nanobook_broker::Account, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::all_open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::cancel_order(&self, nanobook_broker::OrderId) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::connect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::disconnect(&mut self) -> core::result::Result<(), nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::find_order(&self, &nanobook::types::Symbol, &str) -> core::result::Result<core::option::Option<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::open_orders(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
+pub fn nanobook_broker::mock::MockBroker::open_orders_of_others(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::BrokerOrderStatus>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::order_status(&self, nanobook_broker::OrderId) -> core::result::Result<nanobook_broker::BrokerOrderStatus, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::positions(&self) -> core::result::Result<alloc::vec::Vec<nanobook_broker::Position>, nanobook_broker::error::BrokerError>
 pub fn nanobook_broker::mock::MockBroker::quote(&self, &nanobook::types::Symbol) -> core::result::Result<nanobook_broker::Quote, nanobook_broker::error::BrokerError>

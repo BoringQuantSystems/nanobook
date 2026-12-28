@@ -3,9 +3,13 @@
 use nanobook::Symbol;
 use nanobook_broker::mock::{FillMode, MockBroker};
 use nanobook_broker::{Broker, BrokerOrder, BrokerOrderType, BrokerSide};
+#[cfg(feature = "write_ahead_logging")]
+use nanobook_rebalancer::audit::parse_audit_events;
 use nanobook_rebalancer::audit::{AuditLog, log_positions_checkpoint};
 use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::diff::CurrentPosition;
+#[cfg(feature = "write_ahead_logging")]
+use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::recovery::{RecoveryAction, reconstruct_state, run_recover};
 use nanobook_rebalancer::target::TargetSpec;
 use tempfile::tempdir;
@@ -430,14 +434,14 @@ type = "cash"
 
 [connection]
 host = "127.0.0.1"
-port = 7497
+port = 1
 client_id = 1
 
 [logging]
-# Literal string (single quotes): a Windows temp path such as
-# C:\Users\RUNNER~1\AppData\Local\Temp\... contains \U, \A and \T, which are
-# invalid escapes in a TOML basic string and made Config::load fail here.
-dir = '{}'
+# The path is written as a TOML string value, escaped as needed: a Windows temp
+# path such as C:\Users\RUNNER~1\AppData\Local\Temp\... has backslashes, and a
+# user name may hold an apostrophe.
+dir = {}
 audit_file = "audit.jsonl"
 
 [execution]
@@ -457,7 +461,7 @@ commission_per_share = 0.005
 commission_min = 1.0
 slippage_bps = 5
 "#,
-            dir.path().display()
+            toml::Value::String(dir.path().display().to_string())
         ),
     )
     .unwrap();
@@ -585,21 +589,20 @@ fn test_broker_reconciliation_incomplete_intent_found() {
         .unwrap();
     }
 
-    // Create MockBroker with the order actually submitted
+    // 50 shares open, none filled. The mock fill mode is based on 100 shares.
     let mut broker = MockBroker::builder()
-        .fill_mode(FillMode::ImmediatePartial(0.5))
         .with_position(Symbol::new("AAPL"), 100, 150_00)
         .build();
     broker.connect().unwrap();
-
-    let order = BrokerOrder {
-        symbol: Symbol::new("AAPL"),
-        side: BrokerSide::Buy,
-        quantity: 50,
-        order_type: BrokerOrderType::Market,
-        client_order_id: None,
-    };
-    broker.submit_order(&order).unwrap();
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(1),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Submitted,
+        filled_quantity: 0,
+        remaining_quantity: 50,
+        avg_fill_price_cents: 0,
+        client_order_id: Some("test_client_123".to_string()),
+    }]);
 
     // Reconstruct state
     let (state, _) = reconstruct_state(&audit_path).unwrap();
@@ -652,33 +655,23 @@ fn test_broker_reconciliation_incomplete_intent_not_found() {
     // Create MockBroker without the order (order was never submitted)
     let mut broker = MockBroker::builder()
         .fill_mode(FillMode::ImmediateFull)
-        .with_position(Symbol::new("AAPL"), 100, 150_00)
         .build();
     broker.connect().unwrap();
 
     // Reconstruct state
     let (state, _) = reconstruct_state(&audit_path).unwrap();
 
-    // Run reconciliation (this should not find the order and append OrderFailed)
-    let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-
-    // Reconciliation should succeed
-    if let Err(e) = result {
-        panic!("Reconciliation failed: {:?}", e);
-    }
-
-    // Verify audit log was updated with OrderFailed event
-    let audit_contents = fs::read_to_string(&audit_path).unwrap();
-    assert!(audit_contents.contains("order_failed"));
-    assert!(audit_contents.contains("not_found_at_broker"));
-    assert!(audit_contents.contains("reconciled"));
+    // Run reconciliation. It cannot know that the order was not sent.
+    let before = fs::read_to_string(&audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("test_client_123"), "{error}");
+    assert_eq!(fs::read_to_string(&audit_path).unwrap(), before);
 }
 
 #[cfg(feature = "write_ahead_logging")]
 #[test]
 fn test_broker_reconciliation_mixed_intents() {
     use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
-    use std::fs;
 
     let dir = tempfile::tempdir().unwrap();
     let audit_path = dir.path().join("audit.jsonl");
@@ -729,23 +722,21 @@ fn test_broker_reconciliation_mixed_intents() {
         .unwrap();
     }
 
-    // Create MockBroker with only the AAPL order (no orders for MSFT)
+    // Create MockBroker with only the AAPL order (no orders for MSFT): a
+    // 50-share order, 25 filled and 25 still open.
     let mut broker = MockBroker::builder()
-        .fill_mode(FillMode::ImmediatePartial(0.5))
         .with_position(Symbol::new("AAPL"), 100, 150_00)
-        .with_position(Symbol::new("MSFT"), 50, 300_00)
         .build();
     broker.connect().unwrap();
-
-    // Submit AAPL order to broker (MSFT order is not submitted)
-    let order = BrokerOrder {
-        symbol: Symbol::new("AAPL"),
-        side: BrokerSide::Buy,
-        quantity: 50,
-        order_type: BrokerOrderType::Market,
-        client_order_id: None,
-    };
-    broker.submit_order(&order).unwrap();
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(1),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::PartiallyFilled,
+        filled_quantity: 25,
+        remaining_quantity: 25,
+        avg_fill_price_cents: 0,
+        client_order_id: Some("client_aapl_123".to_string()),
+    }]);
 
     // Reconstruct state
     let (state, _) = reconstruct_state(&audit_path).unwrap();
@@ -753,13 +744,16 @@ fn test_broker_reconciliation_mixed_intents() {
     // Run reconciliation
     let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
 
-    // Reconciliation should succeed (only MSFT is incomplete)
-    assert!(result.is_ok());
-
-    // Verify audit log was updated with OrderFailed for MSFT
-    let audit_contents = fs::read_to_string(&audit_path).unwrap();
-    // MSFT should be marked as failed since it's incomplete and no matching order at broker
-    assert!(audit_contents.contains("order_failed") || audit_contents.contains("MSFT"));
+    // The broker lists the AAPL order. The 25 open shares of it are not the
+    // order for 25 MSFT, which stays without an end.
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("MSFT: the broker does not list order client_msft_456"),
+        "{error}"
+    );
+    assert!(!error.contains("AAPL"), "{error}");
+    let events = nanobook_rebalancer::audit::parse_audit_events(&audit_path).unwrap();
+    assert_eq!(events.len(), 4);
 }
 
 #[cfg(feature = "write_ahead_logging")]
@@ -859,4 +853,426 @@ fn test_recovery_with_golden_fixture_mixed_intents() {
 
     // Should require manual review due to unfilled submitted order
     assert_eq!(action, RecoveryAction::ManualReview);
+}
+
+#[cfg(feature = "write_ahead_logging")]
+fn log_run_started_and_intents(audit_path: &std::path::Path, workdir: &std::path::Path) {
+    let mut log = AuditLog::open_in(audit_path, workdir).unwrap();
+    log.log_checkpoint(
+        nanobook_rebalancer::audit::Checkpoint::RunStarted,
+        1,
+        serde_json::json!({"target": "test"}),
+    )
+    .unwrap();
+    log.log_checkpoint(
+        nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+        2,
+        serde_json::json!({
+            "symbol": "AAPL",
+            "action": "Buy",
+            "shares": 50,
+            "limit": 160.0,
+            "client_order_id": "a",
+        }),
+    )
+    .unwrap();
+    log.log_checkpoint(
+        nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+        3,
+        serde_json::json!({
+            "symbol": "MSFT",
+            "action": "Buy",
+            "shares": 25,
+            "limit": 310.0,
+            "client_order_id": "b",
+        }),
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn reconcile_reports_a_submitted_order_that_the_broker_lists_no_more() {
+    use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    {
+        let mut log = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::RunStarted,
+            1,
+            serde_json::json!({"target": "test"}),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::DiffComputed,
+            2,
+            serde_json::json!({
+                "orders": [
+                    {"symbol": "AAPL", "action": "Buy", "shares": 50, "limit": 160.0},
+                    {"symbol": "MSFT", "action": "Buy", "shares": 25, "limit": 310.0}
+                ]
+            }),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+            3,
+            serde_json::json!({
+                "symbol": "AAPL",
+                "action": "Buy",
+                "shares": 50,
+                "limit": 160.0,
+                "client_order_id": "a",
+            }),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::OrderSubmitted,
+            4,
+            serde_json::json!({
+                "symbol": "AAPL",
+                "ibkr_id": 111,
+            }),
+        )
+        .unwrap();
+    }
+    let mut broker = MockBroker::builder().build();
+    broker.connect().unwrap();
+    let (state, _) = reconstruct_state(&audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("lists it no more"), "{error}");
+    assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 4);
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn reconcile_appends_what_it_found_and_names_the_rest() {
+    use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    log_run_started_and_intents(&audit_path, dir.path());
+    let mut broker = MockBroker::builder().build();
+    broker.connect().unwrap();
+    // AAPL's 50 shares are still open. MSFT's 25 shares are not.
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(1),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Submitted,
+        filled_quantity: 0,
+        remaining_quantity: 50,
+        avg_fill_price_cents: 16_000,
+        client_order_id: Some("a".to_string()),
+    }]);
+    let (state, _) = reconstruct_state(&audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    assert!(error.to_string().contains("MSFT"), "{error}");
+    let events = parse_audit_events(&audit_path).unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[3].sequence_number, Some(4));
+    assert_eq!(events[3].event, "order_submitted");
+    assert_eq!(
+        events[3].data.get("symbol").and_then(|v| v.as_str()),
+        Some("AAPL")
+    );
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn reconcile_appends_nothing_when_the_broker_lists_no_order() {
+    use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    log_run_started_and_intents(&audit_path, dir.path());
+    let mut broker = MockBroker::builder()
+        .fill_mode(FillMode::ImmediateFull)
+        .build();
+    broker.connect().unwrap();
+    let (state, _) = reconstruct_state(&audit_path).unwrap();
+    let error = reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("AAPL") && error.contains("MSFT"), "{error}");
+    assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 3);
+}
+
+#[cfg(feature = "write_ahead_logging")]
+struct FailOpenBroker {
+    calls: std::cell::Cell<usize>,
+}
+
+#[cfg(feature = "write_ahead_logging")]
+impl Broker for FailOpenBroker {
+    fn connect(&mut self) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+        Ok(())
+    }
+    fn disconnect(&mut self) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+        Ok(())
+    }
+    fn positions(
+        &self,
+    ) -> std::result::Result<
+        Vec<nanobook_broker::types::Position>,
+        nanobook_broker::error::BrokerError,
+    > {
+        Ok(Vec::new())
+    }
+    fn account(
+        &self,
+    ) -> std::result::Result<nanobook_broker::types::Account, nanobook_broker::error::BrokerError>
+    {
+        Ok(nanobook_broker::types::Account {
+            equity_cents: 0,
+            buying_power_cents: 0,
+            cash_cents: 0,
+            gross_position_value_cents: 0,
+        })
+    }
+    fn submit_order(
+        &self,
+        _order: &BrokerOrder,
+    ) -> std::result::Result<nanobook_broker::types::OrderId, nanobook_broker::error::BrokerError>
+    {
+        Ok(nanobook_broker::types::OrderId(1))
+    }
+    fn order_status(
+        &self,
+        id: nanobook_broker::types::OrderId,
+    ) -> std::result::Result<
+        nanobook_broker::types::BrokerOrderStatus,
+        nanobook_broker::error::BrokerError,
+    > {
+        Ok(nanobook_broker::types::BrokerOrderStatus {
+            id,
+            symbol: None,
+            status: nanobook_broker::types::OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 1,
+            avg_fill_price_cents: 0,
+            client_order_id: None,
+        })
+    }
+    fn open_orders(
+        &self,
+    ) -> std::result::Result<
+        Vec<nanobook_broker::types::BrokerOrderStatus>,
+        nanobook_broker::error::BrokerError,
+    > {
+        Err(nanobook_broker::error::BrokerError::Connection(
+            "open orders unavailable".into(),
+        ))
+    }
+    fn find_order(
+        &self,
+        _symbol: &Symbol,
+        _client_order_id: &str,
+    ) -> std::result::Result<
+        Option<nanobook_broker::types::BrokerOrderStatus>,
+        nanobook_broker::error::BrokerError,
+    > {
+        self.calls.set(self.calls.get() + 1);
+        Err(nanobook_broker::error::BrokerError::Connection(
+            "order lookup unavailable".into(),
+        ))
+    }
+    fn cancel_order(
+        &self,
+        _id: nanobook_broker::types::OrderId,
+    ) -> std::result::Result<(), nanobook_broker::error::BrokerError> {
+        Ok(())
+    }
+    fn quote(
+        &self,
+        symbol: &Symbol,
+    ) -> std::result::Result<nanobook_broker::types::Quote, nanobook_broker::error::BrokerError>
+    {
+        Ok(nanobook_broker::types::Quote {
+            symbol: *symbol,
+            bid_cents: 0,
+            ask_cents: 0,
+            last_cents: 0,
+            volume: 0,
+            timestamp: std::time::SystemTime::now(),
+        })
+    }
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn reconcile_incomplete_intents_counts_broker_failures() {
+    use nanobook_rebalancer::recovery::reconcile_incomplete_intents;
+
+    let dir = tempfile::tempdir().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    {
+        let mut log = AuditLog::open_in(&audit_path, dir.path()).unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::RunStarted,
+            1,
+            serde_json::json!({"target": "test"}),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+            2,
+            serde_json::json!({
+                "symbol": "AAPL",
+                "action": "Buy",
+                "shares": 50,
+                "limit": 160.0,
+                "client_order_id": "a",
+            }),
+        )
+        .unwrap();
+    }
+    let broker = FailOpenBroker {
+        calls: std::cell::Cell::new(0),
+    };
+    let (state, _) = reconstruct_state(&audit_path).unwrap();
+    match reconcile_incomplete_intents(&broker, &state, &audit_path) {
+        Err(Error::Recovery(m)) => {
+            assert!(m.contains("Failed to reconcile 1 incomplete intents"));
+        }
+        other => panic!("expected Recovery, got {other:?}"),
+    }
+    assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 2);
+    assert_eq!(broker.calls.get(), 5);
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn run_recover_reconciles_incomplete_intent() {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = toml::from_str(&format!(
+        r#"
+[connection]
+host = "127.0.0.1"
+port = 1
+client_id = 1
+[account]
+id = "DU1"
+type = "cash"
+[execution]
+[risk]
+[cost]
+[logging]
+dir = {}
+audit_file = "audit.jsonl"
+"#,
+        toml::Value::String(dir.path().display().to_string())
+    ))
+    .unwrap();
+    let spec = TargetSpec::from_json(
+        r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [{ "symbol": "AAPL", "weight": 0.5 }]
+        }"#,
+    )
+    .unwrap();
+    {
+        let mut log = AuditLog::open_in(&config.audit_path(), dir.path()).unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::RunStarted,
+            1,
+            serde_json::json!({"target": "test"}),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+            2,
+            serde_json::json!({
+                "symbol": "AAPL",
+                "action": "Buy",
+                "shares": 50,
+                "limit": 160.0,
+                "client_order_id": "c",
+            }),
+        )
+        .unwrap();
+    }
+    let mut broker = MockBroker::builder().build();
+    broker.connect().unwrap();
+    // Not listed: no proof of anything.
+    let error = run_recover(&config, &spec, false, Some(&broker)).unwrap_err();
+    assert!(error.to_string().contains("rebalancer settle"), "{error}");
+    assert_eq!(parse_audit_events(&config.audit_path()).unwrap().len(), 2);
+
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(7),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Filled,
+        filled_quantity: 50,
+        remaining_quantity: 0,
+        avg_fill_price_cents: 16_000,
+        client_order_id: Some("c".to_string()),
+    }]);
+    run_recover(&config, &spec, false, Some(&broker)).unwrap();
+    let events = parse_audit_events(&config.audit_path()).unwrap();
+    assert_eq!(events.len(), 4);
+    let last = events.last().unwrap();
+    assert_eq!(last.event, "order_filled");
+    assert_eq!(
+        last.data.get("reconciled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+}
+
+#[cfg(feature = "write_ahead_logging")]
+#[test]
+fn run_recover_dry_run_does_not_write_the_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config: Config = toml::from_str(&format!(
+        r#"
+[connection]
+host = "127.0.0.1"
+port = 1
+client_id = 1
+[account]
+id = "DU1"
+type = "cash"
+[execution]
+[risk]
+[cost]
+[logging]
+dir = {}
+audit_file = "audit.jsonl"
+"#,
+        toml::Value::String(dir.path().display().to_string())
+    ))
+    .unwrap();
+    let spec = TargetSpec::from_json(
+        r#"{
+            "timestamp": "2026-02-08T15:30:00Z",
+            "targets": [{ "symbol": "AAPL", "weight": 0.5 }]
+        }"#,
+    )
+    .unwrap();
+    {
+        let mut log = AuditLog::open_in(&config.audit_path(), dir.path()).unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::RunStarted,
+            1,
+            serde_json::json!({"target": "test"}),
+        )
+        .unwrap();
+        log.log_checkpoint(
+            nanobook_rebalancer::audit::Checkpoint::OrderIntent,
+            2,
+            serde_json::json!({
+                "symbol": "AAPL",
+                "action": "Buy",
+                "shares": 50,
+                "limit": 160.0,
+                "client_order_id": "c",
+            }),
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(config.audit_path()).unwrap();
+    let mut broker = MockBroker::builder().build();
+    broker.connect().unwrap();
+    run_recover(&config, &spec, true, Some(&broker)).unwrap();
+    assert_eq!(std::fs::read(config.audit_path()).unwrap(), before);
 }

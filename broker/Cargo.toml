@@ -1,6 +1,6 @@
 [package]
 name = "nanobook-broker"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Broker abstraction and IBKR/Binance adapters for nanobook execution workflows"
@@ -19,7 +19,7 @@ workspace = true
 # `--no-default-features --features "binance native-tls"`.
 default = ["rustls"]
 ibkr = ["dep:ibapi", "dep:log"]
-binance = ["dep:reqwest", "dep:hmac", "dep:hex", "dep:serde", "dep:serde_json", "dep:log", "dep:zeroize", "dep:chrono", "dep:uuid", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
+binance = ["dep:reqwest", "dep:hmac", "dep:hex", "dep:serde", "dep:serde_json", "dep:log", "dep:zeroize", "dep:time", "dep:uuid", "dep:tokio", "dep:tokio-tungstenite", "dep:futures-util"]
 # reqwest 0.13 renamed `rustls-tls` to `rustls`, which now pulls in the
 # aws-lc-rs provider and rustls-platform-verifier (OS trust store) rather
 # than bundling webpki-roots.
@@ -33,7 +33,7 @@ thiserror = "2.0"
 sha2 = "0.11"
 
 # IBKR dependencies (optional)
-ibapi = { version = "2.7", default-features = false, features = ["sync"], optional = true }
+ibapi = { version = "2.12", default-features = false, features = ["sync"], optional = true }
 log = { version = "0.4", optional = true }
 
 # Binance dependencies (optional). TLS backend is selected via the
@@ -46,7 +46,7 @@ hex = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 zeroize = { version = "1.8", features = ["zeroize_derive"], optional = true }
-chrono = { version = "0.4", features = ["serde"], optional = true }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"], optional = true }
 uuid = { version = "1.11", features = ["v4"], optional = true }
 tokio = { version = "1.0", features = ["full"], optional = true }
 tokio-tungstenite = { version = "0.30", optional = true }
@@ -54,7 +54,8 @@ futures-util = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1.0", features = ["full"] }
+proptest = "1.5"
+tokio = { version = "1.0", features = ["full", "test-util"] }
 serde_json = "1"
 
 [[test]]

@@ -10,7 +10,7 @@ mod ibkr_reconcile_tests {
 
     #[test]
     fn test_reconciliation_blocked_initially_false() {
-        let broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Initial state should have reconciliation_blocked = false
         assert!(!broker.is_reconciliation_blocked());
@@ -18,7 +18,7 @@ mod ibkr_reconcile_tests {
 
     #[test]
     fn test_block_reconciliation_sets_flag() {
-        let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Block reconciliation
         broker.block_reconciliation();
@@ -29,7 +29,7 @@ mod ibkr_reconcile_tests {
 
     #[test]
     fn test_unblock_reconciliation_clears_flag() {
-        let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Block reconciliation
         broker.block_reconciliation();
@@ -49,7 +49,7 @@ mod ibkr_reconcile_tests {
         // Since we can't actually connect to a broker in unit tests,
         // we verify the flag logic only.
 
-        let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Initially not blocked
         assert!(!broker.is_reconciliation_blocked());
@@ -66,7 +66,7 @@ mod ibkr_reconcile_tests {
 
     #[test]
     fn test_reconciliation_unblocks_after_clear() {
-        let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Simulate orphan order detection
         broker.block_reconciliation();
@@ -85,7 +85,7 @@ mod ibkr_reconcile_tests {
         // when discrepancies are found. Since reconcile_state() requires
         // a connected client, we test the flag logic separately.
 
-        let mut broker = IbkrBroker::new("127.0.0.1", 4002, 100);
+        let mut broker = IbkrBroker::new("127.0.0.1", 1, 100);
 
         // Initially not blocked
         assert!(!broker.is_reconciliation_blocked());

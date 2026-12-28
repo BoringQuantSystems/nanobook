@@ -4,7 +4,7 @@
 //! adjustments, or other system clock issues. This helps prevent silent
 //! corruption of audit-log timestamps and rebalance windowing logic.
 
-use chrono::{DateTime, Duration, Utc};
+use time::{Duration, OffsetDateTime};
 
 /// Result of a clock skew check.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,7 +36,7 @@ pub enum SkewResult {
 /// warning alerts operators to investigate.
 #[derive(Debug)]
 pub struct ClockSkewDetector {
-    last_ts: Option<DateTime<Utc>>,
+    last_ts: Option<OffsetDateTime>,
     /// Maximum allowed backward jump (default: 30 seconds).
     threshold_sec: i64,
     /// Maximum allowed forward jump rate in seconds per second (default: 2.0).
@@ -81,7 +81,7 @@ impl ClockSkewDetector {
     ///
     /// A `SkewResult` indicating whether skew was detected and details
     /// about the jump if so.
-    pub fn check(&mut self, ts: DateTime<Utc>) -> SkewResult {
+    pub fn check(&mut self, ts: OffsetDateTime) -> SkewResult {
         match self.last_ts {
             None => {
                 self.last_ts = Some(ts);
@@ -91,7 +91,7 @@ impl ClockSkewDetector {
                 let diff = ts - last;
 
                 // Check for backward jump
-                if diff < Duration::zero() {
+                if diff < Duration::ZERO {
                     let backward_duration = -diff;
                     if backward_duration > Duration::seconds(self.threshold_sec) {
                         // Update last_ts even on skew to avoid repeated warnings
@@ -103,8 +103,8 @@ impl ClockSkewDetector {
                 }
 
                 // Check for excessive forward jump
-                if diff > Duration::zero() {
-                    let elapsed_secs = diff.num_seconds() as f64;
+                if diff > Duration::ZERO {
+                    let elapsed_secs = diff.whole_seconds() as f64;
                     // Calculate rate: seconds jumped / actual seconds since last check
                     // Since we don't track actual wall-clock time between checks,
                     // we use the jump duration itself as a proxy.
@@ -140,7 +140,7 @@ impl ClockSkewDetector {
 
     /// Set the last timestamp directly (for testing only).
     #[cfg(test)]
-    pub fn set_last_timestamp(&mut self, ts: DateTime<Utc>) {
+    pub fn set_last_timestamp(&mut self, ts: OffsetDateTime) {
         self.last_ts = Some(ts);
     }
 }
@@ -158,14 +158,14 @@ mod tests {
     #[test]
     fn first_call_always_ok() {
         let mut detector = ClockSkewDetector::new();
-        let ts = Utc::now();
+        let ts = OffsetDateTime::now_utc();
         assert_eq!(detector.check(ts), SkewResult::Ok);
     }
 
     #[test]
     fn normal_forward_progress_ok() {
         let mut detector = ClockSkewDetector::new();
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         let ts2 = ts1 + Duration::seconds(1);
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn backward_jump_detected() {
         let mut detector = ClockSkewDetector::new();
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         let ts2 = ts1 - Duration::seconds(35); // 35 seconds backward
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn small_backward_jump_allowed() {
         let mut detector = ClockSkewDetector::new();
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         let ts2 = ts1 - Duration::seconds(10); // 10 seconds backward (under threshold)
@@ -200,7 +200,7 @@ mod tests {
     #[test]
     fn forward_jump_detected() {
         let mut detector = ClockSkewDetector::with_thresholds(30, 2.0);
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         let ts2 = ts1 + Duration::seconds(90); // 90 seconds forward (3x threshold)
@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn moderate_forward_jump_allowed() {
         let mut detector = ClockSkewDetector::with_thresholds(30, 2.0);
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         let ts2 = ts1 + Duration::seconds(40); // 40 seconds forward (under rate limit)
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn reset_clears_state() {
         let mut detector = ClockSkewDetector::new();
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
         detector.reset();
 
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn custom_thresholds() {
         let mut detector = ClockSkewDetector::with_thresholds(10, 5.0);
-        let ts1 = Utc::now();
+        let ts1 = OffsetDateTime::now_utc();
         detector.check(ts1);
 
         // 15 seconds backward (exceeds custom threshold of 10)
@@ -249,5 +249,38 @@ mod tests {
             }
             other => panic!("Expected BackwardJump, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn boundary_equal_to_thresholds_is_ok() {
+        let ts1 = OffsetDateTime::now_utc();
+        let mut backward = ClockSkewDetector::with_thresholds(30, 2.0);
+        backward.check(ts1);
+        assert_eq!(backward.check(ts1 - Duration::seconds(30)), SkewResult::Ok);
+
+        let mut forward_rate = ClockSkewDetector::with_thresholds(30, 0.5);
+        forward_rate.check(ts1);
+        assert_eq!(
+            forward_rate.check(ts1 + Duration::seconds(30)),
+            SkewResult::Ok
+        );
+
+        let mut equal_rate = ClockSkewDetector::with_thresholds(30, 2.0);
+        equal_rate.check(ts1);
+        assert_eq!(
+            equal_rate.check(ts1 + Duration::seconds(60)),
+            SkewResult::Ok
+        );
+    }
+
+    #[test]
+    fn identical_timestamps_are_never_skew_even_with_negative_thresholds() {
+        // A zero difference is neither a backward nor a forward jump. With a
+        // negative threshold and a negative rate limit, a `<=` or `>=` boundary
+        // would classify it as a jump, because 0 > -1 and -0.0 > -1.0.
+        let ts = OffsetDateTime::now_utc();
+        let mut detector = ClockSkewDetector::with_thresholds(-1, -1.0);
+        assert_eq!(detector.check(ts), SkewResult::Ok);
+        assert_eq!(detector.check(ts), SkewResult::Ok);
     }
 }

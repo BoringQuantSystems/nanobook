@@ -1,5 +1,7 @@
 //! CLI entry point for the nanobook rebalancer.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 use std::process;
 
@@ -7,10 +9,13 @@ use clap::{Parser, Subcommand};
 
 use nanobook_broker::Broker;
 use nanobook_broker::ibkr::IbkrBroker;
-use nanobook_rebalancer::config::Config;
+use nanobook_rebalancer::config::{Config, redacted_id};
 use nanobook_rebalancer::error::Error;
 use nanobook_rebalancer::execution::{self, RunOptions};
+use nanobook_rebalancer::kill::DanglingOrder;
+use nanobook_rebalancer::pid_file::{DEFAULT_PID_FILE, PidFileGuard};
 use nanobook_rebalancer::recovery;
+use nanobook_rebalancer::settle;
 use nanobook_rebalancer::target::TargetSpec;
 use nanobook_rebalancer::validator;
 
@@ -18,6 +23,7 @@ use nanobook_rebalancer::validator;
 #[command(name = "rebalancer")]
 #[command(about = "Portfolio rebalancer: nanobook → Interactive Brokers")]
 #[command(version)]
+#[command(after_help = "Exit codes: 0 success. 1 general error. 2 risk check failed. 3 aborted.")]
 struct Cli {
     /// Path to config.toml
     #[arg(long, default_value = "config.toml")]
@@ -84,6 +90,13 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Declare that orders without a known end are over
+    ///
+    /// Use it when `recover` cannot tell how an order ended. First look in the
+    /// broker's own interface: an order that is live there, or that can still
+    /// arrive, is not over. The command asks about each order and logs the answer.
+    Settle,
 }
 
 fn main() {
@@ -166,12 +179,17 @@ fn main() {
                 }
             };
 
+            // A live rebalancer still changes the state, and the gateway
+            // refuses a second connection with its client id.
+            let _guard = only_program(&config);
+
             // Try to connect to broker for state comparison
             let mut broker = IbkrBroker::new(
                 &config.connection.host,
                 config.connection.port,
                 config.connection.client_id,
-            );
+            )
+            .restricted_to(&config.account.id);
             let broker_ref = match broker.connect() {
                 Ok(()) => {
                     println!("Connected to IBKR for broker state comparison.");
@@ -186,22 +204,49 @@ fn main() {
 
             recovery::run_recover(&config, &spec, dry_run, broker_ref)
         }
+        Command::Settle => {
+            // A live rebalancer adds orders to the log.
+            let _guard = only_program(&config);
+            println!(
+                "Look in the broker's own interface first. An order is over when it is filled, \
+                 cancelled or refused there, or when it is not there and can no longer arrive."
+            );
+            let ask = &mut |order: &DanglingOrder| {
+                dialoguer::Confirm::new()
+                    .with_prompt(format!(
+                        "Account {}: {order}. Is this order over?",
+                        redacted_id(&config.account)
+                    ))
+                    .default(false)
+                    .interact()
+                    .map_err(|e| Error::Aborted(format!("confirmation prompt failed: {e}")))
+            };
+            std::env::current_dir()
+                .map_err(Error::from)
+                .and_then(|workdir| settle::settle_orders(&config, &workdir, ask))
+        }
     };
 
     if let Err(e) = result {
         match &e {
             Error::RiskFailed(msg) => {
                 eprintln!("\nAborted: {msg}");
-                process::exit(2);
             }
             Error::Aborted(msg) => {
                 eprintln!("{msg}");
-                process::exit(0);
             }
             _ => {
                 eprintln!("Error: {e}");
-                process::exit(1);
             }
         }
+        process::exit(nanobook_rebalancer::error::exit_code(&e));
     }
+}
+
+/// Hold the PID file, or end the program when another rebalancer holds it.
+fn only_program(config: &Config) -> PidFileGuard {
+    PidFileGuard::create_for(DEFAULT_PID_FILE.into(), config).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        process::exit(nanobook_rebalancer::error::exit_code(&e));
+    })
 }

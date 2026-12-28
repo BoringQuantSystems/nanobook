@@ -13,11 +13,11 @@
 //! while alerting operators to investigate potential clock problems.
 
 use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 use tracing::warn;
 
 use crate::clock_skew::{ClockSkewDetector, SkewResult};
@@ -143,7 +143,8 @@ impl Checkpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     pub event: String,
-    pub ts: DateTime<Utc>,
+    #[serde(with = "crate::timestamp")]
+    pub ts: OffsetDateTime,
     /// Sequence number for cron mode idempotency and crash recovery (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence_number: Option<u64>,
@@ -181,13 +182,53 @@ pub fn parse_audit_events_from_str(contents: &str) -> Result<Vec<AuditEvent>> {
     Ok(events)
 }
 
+/// Tells which account each event of a log belongs to.
+///
+/// An event names its account. In a log of an older version only the start of a
+/// run does, and the events after it belong to the same account.
+#[derive(Default)]
+pub(crate) struct EventAccounts {
+    run: Option<String>,
+}
+
+impl EventAccounts {
+    /// Account of the next event. Call this for every event, in order.
+    pub(crate) fn owner_of(&mut self, event: &str, data: &serde_json::Value) -> Option<String> {
+        let named = data["account"].as_str().map(str::to_string);
+        if event == Checkpoint::RunStarted.as_event_name() {
+            self.run.clone_from(&named);
+        }
+        named.or_else(|| self.run.clone())
+    }
+}
+
+/// True unless both accounts are known and different. What names no account can
+/// belong to every account.
+pub(crate) fn same_account(one: Option<&str>, other: Option<&str>) -> bool {
+    one.zip(other).is_none_or(|(one, other)| one == other)
+}
+
+/// True for an empty file and for a file whose last line is complete.
+fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if file.metadata()?.len() == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    file.read_exact(&mut last)?;
+    Ok(last == *b"\n")
+}
+
 /// Return the highest checkpoint sequence number currently present in an audit log.
 ///
 /// Missing logs are treated as empty so the first run can create the file. Corrupt
 /// existing logs still fail closed because appending new checkpoints to them would
 /// make recovery ambiguity worse.
 pub fn max_checkpoint_sequence(path: &Path) -> Result<u64> {
-    match std::fs::read_to_string(path) {
+    // Without this, a log can look missing here and be there for `AuditLog::open`.
+    match std::fs::read_to_string(canonicalize_as_far_as_possible(path)?) {
         Ok(contents) => Ok(parse_audit_events_from_str(&contents)?
             .into_iter()
             .filter(|event| Checkpoint::from_event_name(&event.event).is_some())
@@ -429,6 +470,54 @@ pub fn validate_checkpoints_from_parsed(events: &[AuditEvent]) -> Result<()> {
     Ok(())
 }
 
+/// Append one line. Another program, such as a kill command, can write to the
+/// same file, and can have left half a line on a full disk.
+fn append_line(file: &mut std::fs::File, text: &str) -> std::io::Result<()> {
+    let separator = if ends_with_newline(file)? { "" } else { "\n" };
+    let line = format!("{separator}{text}\n");
+    let written = loop {
+        match write_once(file, line.as_bytes()) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            result => break result?,
+        }
+    };
+    // Never write the rest later: a line of the other program can be in between.
+    if written < line.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("only {written} of {} bytes were written", line.len()),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn write_once(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<usize> {
+    file.write(bytes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many more bytes this thread can write. `None`: no limit.
+    pub(crate) static FREE_SPACE: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Write until the disk of the test is full.
+#[cfg(test)]
+fn write_once(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<usize> {
+    let Some(free) = FREE_SPACE.get() else {
+        return file.write(bytes);
+    };
+    if free == 0 {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    let written = file.write(&bytes[..free.min(bytes.len())])?;
+    FREE_SPACE.set(Some(free - written));
+    Ok(written)
+}
+
 /// Append-only audit logger.
 ///
 /// # File permissions
@@ -460,8 +549,10 @@ pub fn validate_checkpoints_from_parsed(events: &[AuditEvent]) -> Result<()> {
 #[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
-    writer: BufWriter<std::fs::File>,
+    file: std::fs::File,
     clock_skew_detector: ClockSkewDetector,
+    /// The account that each new event belongs to.
+    pub(crate) account: Option<String>,
 }
 
 impl AuditLog {
@@ -514,6 +605,9 @@ impl AuditLog {
         detector: ClockSkewDetector,
     ) -> Result<Self> {
         validate_audit_path(path, workdir)?;
+        // The file that was checked, also when `path` has a `..` after a directory
+        // that is made only now.
+        let path = canonicalize_as_far_as_possible(path)?;
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
@@ -521,18 +615,27 @@ impl AuditLog {
         }
 
         let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
+        opts.create(true).read(true).append(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(path)?;
+        let file = opts.open(&path)?;
+        // A file that is on the disk is lost all the same when the names of its new
+        // directories are not.
+        let workdir = workdir.canonicalize()?;
+        let path_on_disk = path.canonicalize()?;
+        let is_inside = |entry: &&Path| **entry != workdir && entry.starts_with(&workdir);
+        for entry in path_on_disk.ancestors().take_while(is_inside) {
+            sync_directory_of(entry)?;
+        }
 
         Ok(Self {
-            path: path.to_path_buf(),
-            writer: BufWriter::new(file),
+            path,
+            file,
             clock_skew_detector: detector,
+            account: None,
         })
     }
 
@@ -549,7 +652,20 @@ impl AuditLog {
         window_id: Option<String>,
         data: serde_json::Value,
     ) -> Result<()> {
-        let ts = Utc::now();
+        self.append(event, None, sequence_number, window_id, data)
+    }
+
+    /// Write one line. After a run started, each line names the account of the
+    /// run: two accounts can share a log, and their orders can have equal ids.
+    fn append(
+        &mut self,
+        event: &'static str,
+        checkpoint: Option<String>,
+        sequence_number: Option<u64>,
+        window_id: Option<String>,
+        mut data: serde_json::Value,
+    ) -> Result<()> {
+        let ts = OffsetDateTime::now_utc();
 
         // Check for clock skew before logging
         match self.clock_skew_detector.check(ts) {
@@ -557,30 +673,43 @@ impl AuditLog {
             SkewResult::BackwardJump { duration } => {
                 warn!(
                     "Clock skew detected: backward jump of {} seconds",
-                    duration.num_seconds()
+                    duration.whole_seconds()
                 );
             }
             SkewResult::ForwardJump { duration, rate } => {
                 warn!(
                     "Clock skew detected: forward jump of {} seconds (rate: {:.2}x)",
-                    duration.num_seconds(),
+                    duration.whole_seconds(),
                     rate
                 );
             }
         }
 
+        if let (Some(account), Some(fields)) = (&self.account, data.as_object_mut()) {
+            fields
+                .entry("account")
+                .or_insert_with(|| account.as_str().into());
+        }
         let entry = AuditEvent {
             event: event.to_string(),
             ts,
             sequence_number,
             window_id,
-            checkpoint: None,
+            checkpoint,
             data,
         };
         let json = serde_json::to_string(&entry)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writeln!(self.writer, "{json}")?;
-        self.writer.flush()?;
+        append_line(&mut self.file, &json)?;
+        Ok(())
+    }
+
+    /// Log an event and wait until it is on disk.
+    ///
+    /// Order events use this in every build. They must survive a crash.
+    pub fn log_durable(&mut self, event: &'static str, data: serde_json::Value) -> Result<()> {
+        self.log(event, data)?;
+        self.file.sync_all()?;
         Ok(())
     }
 
@@ -595,41 +724,16 @@ impl AuditLog {
         sequence_number: u64,
         data: serde_json::Value,
     ) -> Result<()> {
-        let ts = Utc::now();
-
-        // Check for clock skew before logging
-        match self.clock_skew_detector.check(ts) {
-            SkewResult::Ok => {}
-            SkewResult::BackwardJump { duration } => {
-                warn!(
-                    "Clock skew detected: backward jump of {} seconds",
-                    duration.num_seconds()
-                );
-            }
-            SkewResult::ForwardJump { duration, rate } => {
-                warn!(
-                    "Clock skew detected: forward jump of {} seconds (rate: {:.2}x)",
-                    duration.num_seconds(),
-                    rate
-                );
-            }
-        }
-
-        let entry = AuditEvent {
-            event: checkpoint.as_event_name().to_string(),
-            ts,
-            sequence_number: Some(sequence_number),
-            window_id: None,
-            checkpoint: Some(format!("{:?}", checkpoint)),
+        self.append(
+            checkpoint.as_event_name(),
+            Some(format!("{checkpoint:?}")),
+            Some(sequence_number),
+            None,
             data,
-        };
-        let json = serde_json::to_string(&entry)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writeln!(self.writer, "{json}")?;
-        self.writer.flush()?;
+        )?;
 
         // Fsync to ensure checkpoint is durable
-        self.writer.get_ref().sync_all()?;
+        self.file.sync_all()?;
 
         Ok(())
     }
@@ -661,12 +765,25 @@ impl AuditLog {
     /// Only `cron_completed` events are considered. Other events like `cron_start`
     /// or `run_started` do not mark a window as complete. This ensures that
     /// incomplete or failed runs do not block subsequent attempts.
+    ///
+    /// This counts the windows of every account in the log.
     pub fn check_window_already_complete(&mut self, window_id: &str) -> Result<Option<u64>> {
-        self.writer.flush()?;
+        self.window_completed_for(window_id, None)
+    }
 
+    /// [`check_window_already_complete`](Self::check_window_already_complete) for
+    /// one account.
+    pub(crate) fn window_completed_for(
+        &mut self,
+        window_id: &str,
+        account: Option<&str>,
+    ) -> Result<Option<u64>> {
         let mut last_sequence: Option<u64> = None;
+        let mut accounts = EventAccounts::default();
         for event in parse_audit_events(&self.path)? {
+            let owner = accounts.owner_of(&event.event, &event.data);
             if event.event == "cron_completed"
+                && same_account(owner.as_deref(), account)
                 && event.window_id.as_deref() == Some(window_id)
                 && let Some(seq) = event.sequence_number
             {
@@ -689,57 +806,79 @@ impl AuditLog {
     /// * `Ok(())` - All checkpoints are valid
     /// * `Err(Error)` - Checkpoint validation failed with details
     pub fn validate_checkpoints(&mut self) -> Result<()> {
-        self.writer.flush()?;
         let events = parse_audit_events(&self.path)?;
         validate_checkpoints_from_parsed(&events)
     }
 }
 
-/// Walk `path` upward until finding an existing ancestor that
-/// `canonicalize`s, then rejoin the unresolved suffix. This lets
-/// callers pass an audit path whose target directory doesn't exist
-/// yet (common on first run), while still resolving any symlinks
-/// present in the existing prefix.
-fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
+/// Bring the name of `path` in its directory to the disk.
+///
+/// A sync of the file itself does not do that. Windows has no such call.
+///
+/// # Errors
+///
+/// Also when the file system refuses it, as some network ones do. A power cut there
+/// could hide an order, so no run starts on it.
+pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let parent = match path.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    };
+    let sync = || fs::File::open(parent)?.sync_all();
+    sync().map_err(|error| {
+        let text = format!(
+            "the directory {} cannot be brought to the disk: {error}. Make it readable for \
+             this user, or move the working directory to a local disk",
+            parent.display()
+        );
+        std::io::Error::new(error.kind(), text)
+    })
+}
+
+/// The one name of `path`, also when its last parts do not exist yet, as on a
+/// first run. It is the same before and after they are made.
+///
+/// Symlinks are followed. A `..` leaves the part before it, also a part that does
+/// not exist yet: a new directory is no link.
+///
+/// # Errors
+///
+/// A link to something that does not exist: a file made there would be elsewhere.
+pub(crate) fn canonicalize_as_far_as_possible(path: &Path) -> std::io::Result<PathBuf> {
     // Fast path: whole thing exists.
     if let Ok(p) = path.canonicalize() {
         return Ok(p);
     }
 
-    // Walk ancestors. For each step up, accumulate the stripped tail
-    // so we can rejoin it to the canonical prefix once we find one.
-    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-    let mut cursor = path;
-    loop {
-        match cursor.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                // Store the component we're stripping.
-                if let Some(name) = cursor.file_name() {
-                    tail.push(name);
-                }
-                if let Ok(canon) = parent.canonicalize() {
-                    let mut out = canon;
-                    for segment in tail.iter().rev() {
-                        out.push(segment);
-                    }
-                    return Ok(out);
-                }
-                cursor = parent;
+    let mut out = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
             }
-            // Reached the root (or an empty parent) without finding
-            // anything canonicalizable. Return the original path's
-            // canonicalize error so the caller sees a familiar
-            // `NotFound`.
-            _ => return path.canonicalize(),
+            Component::Normal(name) => {
+                out.push(name);
+                match out.canonicalize() {
+                    Ok(canonical) => out = canonical,
+                    Err(error) if out.symlink_metadata().is_ok() => return Err(error),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => out.push(component),
         }
     }
+    Ok(out)
 }
 
 /// Ensure `path` resolves to a filesystem location under `workdir`.
 /// `canonicalize` is symlink-aware, so the check also rejects
 /// symlinks in the existing portion of `path` that point outside
 /// `workdir`.
-fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
+pub(crate) fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
     let canonical_path = canonicalize_as_far_as_possible(path)?;
     let canonical_workdir = workdir.canonicalize()?;
     if !canonical_path.starts_with(&canonical_workdir) {
@@ -752,6 +891,7 @@ fn validate_audit_path(path: &Path, workdir: &Path) -> Result<()> {
 
 /// Convenience: log a run start event.
 pub fn log_run_started(audit: &mut AuditLog, target_file: &str, account_id: &str) -> Result<()> {
+    audit.account = Some(account_id.to_string());
     audit.log(
         "run_started",
         serde_json::json!({
@@ -768,6 +908,7 @@ pub fn log_run_started_checkpoint(
     target_file: &str,
     account_id: &str,
 ) -> Result<()> {
+    audit.account = Some(account_id.to_string());
     audit.log_checkpoint(
         Checkpoint::RunStarted,
         sequence_number,
@@ -932,7 +1073,7 @@ pub fn log_order_submitted(
     order: &crate::diff::RebalanceOrder,
     ibkr_id: i32,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_submitted",
         serde_json::json!({
             "symbol": order.symbol.as_str(),
@@ -969,7 +1110,7 @@ pub fn log_order_intent(
     audit: &mut AuditLog,
     order: &crate::diff::RebalanceOrder,
     client_order_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
     execution_context: &str,
 ) -> Result<()> {
@@ -981,7 +1122,7 @@ pub fn log_order_intent(
             "shares": order.shares,
             "limit": order.limit_price_cents as f64 / 100.0,
             "client_order_id": client_order_id,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
             "execution_context": execution_context,
         }),
@@ -994,7 +1135,7 @@ pub fn log_order_intent_checkpoint(
     sequence_number: u64,
     order: &crate::diff::RebalanceOrder,
     client_order_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
     execution_context: &str,
 ) -> Result<()> {
@@ -1007,9 +1148,106 @@ pub fn log_order_intent_checkpoint(
             "shares": order.shares,
             "limit": order.limit_price_cents as f64 / 100.0,
             "client_order_id": client_order_id,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
             "execution_context": execution_context,
+        }),
+    )
+}
+
+/// Name of the event that a build without write-ahead logging writes before it
+/// sends an order. The write-ahead build writes the `order_intent` checkpoint.
+pub const ORDER_SENDING_EVENT: &str = "order_sending";
+
+/// Name of the event for a sent order without a confirmed end.
+pub const ORDER_UNCONFIRMED_EVENT: &str = "order_unconfirmed";
+
+/// Name of the event with the live orders that a run found at its start. It does
+/// not settle an earlier order: one that is not in the list can still arrive.
+pub const OPEN_ORDERS_CHECKED_EVENT: &str = "open_orders_checked";
+
+/// Name of the event for an order that a person declared to be over.
+pub const ORDER_SETTLED_EVENT: &str = "order_settled";
+
+/// Record that a person looked at the broker, and that `order` is over.
+///
+/// The event counts for this order only.
+pub fn log_order_settled(
+    audit: &mut AuditLog,
+    account: &str,
+    order: &crate::kill::DanglingOrder,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_SETTLED_EVENT,
+        serde_json::json!({
+            "account": account,
+            "symbol": order.symbol,
+            "action": order.action,
+            "shares": order.shares,
+            "ibkr_id": order.ibkr_id,
+            "client_order_id": order.client_order_id,
+            "sent_at": crate::timestamp::to_rfc3339(order.timestamp),
+        }),
+    )
+}
+
+/// Record which open orders the broker showed for `account`. `symbols` holds
+/// `null` for an order without a readable symbol.
+pub fn log_open_orders_checked(
+    audit: &mut AuditLog,
+    account: &str,
+    open_orders: &[nanobook_broker::BrokerOrderStatus],
+) -> Result<()> {
+    let symbols: Vec<Option<&str>> = open_orders
+        .iter()
+        .map(|order| order.symbol.as_ref().map(|symbol| symbol.as_str()))
+        .collect();
+    audit.log_durable(
+        OPEN_ORDERS_CHECKED_EVENT,
+        serde_json::json!({
+            "account": account,
+            "count": open_orders.len(),
+            "symbols": symbols,
+        }),
+    )
+}
+
+/// Record that an order is about to be sent. Durable before the call returns.
+pub fn log_order_sending(
+    audit: &mut AuditLog,
+    order: &crate::diff::RebalanceOrder,
+    client_order_id: &str,
+    target_spec_reference: &str,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_SENDING_EVENT,
+        serde_json::json!({
+            "symbol": order.symbol.as_str(),
+            "action": format!("{}", order.action),
+            "shares": order.shares,
+            "limit": order.limit_price_cents as f64 / 100.0,
+            "client_order_id": client_order_id,
+            "target_spec_reference": target_spec_reference,
+        }),
+    )
+}
+
+/// Record that a sent order has no confirmed end. It may be live or filled.
+pub fn log_order_unconfirmed(
+    audit: &mut AuditLog,
+    order: &crate::diff::RebalanceOrder,
+    client_order_id: &str,
+    error_message: &str,
+) -> Result<()> {
+    audit.log_durable(
+        ORDER_UNCONFIRMED_EVENT,
+        serde_json::json!({
+            "symbol": order.symbol.as_str(),
+            "action": format!("{}", order.action),
+            "shares": order.shares,
+            "limit": order.limit_price_cents as f64 / 100.0,
+            "client_order_id": client_order_id,
+            "error_message": error_message,
         }),
     )
 }
@@ -1021,7 +1259,7 @@ pub fn log_order_failed(
     error_message: &str,
     context: &str,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_failed",
         serde_json::json!({
             "error_type": error_type,
@@ -1054,13 +1292,13 @@ pub fn log_order_failed_checkpoint(
 #[cfg(feature = "write_ahead_logging")]
 pub fn log_positions_intent(
     audit: &mut AuditLog,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log(
         "positions_intent",
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1071,14 +1309,14 @@ pub fn log_positions_intent(
 pub fn log_positions_intent_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::PositionsIntent,
         sequence_number,
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1146,7 +1384,7 @@ pub fn log_quotes_intent(
     audit: &mut AuditLog,
     symbols: &[nanobook::Symbol],
     staleness_threshold_sec: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     let symbol_list: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
@@ -1156,7 +1394,7 @@ pub fn log_quotes_intent(
         serde_json::json!({
             "symbols": symbol_list,
             "staleness_threshold_sec": staleness_threshold_sec,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1169,7 +1407,7 @@ pub fn log_quotes_intent_checkpoint(
     sequence_number: u64,
     symbols: &[nanobook::Symbol],
     staleness_threshold_sec: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     let symbol_list: Vec<_> = symbols.iter().map(|s| s.as_str()).collect();
@@ -1180,7 +1418,7 @@ pub fn log_quotes_intent_checkpoint(
         serde_json::json!({
             "symbols": symbol_list,
             "staleness_threshold_sec": staleness_threshold_sec,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1195,8 +1433,7 @@ pub fn log_quotes_result(
     let quote_data: Vec<_> = quotes
         .iter()
         .map(|q| {
-            let timestamp = chrono::DateTime::<chrono::Utc>::from(q.timestamp)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let timestamp = crate::timestamp::whole_seconds(q.timestamp);
             serde_json::json!({
                 "symbol": q.symbol.as_str(),
                 "bid_cents": q.bid_cents,
@@ -1225,8 +1462,7 @@ pub fn log_quotes_result_checkpoint(
     let quote_data: Vec<_> = quotes
         .iter()
         .map(|q| {
-            let timestamp = chrono::DateTime::<chrono::Utc>::from(q.timestamp)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let timestamp = crate::timestamp::whole_seconds(q.timestamp);
             serde_json::json!({
                 "symbol": q.symbol.as_str(),
                 "bid_cents": q.bid_cents,
@@ -1250,13 +1486,13 @@ pub fn log_quotes_result_checkpoint(
 #[cfg(feature = "write_ahead_logging")]
 pub fn log_account_summary_intent(
     audit: &mut AuditLog,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log(
         "account_summary_intent",
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1267,14 +1503,14 @@ pub fn log_account_summary_intent(
 pub fn log_account_summary_intent_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
     target_spec_reference: &str,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::AccountSummaryIntent,
         sequence_number,
         serde_json::json!({
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
             "target_spec_reference": target_spec_reference,
         }),
     )
@@ -1320,14 +1556,14 @@ pub fn log_cancel_intent(
     audit: &mut AuditLog,
     order_id: u64,
     cancellation_reason: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
 ) -> Result<()> {
     audit.log(
         "cancel_intent",
         serde_json::json!({
             "order_id": order_id,
             "cancellation_reason": cancellation_reason,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
         }),
     )
 }
@@ -1339,7 +1575,7 @@ pub fn log_cancel_intent_checkpoint(
     sequence_number: u64,
     order_id: u64,
     cancellation_reason: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: OffsetDateTime,
 ) -> Result<()> {
     audit.log_checkpoint(
         Checkpoint::CancelIntent,
@@ -1347,7 +1583,7 @@ pub fn log_cancel_intent_checkpoint(
         serde_json::json!({
             "order_id": order_id,
             "cancellation_reason": cancellation_reason,
-            "timestamp": timestamp.to_rfc3339(),
+            "timestamp": crate::timestamp::to_rfc3339(timestamp),
         }),
     )
 }
@@ -1390,25 +1626,31 @@ pub fn log_cancel_result_checkpoint(
     )
 }
 
-/// Convenience: log order fill.
+/// A price of 0 means that the broker provided no average price.
+fn known_price(price: f64) -> Option<f64> {
+    Some(price).filter(|price| *price != 0.0)
+}
+
+/// Convenience: log order fill. The price is `null` when the broker provided none.
 pub fn log_order_filled(
     audit: &mut AuditLog,
     result: &nanobook_broker::ibkr::orders::OrderResult,
 ) -> Result<()> {
-    audit.log(
+    audit.log_durable(
         "order_filled",
         serde_json::json!({
             "symbol": result.symbol.as_str(),
             "ibkr_id": result.order_id,
             "filled": result.filled_shares,
-            "avg_price": result.avg_fill_price,
+            "avg_price": known_price(result.avg_fill_price),
             "commission": result.commission,
             "status": format!("{:?}", result.status),
         }),
     )
 }
 
-/// Convenience: log order fill as a checkpoint.
+/// Convenience: log order fill as a checkpoint. The price is `null` when the broker
+/// provided none.
 pub fn log_order_filled_checkpoint(
     audit: &mut AuditLog,
     sequence_number: u64,
@@ -1421,7 +1663,7 @@ pub fn log_order_filled_checkpoint(
             "symbol": result.symbol.as_str(),
             "ibkr_id": result.order_id,
             "filled": result.filled_shares,
-            "avg_price": result.avg_fill_price,
+            "avg_price": known_price(result.avg_fill_price),
             "commission": result.commission,
             "status": format!("{:?}", result.status),
         }),
@@ -1541,7 +1783,10 @@ pub fn log_cron_completed(
             "filled": filled,
             "failed": failed,
         }),
-    )
+    )?;
+    // Without this event the window would run again.
+    audit.file.sync_all()?;
+    Ok(())
 }
 
 /// Convenience: log idempotency rejection.
@@ -1561,6 +1806,89 @@ pub fn log_idempotency_rejection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_directory_of_a_file_is_brought_to_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        sync_directory_of(&dir.path().join("file")).unwrap();
+        // The working directory.
+        sync_directory_of(Path::new("file")).unwrap();
+        if cfg!(unix) {
+            let missing = dir.path().join("missing");
+            let error = sync_directory_of(&missing.join("file")).unwrap_err();
+            let named = missing.display().to_string();
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+        // This one refuses the sync, as some network disks do.
+        if cfg!(target_os = "linux") {
+            let error = sync_directory_of(Path::new("/proc/self/fd/0")).unwrap_err();
+            assert!(
+                error.to_string().contains("/proc/self/fd cannot"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_event_after_a_failed_write_gets_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let [mut runner, mut kill] = [0, 1].map(|_| AuditLog::open_in(&path, dir.path()).unwrap());
+        FREE_SPACE.set(Some(20));
+        runner.log_simple("order_sending").unwrap_err();
+        FREE_SPACE.set(None);
+        kill.log_simple("kill_completed").unwrap();
+        runner.log_simple("run_started").unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 3, "{contents}");
+        for line in &lines[1..] {
+            parse_audit_events_from_str(line).unwrap();
+        }
+    }
+
+    /// A kill command writes while the runner writes.
+    #[test]
+    fn long_lines_of_two_programs_do_not_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+                scope.spawn(move || {
+                    for length in 0..100 {
+                        // Lengths on both sides of the usual buffer of 8 KB.
+                        let text = "x".repeat(length * 200);
+                        let data = serde_json::json!({ "writer": writer, "text": text });
+                        log.log("positions_fetched", data).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(parse_audit_events(&path).unwrap().len(), 400);
+    }
+
+    /// A crash can cut a line off. The next event must not become part of it.
+    #[test]
+    fn an_event_after_a_cut_off_line_gets_its_own_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let cut_off = r#"{"event":"order_sub"#;
+        fs::write(&path, cut_off).unwrap();
+        for _ in 0..2 {
+            let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
+            log.log_simple("kill_requested").unwrap();
+        }
+        let contents = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], cut_off);
+        for line in &lines[1..] {
+            parse_audit_events_from_str(line).unwrap();
+        }
+        // The damage stays visible.
+        assert!(parse_audit_events(&path).is_err());
+    }
 
     #[test]
     fn audit_log_writes_jsonl() {
@@ -1679,7 +2007,7 @@ mod tests {
             // Write a checkpoint with non-monotonic sequence number
             let event = AuditEvent {
                 event: "diff_computed".to_string(),
-                ts: chrono::Utc::now(),
+                ts: OffsetDateTime::now_utc(),
                 sequence_number: Some(1), // Should be > 2, not < 2
                 window_id: None,
                 checkpoint: Some("DiffComputed".to_string()),
@@ -1701,7 +2029,7 @@ mod tests {
         // Write a checkpoint without sequence number
         let event = AuditEvent {
             event: "run_started".to_string(),
-            ts: chrono::Utc::now(),
+            ts: OffsetDateTime::now_utc(),
             sequence_number: None, // Missing sequence number
             window_id: None,
             checkpoint: Some("RunStarted".to_string()),
@@ -1730,6 +2058,26 @@ mod tests {
             AuditLog::open_in(&path, dir.path()).is_ok(),
             "nonexistent path under workdir must be accepted"
         );
+    }
+
+    /// A `..` counts also after a directory that does not exist yet.
+    #[test]
+    fn sandboxing_rejects_a_way_out_through_what_does_not_exist() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join("new/../../elsewhere/audit.jsonl");
+        let error = AuditLog::open_in(&path, &work).unwrap_err();
+        assert!(matches!(error, Error::AuditPathOutsideWorkdir { .. }));
+        #[cfg(unix)]
+        {
+            // The file would be made where the link points.
+            let target = root.path().join("elsewhere.jsonl");
+            std::os::unix::fs::symlink(&target, work.join("audit.jsonl")).unwrap();
+            assert!(AuditLog::open_in(&work.join("audit.jsonl"), &work).is_err());
+        }
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the working directory");
     }
 
     /// An absolute path pointing outside `workdir` is rejected with
@@ -1840,7 +2188,7 @@ mod tests {
 
         // Create detector with low threshold for testing
         let mut detector = ClockSkewDetector::with_thresholds(5, 2.0);
-        let past_ts = Utc::now() - chrono::Duration::seconds(10);
+        let past_ts = OffsetDateTime::now_utc() - time::Duration::seconds(10);
         detector.set_last_timestamp(past_ts);
 
         let mut log = AuditLog::open_in_with_detector(&path, dir.path(), detector).unwrap();
@@ -1861,7 +2209,7 @@ mod tests {
 
         // Create detector with low threshold for testing
         let mut detector = ClockSkewDetector::with_thresholds(5, 2.0);
-        let past_ts = Utc::now() - chrono::Duration::seconds(100);
+        let past_ts = OffsetDateTime::now_utc() - time::Duration::seconds(100);
         detector.set_last_timestamp(past_ts);
 
         let mut log = AuditLog::open_in_with_detector(&path, dir.path(), detector).unwrap();
@@ -2213,7 +2561,7 @@ mod tests {
             notional_cents: 1_500_000,
             description: "test order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2257,7 +2605,7 @@ mod tests {
             notional_cents: 1_500_000,
             description: "test order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2356,7 +2704,7 @@ mod tests {
             notional_cents: 1_250_000,
             description: "test sell order",
         };
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2520,7 +2868,7 @@ mod tests {
     fn log_positions_intent_creates_valid_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_positions_intent.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2543,7 +2891,7 @@ mod tests {
     fn log_positions_intent_checkpoint_creates_valid_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_positions_intent_checkpoint.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2658,7 +3006,7 @@ mod tests {
     fn log_quotes_intent_creates_valid_event() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_quotes_intent.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
         let symbols = vec![nanobook::Symbol::new("AAPL"), nanobook::Symbol::new("MSFT")];
 
         {
@@ -2684,7 +3032,7 @@ mod tests {
     fn log_quotes_intent_checkpoint_creates_valid_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_quotes_intent_checkpoint.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
         let symbols = vec![nanobook::Symbol::new("AAPL")];
 
         {
@@ -2933,7 +3281,7 @@ mod tests {
     fn log_account_summary_intent_and_result_create_valid_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_account_summary.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -2958,7 +3306,7 @@ mod tests {
     fn log_cancel_intent_and_result_create_valid_events() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test_cancel.jsonl");
-        let timestamp = chrono::Utc::now();
+        let timestamp = OffsetDateTime::now_utc();
 
         {
             let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
@@ -3010,5 +3358,49 @@ mod tests {
 
         let mut log = AuditLog::open_in(&path, dir.path()).unwrap();
         assert!(log.validate_checkpoints().is_ok());
+    }
+
+    #[test]
+    fn max_checkpoint_sequence_missing_file_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            max_checkpoint_sequence(&dir.path().join("missing.jsonl")).unwrap(),
+            0
+        );
+        assert!(max_checkpoint_sequence(dir.path()).is_err());
+    }
+
+    #[cfg(feature = "write_ahead_logging")]
+    #[test]
+    fn cancel_result_must_follow_cancel_intent() {
+        let ok = parse_audit_events_from_str(
+            r#"{"event":"run_started","ts":"2026-01-01T00:00:00Z","sequence_number":1,"checkpoint":"RunStarted"}
+{"event":"positions_intent","ts":"2026-01-01T00:00:00Z","sequence_number":2,"checkpoint":"PositionsIntent"}
+{"event":"positions_result","ts":"2026-01-01T00:00:00Z","sequence_number":3,"checkpoint":"PositionsResult"}
+{"event":"diff_computed","ts":"2026-01-01T00:00:00Z","sequence_number":4,"checkpoint":"DiffComputed","orders":[]}
+{"event":"cancel_intent","ts":"2026-01-01T00:00:00Z","sequence_number":5,"checkpoint":"CancelIntent"}
+{"event":"cancel_result","ts":"2026-01-01T00:00:00Z","sequence_number":6,"checkpoint":"CancelResult"}
+"#,
+        )
+        .unwrap();
+        assert!(validate_checkpoints_from_parsed(&ok).is_ok());
+
+        let swapped = parse_audit_events_from_str(
+            r#"{"event":"run_started","ts":"2026-01-01T00:00:00Z","sequence_number":1,"checkpoint":"RunStarted"}
+{"event":"positions_intent","ts":"2026-01-01T00:00:00Z","sequence_number":2,"checkpoint":"PositionsIntent"}
+{"event":"positions_result","ts":"2026-01-01T00:00:00Z","sequence_number":3,"checkpoint":"PositionsResult"}
+{"event":"diff_computed","ts":"2026-01-01T00:00:00Z","sequence_number":4,"checkpoint":"DiffComputed","orders":[]}
+{"event":"cancel_result","ts":"2026-01-01T00:00:00Z","sequence_number":5,"checkpoint":"CancelResult"}
+{"event":"cancel_intent","ts":"2026-01-01T00:00:00Z","sequence_number":6,"checkpoint":"CancelIntent"}
+"#,
+        )
+        .unwrap();
+        let err = validate_checkpoints_from_parsed(&swapped).unwrap_err();
+        match err {
+            Error::AuditValidation(m) => {
+                assert!(m.contains("CancelResult must come after CancelIntent"));
+            }
+            other => panic!("expected AuditValidation, got {other:?}"),
+        }
     }
 }

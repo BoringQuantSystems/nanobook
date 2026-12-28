@@ -6,9 +6,9 @@
 #[cfg(feature = "write_ahead_logging")]
 use nanobook::Symbol;
 #[cfg(feature = "write_ahead_logging")]
-use nanobook_broker::mock::{FillMode, MockBroker};
+use nanobook_broker::Broker;
 #[cfg(feature = "write_ahead_logging")]
-use nanobook_broker::{Broker, BrokerOrder, BrokerOrderType, BrokerSide};
+use nanobook_broker::mock::{FillMode, MockBroker};
 use nanobook_rebalancer::audit::{AuditLog, Checkpoint, parse_audit_events};
 use nanobook_rebalancer::recovery::{RecoveryAction, reconstruct_state};
 
@@ -115,21 +115,10 @@ fn test_crash_after_order_intent_before_broker_call() {
     #[cfg(feature = "write_ahead_logging")]
     {
         let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-        assert!(result.is_ok(), "Reconciliation should succeed");
-
-        // Verify audit log was updated with OrderFailed
-        let events = parse_audit_events(&audit_path).unwrap();
-        let failed_events: Vec<_> = events
-            .iter()
-            .filter(|e| e.event == "order_failed")
-            .collect();
-        assert_eq!(failed_events.len(), 1, "Should have one OrderFailed event");
-
-        // Verify the failure reason indicates order not found at broker
-        let failed_event = &failed_events[0];
-        // The error_type field might be in a different location or named differently
-        // Just verify that the event exists and has some data
-        assert!(!failed_event.data.is_null(), "OrderFailed should have data");
+        // The order can still be on its way: nobody knows that it was not sent.
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("does not list"), "{error}");
+        assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 5);
     }
 
     // Verify no duplicate order was submitted
@@ -223,22 +212,20 @@ fn test_crash_after_broker_call_before_order_submitted_logging() {
     #[cfg(not(feature = "write_ahead_logging"))]
     assert_eq!(action, RecoveryAction::ManualReview);
 
-    // Create MockBroker with the order already submitted (simulating broker call succeeded)
+    // 50 shares open, none filled. The mock fill mode is based on 100 shares.
     let mut broker = MockBroker::builder()
-        .fill_mode(FillMode::ImmediatePartial(0.5))
         .with_position(Symbol::new("AAPL"), 100, 150_00)
         .build();
     broker.connect().unwrap();
-
-    // Submit the order to broker (simulating the broker call that happened before crash)
-    let order = BrokerOrder {
-        symbol: Symbol::new("AAPL"),
-        side: BrokerSide::Buy,
-        quantity: 50,
-        order_type: BrokerOrderType::Market,
-        client_order_id: None,
-    };
-    broker.submit_order(&order).unwrap();
+    broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+        id: nanobook_broker::types::OrderId(1),
+        symbol: Some(Symbol::new("AAPL")),
+        status: nanobook_broker::types::OrderState::Submitted,
+        filled_quantity: 0,
+        remaining_quantity: 50,
+        avg_fill_price_cents: 0,
+        client_order_id: Some("client_aapl_456".to_string()),
+    }]);
 
     // Run broker reconciliation
     #[cfg(feature = "write_ahead_logging")]
@@ -453,26 +440,21 @@ fn test_multiple_sequential_crashes() {
         broker.connect().unwrap();
 
         let (state, _) = reconstruct_state(&audit_path).unwrap();
-        let result = reconcile_incomplete_intents(&broker, &state, &audit_path);
-        assert!(result.is_ok());
-    }
+        // The order is still on its way.
+        reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap_err();
+        assert_eq!(parse_audit_events(&audit_path).unwrap().len(), 5);
 
-    // Second crash: after OrderSubmitted (simulating process crashed again after reconciliation)
-    #[cfg(feature = "write_ahead_logging")]
-    {
-        let mut log = AuditLog::open_in(&audit_path, workdir).unwrap();
-        // Simulate broker call succeeded and order was submitted
-        log.log_checkpoint(
-            Checkpoint::OrderSubmitted,
-            6,
-            serde_json::json!({
-                "symbol": "AAPL",
-                "ibkr_id": 54321,
-                "reconciled": true,
-            }),
-        )
-        .unwrap();
-        // CRASH AGAIN
+        // It arrived. The next recovery finds it, and the process crashes again.
+        broker.set_open_order_statuses(vec![nanobook_broker::types::BrokerOrderStatus {
+            id: nanobook_broker::types::OrderId(54321),
+            symbol: Some(Symbol::new("AAPL")),
+            status: nanobook_broker::types::OrderState::Submitted,
+            filled_quantity: 0,
+            remaining_quantity: 50,
+            avg_fill_price_cents: 0,
+            client_order_id: Some("client_aapl_multi".to_string()),
+        }]);
+        reconcile_incomplete_intents(&broker, &state, &audit_path).unwrap();
     }
 
     // Recover from second crash
