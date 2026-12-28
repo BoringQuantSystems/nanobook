@@ -64,6 +64,9 @@ Known limits:
 - **One directory for each account.** The lock against a second run is a file in the
   working directory. Two runs for one account from two directories do not see each
   other, and both can buy. Always start the rebalancer in the same directory.
+- The working directory must be on a local disk. Some network disks cannot promise that a
+  new file is still there after a power cut. On such a disk, `run`, `recover` and `settle`
+  stop with an error.
 - The account can hold US-dollar stocks only. With an option, a bond, a stock in another
   currency or a symbol of more than 8 bytes, `run`, `positions` and `reconcile` stop and
   name that position. `recover` leaves it out, with a warning in the log.
@@ -180,9 +183,9 @@ removes that file when it exits, including after an error. A second file,
 `rebalancer kill` reads both, and a lock tells whether that process still is a rebalancer.
 After a crash both files stay. A crash in the middle of a start can leave only the second
 one, or none. The second one also stays while the audit log has an order without a known
-end. `run`, `recover` and `settle` with another configuration then stop with exit code 3,
-until `recover` or `settle` with that configuration has found an end for each of its
-orders. When the second file is missing or cannot be read, no configuration can do that:
+end, also after a successful `kill`. `run`, `recover` and `settle` with another
+configuration then stop with exit code 3, until `recover` or `settle` with that
+configuration has found an end for each of its orders. When the second file is missing or cannot be read, no configuration can do that:
 look at the broker first, until each order of that run is over, then remove both files.
 Version 0.10.2 and older have neither, so this `kill` cannot stop them: stop the old
 rebalancer and check its open orders **before** you upgrade.

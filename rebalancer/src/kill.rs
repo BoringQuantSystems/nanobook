@@ -39,6 +39,7 @@ use crate::audit::{
 };
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::execution::resolve_audit_path;
 use crate::pid_file::{self, RunState, Scope, pid_file_exists, read_pid_file, read_scope};
 use crate::process::Process;
 use crate::settle::{SentOrder, Settlement};
@@ -495,7 +496,8 @@ struct KillLog {
 
 impl KillLog {
     fn open(config: &Config) -> Self {
-        Self::from(AuditLog::open(&config.audit_path()).map(|mut audit| {
+        let log = resolve_audit_path(config, Path::new(".")).and_then(|path| AuditLog::open(&path));
+        Self::from(log.map(|mut audit| {
             audit.account = Some(config.account.id.clone());
             audit
         }))
@@ -940,8 +942,8 @@ fn stop_and_cancel(log: &mut KillLog, config: &Config, timeout: Duration) -> Res
     // Also without a runner, its orders can still be live at the broker.
     info!("{reason}. Checking the broker for open orders");
     let result = cancel_at_broker(log, &found, forced, started, || cancel_with_ibkr(config));
-    // The orders of a rebalancer that crashed are checked now, so a later kill for
-    // another configuration needs no warning about them.
+    // The orders of a rebalancer that crashed are checked now. Its scope stays while
+    // its log does not have each end: only a program that uses the same log sees that.
     if result.is_ok()
         && let Err(error) = pid_file::remove_leftovers(pid_path, &lock)
     {
@@ -1012,13 +1014,12 @@ pub(crate) fn cancel_and_account_for(
 ) -> ForcefulCancelReport {
     let mut report = cancel_and_look_again(broker, &mut |delay| sleep(delay), sleep);
     if report.succeeded() {
-        report.orders_not_over = crate::recovery::orders_not_over(
-            broker,
-            &config.audit_path(),
-            &config.account.id,
-            &mut |delay| sleep(delay),
-        )
-        .unwrap_or_else(|error| vec![format!("the audit log cannot be read: {error}")]);
+        report.orders_not_over = resolve_audit_path(config, Path::new("."))
+            .and_then(|log| {
+                let account = &config.account.id;
+                crate::recovery::orders_not_over(broker, &log, account, &mut |delay| sleep(delay))
+            })
+            .unwrap_or_else(|error| vec![format!("the audit log cannot be read: {error}")]);
     }
     report
 }
@@ -1258,7 +1259,7 @@ fn stop_and_read_log(log: &mut KillLog, config: &Config, timeout: Duration) -> R
 
     // Step 5: Verify no dangling orders
     info!("Verifying no dangling orders in audit log...");
-    let dangling = verify_no_dangling_orders(&config.audit_path())?;
+    let dangling = verify_no_dangling_orders(&resolve_audit_path(config, Path::new("."))?)?;
 
     if !dangling.is_empty() {
         let message = format!(
@@ -1929,7 +1930,18 @@ timeout_secs = {timeout_secs}
     #[test]
     #[cfg(feature = "guaranteed_kill_switch")]
     fn a_kill_without_an_audit_log_does_its_work_and_says_so() {
-        let mut log = KillLog::from(Err(Error::Aborted("no log".into())));
+        // A disk that refuses the sync of a directory stops a run, but no kill.
+        if cfg!(unix) {
+            let missing = Path::new("no-such-directory/audit.jsonl");
+            let refused = crate::audit::sync_directory_of(missing).unwrap_err();
+            a_kill_ends_well_without_its_log(refused.into(), "cannot be brought");
+        }
+        a_kill_ends_well_without_its_log(Error::Aborted("no log".into()), "no log");
+    }
+
+    #[cfg(feature = "guaranteed_kill_switch")]
+    fn a_kill_ends_well_without_its_log(reason: Error, text: &str) {
+        let mut log = KillLog::from(Err(reason));
         let stopped = stop_runner(
             &mut log,
             4242,
@@ -1948,7 +1960,7 @@ timeout_secs = {timeout_secs}
         assert!(result.is_ok() && is_asked.get());
         let error = log.finish(result).unwrap_err().to_string();
         assert!(error.contains("The kill is done"), "{error}");
-        assert!(error.contains("no log"), "{error}");
+        assert!(error.contains(text), "{error}");
     }
 
     /// Without a complete read of the open orders the kill is not a success.
@@ -2775,12 +2787,25 @@ timeout_secs = {timeout_secs}
         }
         std::fs::write(pid_file::scope_path(pid_path), said).unwrap();
 
-        // The kill with its configuration checks its orders and removes the file.
+        // The kill with its configuration checks its orders. The scope stays until
+        // the log has each end too: a run with another log would know nothing of it.
         let own = of_another_account(&config);
+        let log = resolve_audit_path(&own, dir.path()).unwrap();
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let sent = r#"{"ts":"2026-12-28T10:00:00Z","event":"order_sending","account":"DU7654321","symbol":"AAPL","client_order_id":"nb-1","action":"BUY","shares":5,"limit":10.0}"#;
+        std::fs::write(&log, format!("{sent}\n")).unwrap();
+        let stopped = stop_all_runners(&own, pid_path, stop).unwrap();
+        pid_file::remove_leftovers(pid_path, &stopped.lock).unwrap();
+        assert!(!pid_file_exists(pid_path));
+        assert!(pid_file::has_leftovers(pid_path));
+        drop(stopped);
+        assert!(pid_file::PidFileGuard::create_for(pid_path.into(), &config).is_err());
+
+        std::fs::write(&log, "").unwrap();
         let stopped = stop_all_runners(&own, pid_path, stop).unwrap();
         assert!(stopped.found.not_checked.is_empty());
         pid_file::remove_leftovers(pid_path, &stopped.lock).unwrap();
-        assert!(!pid_file_exists(pid_path));
+        assert!(!pid_file::has_leftovers(pid_path));
         drop(stopped);
         let stopped = stop_all_runners(&config, pid_path, stop).unwrap();
         assert!(stopped.found.not_checked.is_empty());

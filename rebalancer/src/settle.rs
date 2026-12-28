@@ -82,10 +82,12 @@ impl<'a> Settlement<'a> {
 ///
 /// An error when the log cannot be read: each of its lines could be an order.
 pub fn orders_without_an_end(audit_path: &Path, account: &str) -> Result<Vec<DanglingOrder>> {
+    // Without this, a log can look missing here and be there for `AuditLog::open`.
+    let audit_path = audit::canonicalize_as_far_as_possible(audit_path)?;
     if !audit_path.try_exists()? {
         return Ok(Vec::new());
     }
-    let mut orders = verify_no_dangling_orders(audit_path)?;
+    let mut orders = verify_no_dangling_orders(&audit_path)?;
     orders.retain(|order| audit::same_account(order.account.as_deref(), Some(account)));
     Ok(orders)
 }
@@ -129,7 +131,7 @@ pub fn settle_orders(
     workdir: &Path,
     is_over: &mut dyn FnMut(&DanglingOrder) -> Result<bool>,
 ) -> Result<()> {
-    let path = crate::execution::resolve_audit_path(config, workdir);
+    let path = crate::execution::resolve_audit_path(config, workdir)?;
     audit::validate_audit_path(&path, workdir)?;
     let orders = orders_without_an_end(&path, &config.account.id)?;
     if orders.is_empty() {

@@ -1476,7 +1476,7 @@ pub(crate) fn recover_with(
     broker: Option<&dyn Broker>,
     sleep: &mut dyn FnMut(Duration),
 ) -> Result<RecoveryAction> {
-    let audit_log_path = config.audit_path();
+    let audit_log_path = crate::execution::resolve_audit_path(config, std::path::Path::new("."))?;
 
     println!(
         "Recovering from crash using audit log: {}",

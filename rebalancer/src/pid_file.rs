@@ -30,7 +30,8 @@
 //!   an order without a known end, or cannot be read.
 //! - A crash at any step leaves nothing, the scope, or both files. Each file that
 //!   is left says that the orders of that program need a look.
-//! - A `--kill` that has checked those orders at the broker removes both files.
+//! - A `--kill` that has checked those orders at the broker removes the PID, and the
+//!   scope under the same condition.
 //!
 //! # Default Location
 //!
@@ -88,15 +89,20 @@ impl Scope {
     pub(crate) fn new(config: &Config, pid_path: &Path) -> Result<Self> {
         let workdir = std::path::absolute(pid_path).map_err(Error::Audit)?;
         let workdir = workdir.parent().unwrap_or(&workdir);
-        let audit_log = crate::execution::resolve_audit_path(config, workdir);
-        // One file can have several names. Both programs must get the same one.
-        let audit_log = crate::audit::canonicalize_as_far_as_possible(&audit_log)?;
+        let audit_log = crate::execution::resolve_audit_path(config, workdir)?;
+        // Two paths must never have the same text here.
+        let audit_log = audit_log.into_os_string().into_string().map_err(|path| {
+            Error::Config(format!(
+                "the path of the audit log, {}, must be valid UTF-8. Use another directory",
+                path.display()
+            ))
+        })?;
         Ok(Self {
             account: config.account.id.clone(),
             host: config.connection.host.clone(),
             port: config.connection.port,
             client_id: config.connection.client_id,
-            audit_log: audit_log.to_string_lossy().into_owned(),
+            audit_log,
         })
     }
 
@@ -223,7 +229,21 @@ pub(crate) fn has_leftovers(pid_path: &Path) -> bool {
 /// caller holds the run lock.
 #[cfg_attr(not(feature = "guaranteed_kill_switch"), allow(dead_code))]
 pub(crate) fn remove_leftovers(pid_path: &Path, _nobody_runs: &HeldLock) -> std::io::Result<()> {
+    remove_files(pid_path, read_scope(pid_path).as_ref())
+}
+
+/// Remove the PID, then the scope. The scope stays while the log that it names has
+/// an order without a known end, or cannot be read.
+fn remove_files(pid_path: &Path, scope: Option<&Scope>) -> std::io::Result<()> {
+    let has_open_end = scope.is_some_and(|scope| {
+        crate::settle::orders_without_an_end(Path::new(&scope.audit_log), &scope.account)
+            .map_or(true, |orders| !orders.is_empty())
+    });
+    // The PID goes first: a kill that still finds it can read the scope too.
     remove_if_there(pid_path)?;
+    if has_open_end {
+        return Ok(());
+    }
     remove_if_there(&scope_path(pid_path))
 }
 
@@ -548,18 +568,7 @@ impl Drop for PidFileGuard {
         if self.lock.is_none() {
             return;
         }
-        let has_open_end = self.scope.as_ref().is_some_and(|scope| {
-            crate::settle::orders_without_an_end(Path::new(&scope.audit_log), &scope.account)
-                .map_or(true, |orders| !orders.is_empty())
-        });
-        // The PID goes first: a kill that still finds it can read the scope too.
-        let removed = remove_if_there(&self.path).and_then(|()| {
-            if has_open_end {
-                return Ok(());
-            }
-            remove_if_there(&scope_path(&self.path))
-        });
-        if let Err(error) = removed {
+        if let Err(error) = remove_files(&self.path, self.scope.as_ref()) {
             tracing::warn!(
                 path = %self.path.display(),
                 error = %error,
@@ -809,10 +818,28 @@ mod tests {
             let path = dir.path().join("rebalancer.pid");
             config.logging.dir = logs.into();
             let before = Scope::new(&config, &path).unwrap();
-            let log = crate::execution::resolve_audit_path(&config, dir.path());
+            let log = crate::execution::resolve_audit_path(&config, dir.path()).unwrap();
             drop(crate::audit::AuditLog::open_in(&log, dir.path()).unwrap());
             assert_eq!(Scope::new(&config, &path).unwrap(), before, "{logs}");
             assert!(Path::new(&before.audit_log).exists(), "{logs}");
+        }
+    }
+
+    /// Lossy text would give both directories one name.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_path_that_is_no_text_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
+        let config = Config::load(&example).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for name in [b"run-\xfe", b"run-\xff"] {
+            let workdir = dir.path().join(std::ffi::OsStr::from_bytes(name));
+            fs::create_dir(&workdir).unwrap();
+            let error = PidFileGuard::create_for(workdir.join("rebalancer.pid"), &config);
+            assert!(error.unwrap_err().to_string().contains("UTF-8"));
+            assert!(!has_leftovers(&workdir.join("rebalancer.pid")));
         }
     }
 

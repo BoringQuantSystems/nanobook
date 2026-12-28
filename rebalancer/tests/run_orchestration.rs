@@ -14,6 +14,7 @@ use nanobook_rebalancer::config::Config;
 use nanobook_rebalancer::error::{Error, Result};
 use nanobook_rebalancer::execution::{RunOptions, ShutdownFlag, run_with_client};
 use nanobook_rebalancer::pid_file::DEFAULT_PID_FILE;
+use nanobook_rebalancer::settle::{orders_without_an_end, settle_orders};
 use nanobook_rebalancer::target::TargetSpec;
 
 struct ScriptedBroker {
@@ -423,53 +424,111 @@ fn confirm_no_places_no_orders() {
     );
 }
 
-/// Two rebalancers with one target, account and symbol list. Each must find its own
-/// orders at the broker, never those of the other.
+/// The path of the log has a `..` after a directory that is not there. It names no
+/// file until something makes that directory, and then it names the old log.
 #[test]
-fn rebalancers_that_differ_send_orders_with_other_ids() {
-    let ids_of = |change: fn(&mut Config)| {
+fn an_old_order_is_seen_whatever_the_log_is_called() {
+    for (cron, logs) in [
+        (false, "gone/../logs"),
+        (true, "gone/../logs"),
+        (false, "logs"),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config(dir.path());
-        change(&mut config);
+        let log = dir.path().join("logs/audit.jsonl");
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let mut old = audit::AuditLog::open_in(&log, dir.path()).unwrap();
+        old.log(
+            "run_started",
+            serde_json::json!({"account": config.account.id}),
+        )
+        .unwrap();
+        let order = serde_json::json!({
+            "symbol": "T1", "action": "Buy", "shares": 5, "limit": 10.0, "client_order_id": "nb-1"
+        });
+        old.log_durable("order_sending", order).unwrap();
+        config.logging.dir = dir.path().join(logs).display().to_string();
+
         let shutdown = ShutdownFlag::new();
-        let filled = || (0..3).map(|_| ExecOutcome::Filled).collect();
-        let mut runs = Vec::new();
-        for _ in 0..2 {
-            let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), filled());
-            run_with_client(
-                &config,
-                &spec_three(),
-                &opts(true, false, false),
-                &broker,
-                &shutdown,
-                dir.path(),
-                &mut || Ok(true),
-            )
-            .unwrap();
-            let mut ids: Vec<String> = parse_audit_events(&config.audit_path())
-                .unwrap()
-                .iter()
-                .filter_map(|event| event.data["client_order_id"].as_str())
-                .map(str::to_string)
-                .collect();
-            ids.sort();
-            ids.dedup();
-            runs.push(ids);
-        }
-        // A second run of the same rebalancer adds no new id.
-        assert_eq!(runs[0], runs[1]);
-        assert_eq!(runs[0].len(), 3);
-        runs.remove(0)
+        let broker = ScriptedBroker::new(dir.path(), shutdown.clone(), t1_outcomes());
+        let result = run_with_client(
+            &config,
+            &spec_three(),
+            &opts(true, false, cron),
+            &broker,
+            &shutdown,
+            dir.path(),
+            &mut || Ok(true),
+        );
+        let is_stopped = matches!(&result, Err(Error::Order(m)) if m.contains("nb-1"));
+        assert!(is_stopped, "{logs}: {result:?}");
+        assert!(broker.executes.borrow().is_empty());
+        assert_eq!(
+            audit::max_checkpoint_sequence(&config.audit_path()).unwrap(),
+            0
+        );
+        let open = orders_without_an_end(&config.audit_path(), &config.account.id).unwrap();
+        assert_eq!(open.len(), 1);
+
+        let mut asked = 0;
+        settle_orders(&config, dir.path(), &mut |_| {
+            asked += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(asked, 1, "{logs}");
+        let events = parse_audit_events(&log).unwrap();
+        assert_eq!(events.last().unwrap().event, "order_settled");
+        assert!(!dir.path().join("gone").exists());
+    }
+}
+
+/// Two rebalancers with one target in one account. Each must find its own orders at
+/// the broker by their ids, never those of the other. `ibkr_gateway` of the broker
+/// crate tests that lookup.
+#[test]
+fn rebalancers_that_differ_send_orders_with_other_ids() {
+    let (dir, another_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ids_of = |dir: &std::path::Path, change: fn(&mut Config)| {
+        let mut config = config(dir);
+        change(&mut config);
+        let log = config.audit_path();
+        let count = || parse_audit_events(&log).map_or(0, |events| events.len());
+        let before = count();
+        let shutdown = ShutdownFlag::new();
+        let filled = (0..3).map(|_| ExecOutcome::Filled).collect();
+        run_with_client(
+            &config,
+            &spec_three(),
+            &opts(true, false, false),
+            &ScriptedBroker::new(dir, shutdown.clone(), filled),
+            &shutdown,
+            dir,
+            &mut || Ok(true),
+        )
+        .unwrap();
+        let ids: std::collections::BTreeSet<String> = parse_audit_events(&log).unwrap()[before..]
+            .iter()
+            .filter_map(|event| event.data["client_order_id"].as_str())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ids.len(), 3);
+        ids
     };
-    // Each has a directory, and so an audit log, of its own.
-    let all = [
-        ids_of(|_| {}),
-        ids_of(|_| {}),
-        ids_of(|config| config.connection.client_id += 1),
-    ]
-    .concat();
-    let different: std::collections::HashSet<_> = all.iter().collect();
-    assert_eq!(different.len(), all.len());
+    let first = ids_of(dir.path(), |_| {});
+    assert_eq!(first, ids_of(dir.path(), |_| {}), "the same rebalancer");
+    // One difference each. Only the last one has another audit log.
+    let others = [
+        ids_of(dir.path(), |config| config.connection.client_id += 1),
+        ids_of(dir.path(), |config| config.connection.port ^= 1),
+        ids_of(dir.path(), |config| config.account.id.push('1')),
+        ids_of(another_dir.path(), |_| {}),
+    ];
+    let mut seen = first;
+    for (index, ids) in others.into_iter().enumerate() {
+        assert!(seen.is_disjoint(&ids), "difference {index}");
+        seen.extend(ids);
+    }
 }
 
 #[test]

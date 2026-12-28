@@ -246,8 +246,13 @@ prices with two decimals.
 - Two rebalancers with one target in one account, but with other client ids or audit logs,
   gave their orders the same client order ids. `recover` and `kill` could then take the end of
   the order of one for the end of the order of the other. The ids now differ.
-- After a power cut, a new audit log or `rebalancer.pid.scope` could be missing, because only
-  the file was brought to the disk and not its name in the directory.
+- After a power cut, a new audit log (also the one of the Binance adapter) or
+  `rebalancer.pid.scope` could be missing, because only the file was brought to the disk and
+  not its name in the directory. When a disk refuses that for the log, no order is sent.
+- With an audit log path such as `gone/../logs`, where `gone` did not exist, `run` looked for old
+  orders under a name without a file, then wrote to the real log. So it could send an order
+  a second time. The path is now resolved once, before anything reads it. A path that is not
+  valid UTF-8 is refused.
 - On Windows, a `kill` with `guaranteed_kill_switch` that found no rebalancer asked the broker
   to cancel orders, although `kill` does not work there. It now does nothing and says so.
 - The audit log could be made outside the working directory with a path such as
@@ -326,6 +331,13 @@ prices with two decimals.
 - Before you go back to an older rebalancer, run `rebalancer recover` or `rebalancer settle`
   of this version until each order in the audit log has its end. The older version ignores an
   order without a known end and can send it again.
+- Two rebalancers of an older version in one account with one target gave their orders the same
+  client order ids, and IBKR does not name the client of a completed order. So `recover` can
+  take a cancelled order of the one for an order of the other that has no known end. When you
+  used two like that, look up such orders by hand.
+- Keep the working directory on a local disk. On one that cannot promise that a new file
+  survives a power cut, as some network disks, `run`, `recover` and `settle` now stop. `kill`
+  goes on.
 - Give each account its own working directory. Two accounts in one directory can block each
   other (see below).
 

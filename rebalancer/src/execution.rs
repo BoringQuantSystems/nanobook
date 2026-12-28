@@ -225,7 +225,7 @@ pub fn run(config: &Config, target: &TargetSpec, opts: &RunOptions) -> Result<()
     // In cron mode, check idempotency before connecting
     if opts.cron_mode {
         refuse_completed_window(
-            &mut AuditLog::open(&config.audit_path())?,
+            &mut AuditLog::open(&resolve_audit_path(config, Path::new("."))?)?,
             target,
             &config.account.id,
         )?;
@@ -292,13 +292,15 @@ fn prompt_yes_no() -> Result<bool> {
         .map_err(|e| Error::Aborted(format!("confirmation prompt failed: {e}")))
 }
 
-pub(crate) fn resolve_audit_path(config: &Config, workdir: &Path) -> PathBuf {
-    let path = config.audit_path();
-    if path.is_absolute() {
-        path
-    } else {
-        workdir.join(path)
-    }
+/// The one name of the audit log. A relative one is in `workdir`.
+///
+/// Everything that reads or writes the log uses this name. The name in the
+/// configuration can have a `..` after a directory that does not exist yet. It
+/// names no file until that directory is made, and then it can name an old log.
+pub(crate) fn resolve_audit_path(config: &Config, workdir: &Path) -> Result<PathBuf> {
+    // `join` keeps an absolute path as it is.
+    let path = workdir.join(config.audit_path());
+    Ok(audit::canonicalize_as_far_as_possible(&path)?)
 }
 
 /// Run steps 2 to 13 with an injected broker and confirmation callback.
@@ -316,20 +318,17 @@ pub fn run_with_client(
     let pid_path = workdir.join(crate::pid_file::DEFAULT_PID_FILE);
     let sender = crate::pid_file::Scope::new(config, &pid_path)?.to_json()?;
     let _pid_guard = crate::pid_file::PidFileGuard::create_for(pid_path, config)?;
+    let audit_path = resolve_audit_path(config, workdir)?;
 
-    if opts.cron_mode {
-        let audit_path = resolve_audit_path(config, workdir);
-        if audit_path.exists() {
-            refuse_completed_window(
-                &mut AuditLog::open_in(&audit_path, workdir)?,
-                target,
-                &config.account.id,
-            )?;
-        }
+    if opts.cron_mode && audit_path.exists() {
+        refuse_completed_window(
+            &mut AuditLog::open_in(&audit_path, workdir)?,
+            target,
+            &config.account.id,
+        )?;
     }
 
     // 2. Open audit log
-    let audit_path = resolve_audit_path(config, workdir);
     audit::validate_audit_path(&audit_path, workdir)?;
     // Not even an empty list of open orders settles such an order. So the run
     // stops before it writes to the log or asks the broker.

@@ -227,7 +227,8 @@ fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
 /// existing logs still fail closed because appending new checkpoints to them would
 /// make recovery ambiguity worse.
 pub fn max_checkpoint_sequence(path: &Path) -> Result<u64> {
-    match std::fs::read_to_string(path) {
+    // Without this, a log can look missing here and be there for `AuditLog::open`.
+    match std::fs::read_to_string(canonicalize_as_far_as_possible(path)?) {
         Ok(contents) => Ok(parse_audit_events_from_str(&contents)?
             .into_iter()
             .filter(|event| Checkpoint::from_event_name(&event.event).is_some())
@@ -604,6 +605,9 @@ impl AuditLog {
         detector: ClockSkewDetector,
     ) -> Result<Self> {
         validate_audit_path(path, workdir)?;
+        // The file that was checked, also when `path` has a `..` after a directory
+        // that is made only now.
+        let path = canonicalize_as_far_as_possible(path)?;
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
@@ -617,7 +621,7 @@ impl AuditLog {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let file = opts.open(path)?;
+        let file = opts.open(&path)?;
         // A file that is on the disk is lost all the same when the names of its new
         // directories are not.
         let workdir = workdir.canonicalize()?;
@@ -628,7 +632,7 @@ impl AuditLog {
         }
 
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             file,
             clock_skew_detector: detector,
             account: None,
@@ -809,8 +813,12 @@ impl AuditLog {
 
 /// Bring the name of `path` in its directory to the disk.
 ///
-/// A sync of the file itself does not do that. Windows has no such call, and some
-/// file systems, such as network ones, refuse it.
+/// A sync of the file itself does not do that. Windows has no such call.
+///
+/// # Errors
+///
+/// Also when the file system refuses it, as some network ones do. A power cut there
+/// could hide an order, so no run starts on it.
 pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
     if !cfg!(unix) {
         return Ok(());
@@ -819,17 +827,15 @@ pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
         Some(parent) if parent != Path::new("") => parent,
         _ => Path::new("."),
     };
-    match fs::File::open(parent)?.sync_all() {
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    let sync = || fs::File::open(parent)?.sync_all();
+    sync().map_err(|error| {
+        let text = format!(
+            "the directory {} cannot be brought to the disk: {error}. Make it readable for \
+             this user, or move the working directory to a local disk",
+            parent.display()
+        );
+        std::io::Error::new(error.kind(), text)
+    })
 }
 
 /// The one name of `path`, also when its last parts do not exist yet, as on a
@@ -1808,7 +1814,18 @@ mod tests {
         // The working directory.
         sync_directory_of(Path::new("file")).unwrap();
         if cfg!(unix) {
-            assert!(sync_directory_of(&dir.path().join("missing/file")).is_err());
+            let missing = dir.path().join("missing");
+            let error = sync_directory_of(&missing.join("file")).unwrap_err();
+            let named = missing.display().to_string();
+            assert!(error.to_string().contains(&named), "{error}");
+        }
+        // This one refuses the sync, as some network disks do.
+        if cfg!(target_os = "linux") {
+            let error = sync_directory_of(Path::new("/proc/self/fd/0")).unwrap_err();
+            assert!(
+                error.to_string().contains("/proc/self/fd cannot"),
+                "{error}"
+            );
         }
     }
 
