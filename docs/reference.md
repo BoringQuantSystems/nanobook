@@ -430,7 +430,9 @@ let result = backtest_weights(
 | `NextBarOpen` | Open of the next bar (or of `fill_schedule[i]`) |
 | `NextBarTypical` | `(high + low + close) / 3` of the next bar (or of `fill_schedule[i]`) |
 
-A period with no fill bar (for example the last period under a next-bar policy) does not rebalance and its index is listed in `skipped_rebalances`.
+Without a separate fill schedule, the next-bar policies execute target `i` on bar `i+1`. The first close retains the initial cash. The last bar can execute the preceding target even though the final target has no fill bar. With `NextBarOpen` or `NextBarTypical`, you can supply a `fill_schedule` aligned to the valuation rows. Row `i` then executes target `i` at the supplied price for that row. An empty row skips the signal. `SignalBarClose` always uses the close from `price_schedule[i]`, even when a fill schedule is supplied.
+
+Execution records, trade budgets, stops and close snapshots use the execution and valuation clock. The indices in `skipped_rebalances` identify **signals** without a fill bar. Fixed stops use the entry fill price. Trailing stops start at that fill and follow favorable closes. Both can trigger on the first close after a fill. ATR uses close-to-close changes.
 
 `backtest_weights_with_options` takes the same arguments plus a `BacktestBridgeOptions` value: `stop_cfg: Option<BacktestStopConfig>`, `record_executions`, `fill_schedule`, `quantity_step`, `min_order_value`, `max_order_value`, `no_trade_band_bps`, `max_trades_per_rebalance`, and day and month trade budgets. `backtest_weights` runs without stop simulation.
 

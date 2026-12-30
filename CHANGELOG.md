@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.20.2] - 2026-12-30
+
+### Fixed
+
+- Backtests using next-bar fills without a separate fill schedule now record trades on the bar where they execute. For example, a signal on bar 0 fills on bar 1. The first close still shows the initial cash, and the execution record has `period_index = 1`.
+- Trade budgets, stops and closing balances now use that same execution bar. The final signal remains in `skipped_rebalances` when there is no following bar.
+- Fixed and trailing stops now start at the entry fill. A position can trigger a stop at its first close, including when you supply a separate fill schedule.
+
+Rerun affected backtests before comparing results across versions. Signal-bar closes and explicitly aligned fill schedules keep their previous timing.
+
 ## [0.20.1] - 2026-12-28
 
 This release brings the rebuilt order handling to the Python package. The order book, the
@@ -1939,7 +1949,8 @@ Initial release of nanobook - a deterministic limit order book and matching engi
 - Fixed-point price representation (avoids floating-point errors)
 - Deterministic via monotonic timestamps (not system clock)
 
-[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.1...HEAD
+[Unreleased]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.2...HEAD
+[0.20.2]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.1...v0.20.2
 [0.20.1]: https://github.com/BoringQuantSystems/nanobook/compare/v0.20.0...v0.20.1
 [0.20.0]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.3...v0.20.0
 [0.19.3]: https://github.com/BoringQuantSystems/nanobook/compare/v0.19.2...v0.19.3

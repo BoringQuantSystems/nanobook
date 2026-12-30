@@ -119,10 +119,13 @@ def test_parity_and_reconciliation(step: int, policy_name: str, with_cost: bool)
     assert {r["side"] for r in on["executions"]} == {"buy", "sell"}
     assert all(r["quantity"] % step == 0 for r in on["executions"])
     assert all(r["kind"] == "Rebalance" for r in on["executions"])
-    assert on["cash_snapshots"][2] == on["equity_curve"][3]
+    flat = 2 if policy_name == "SignalBarClose" else 3
+    assert on["cash_snapshots"][flat] == on["equity_curve"][flat + 1]
     if policy_name != "SignalBarClose":
         assert on["skipped_rebalances"] == [4]
-        assert all(r["period_index"] < 4 for r in on["executions"])
+        periods = {r["period_index"] for r in on["executions"]}
+        assert periods <= {1, 2, 3, 4}
+        assert 4 in periods
 
 
 def test_trimmed_buy_records_filled_quantity_and_legacy_positional_calls() -> None:
