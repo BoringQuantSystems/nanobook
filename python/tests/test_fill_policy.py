@@ -23,7 +23,7 @@ def test_signal_bar_close_parity():
     assert result["equity_curve"][2] > result["equity_curve"][0]
 
 
-def test_signal_bar_close_uses_the_close_even_with_a_fill_schedule():
+def test_signal_bar_close_uses_the_close_even_with_a_fill_schedule() -> None:
     result = nanobook.backtest_weights(
         [[("AAPL", 1.0)]],
         [[("AAPL", make_degenerate_bar(100_00))]],
@@ -150,7 +150,7 @@ def test_fill_schedule_redirects_next_bar_open():
     assert with_fill["final_cash"] == 0
 
 
-def test_next_bar_price_cannot_change_the_signal_close():
+def test_next_bar_price_cannot_change_the_signal_close() -> None:
     """A gap before entry cannot earn a return or trip a stop."""
     cash = 1_200_000
     for policy in (nanobook.FillPolicy.NextBarOpen, nanobook.FillPolicy.NextBarTypical):

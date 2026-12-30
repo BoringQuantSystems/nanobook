@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Backtests using next-bar fills without a separate fill schedule now record trades on the bar where they execute. For example, a signal on bar 0 fills on bar 1. The first close still shows the initial cash, and the execution record has `period_index = 1`.
 - Trade budgets, stops and closing balances now use that same execution bar. The final signal remains in `skipped_rebalances` when there is no following bar.
+- Fixed and trailing stops now start at the entry fill. A position can trigger a stop at its first close, including when you supply a separate fill schedule.
 
 Rerun affected backtests before comparing results across versions. Signal-bar closes and explicitly aligned fill schedules keep their previous timing.
 

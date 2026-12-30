@@ -914,12 +914,18 @@ struct StopTracker {
 }
 
 impl StopTracker {
-    fn new(entry_price: i64, side: i8) -> Self {
+    fn new(entry_price: i64, close: i64, side: i8) -> Self {
         Self {
             side,
             entry_price,
-            reference_price: entry_price,
-            last_price: entry_price,
+            // A position can cross its stop between the fill and the first close.
+            reference_price: if side > 0 {
+                entry_price.max(close)
+            } else {
+                entry_price.min(close)
+            },
+            // ATR uses close-to-close changes only.
+            last_price: close,
             abs_changes: Vec::new(),
         }
     }
@@ -968,7 +974,7 @@ fn apply_stop_cfg(
     trackers: &mut FxHashMap<Symbol, StopTracker>,
     stop_events: &mut Vec<BacktestStopEvent>,
 ) {
-    let open_positions: Vec<(Symbol, i64, i64)> = portfolio
+    let open_positions: Vec<(Symbol, i64, i64, i64)> = portfolio
         .positions()
         .filter_map(|(sym, pos)| {
             if pos.is_flat() {
@@ -978,26 +984,26 @@ fn apply_stop_cfg(
             if px <= 0 {
                 return None;
             }
-            Some((*sym, pos.quantity.raw(), px))
+            Some((*sym, pos.quantity.raw(), px, pos.avg_entry_price))
         })
         .collect();
 
-    let open_symbols: FxHashSet<Symbol> = open_positions.iter().map(|(s, _, _)| *s).collect();
+    let open_symbols: FxHashSet<Symbol> = open_positions.iter().map(|(s, ..)| *s).collect();
     trackers.retain(|sym, _| open_symbols.contains(sym));
 
-    for (sym, qty, price) in open_positions {
+    for (sym, qty, price, entry_price) in open_positions {
         let side = if qty >= 0 { 1 } else { -1 };
 
         let tracker = match trackers.entry(sym) {
             Entry::Occupied(mut entry) => {
                 if entry.get().side != side {
-                    entry.insert(StopTracker::new(price, side));
+                    entry.insert(StopTracker::new(entry_price, price, side));
                 } else {
                     entry.get_mut().update(price, cfg.atr_period);
                 }
                 entry.into_mut()
             }
-            Entry::Vacant(entry) => entry.insert(StopTracker::new(price, side)),
+            Entry::Vacant(entry) => entry.insert(StopTracker::new(entry_price, price, side)),
         };
 
         let Some((stop_level, reason)) = effective_stop_level(cfg, tracker) else {
@@ -2765,14 +2771,14 @@ mod tests {
     /// position held longer than that must not panic while trimming.
     #[test]
     fn stop_tracker_trims_abs_changes_to_six_atr_periods() {
-        let mut tracker = StopTracker::new(100_00, 1);
+        let mut tracker = StopTracker::new(100_00, 100_00, 1);
         for i in 1..=20 {
             tracker.update(100_00 + i, 1);
         }
         assert_eq!(tracker.abs_changes.len(), 6);
         assert!(tracker.abs_changes.iter().all(|&d| d == 1));
 
-        let mut wide = StopTracker::new(100_00, 1);
+        let mut wide = StopTracker::new(100_00, 100_00, 1);
         for i in 1..=20 {
             wide.update(100_00 + i, 3);
         }

@@ -107,3 +107,49 @@ fn one_bar_has_no_next_open() {
     assert!(out.executions.unwrap().is_empty());
     assert_eq!(out.skipped_rebalances, [0]);
 }
+
+#[test]
+fn entry_bar_stops_compare_the_close_with_the_fill() {
+    let x = Symbol::new("X");
+    for (weight, close, trigger) in [(1.0, 8_000, 9_000), (-1.0, 12_000, 11_000)] {
+        let mut bars = [bar(10_000), bar(10_000)];
+        let last = &mut bars[1][0].1;
+        last.close = close;
+        last.low = close.min(last.open);
+        last.high = close.max(last.open);
+        for explicit in [false, true] {
+            for trailing in [false, true] {
+                let out = backtest_weights_with_options(
+                    &[vec![(x, weight)], vec![(x, weight)]],
+                    &bars,
+                    100_000,
+                    CostModel::zero(),
+                    FillPolicy::NextBarOpen,
+                    252.,
+                    0.,
+                    BacktestBridgeOptions {
+                        fill_schedule: explicit.then(|| vec![vec![], bar(10_000)]),
+                        stop_cfg: Some(BacktestStopConfig {
+                            fixed_stop_pct: (!trailing).then_some(0.10),
+                            trailing_stop_pct: trailing.then_some(0.10),
+                            ..Default::default()
+                        }),
+                        record_executions: true,
+                        ..Default::default()
+                    },
+                );
+                assert!(out.holdings[0].is_empty());
+                assert_eq!(out.stop_events.len(), 1);
+                let stop = &out.stop_events[0];
+                assert_eq!(stop.period_index, 1);
+                assert_eq!(stop.trigger_price, trigger);
+                assert_eq!(stop.exit_price, close);
+                assert!(out.holdings[1].is_empty());
+                let records = out.executions.unwrap();
+                assert_eq!(records.len(), 2);
+                assert_eq!((records[0].price, records[1].price), (10_000, close));
+                assert!(records.iter().all(|r| r.period_index == 1));
+            }
+        }
+    }
+}
