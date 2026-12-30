@@ -23,6 +23,20 @@ def test_signal_bar_close_parity():
     assert result["equity_curve"][2] > result["equity_curve"][0]
 
 
+def test_signal_bar_close_uses_the_close_even_with_a_fill_schedule():
+    result = nanobook.backtest_weights(
+        [[("AAPL", 1.0)]],
+        [[("AAPL", make_degenerate_bar(100_00))]],
+        initial_cash=1_000_00,
+        cost_model=nanobook.CostModel.zero(),
+        fill_policy=nanobook.FillPolicy.SignalBarClose,
+        fill_schedule=[[("AAPL", make_degenerate_bar(200_00))]],
+        record_executions=True,
+    )
+    assert [r["price"] for r in result["executions"]] == [100_00]
+    assert result["skipped_rebalances"] == []
+
+
 def test_next_bar_open_fills():
     """NextBarOpen: fills happen at open[t+1], not close[t]."""
     n = 4

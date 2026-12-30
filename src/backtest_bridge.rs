@@ -260,8 +260,9 @@ pub fn backtest_weights(
 /// On a next-bar policy without a separate fill schedule, bar i executes
 /// the target from i-1. Bar 0 only marks cash. Execution indices, budget
 /// windows and close-based stops refer to the actual execution bar.
-/// A supplied fill schedule is already aligned to the valuation rows,
-/// so row i executes target i at its explicitly supplied prices.
+/// For next-bar policies, a supplied fill schedule is aligned to the valuation
+/// rows, so row i executes target i at its explicitly supplied prices.
+/// `SignalBarClose` always uses the close from `price_schedule[i]`.
 /// Each period rebalances before checking stops at the close. When recording
 /// is enabled, return actual fills and close cash aligned with the schedule.
 /// Discard partial results if a held symbol has no usable price.

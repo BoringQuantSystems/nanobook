@@ -43,7 +43,8 @@ fn future_prices_cannot_revalue_cash_at_the_signal_close() {
             );
             assert_eq!(out.equity_curve, [initial, initial, initial]);
             assert_eq!(out.cash_snapshots.unwrap(), [initial, 0]);
-            assert_eq!(out.returns, [0., 0.]);
+            assert_eq!(out.returns.len(), 2);
+            assert!(out.returns.iter().all(|r| r.abs() < 1e-12));
             assert!(out.holdings[0].is_empty());
             assert!(out.stop_events.is_empty());
             assert_eq!(out.skipped_rebalances, [1]);

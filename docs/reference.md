@@ -430,7 +430,7 @@ let result = backtest_weights(
 | `NextBarOpen` | Open of the next bar (or of `fill_schedule[i]`) |
 | `NextBarTypical` | `(high + low + close) / 3` of the next bar (or of `fill_schedule[i]`) |
 
-Without a separate fill schedule, the next-bar policies execute target `i` on bar `i+1`. The first close retains the initial cash. The last bar can execute the preceding target even though the final target has no fill bar. A supplied `fill_schedule` is already aligned to the valuation rows. Row `i` executes target `i` using the supplied price for that row. The caller is responsible for aligning these rows in time.
+Without a separate fill schedule, the next-bar policies execute target `i` on bar `i+1`. The first close retains the initial cash. The last bar can execute the preceding target even though the final target has no fill bar. With `NextBarOpen` or `NextBarTypical`, you can supply a `fill_schedule` aligned to the valuation rows. Row `i` then executes target `i` at the supplied price for that row. An empty row skips the signal. `SignalBarClose` always uses the close from `price_schedule[i]`, even when a fill schedule is supplied.
 
 Execution records, trade budgets, stops and close snapshots use the execution and valuation clock. The indices in `skipped_rebalances` identify **signals** without a fill bar.
 
