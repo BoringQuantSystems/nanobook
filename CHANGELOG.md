@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.20.2] - 2026-12-30
+
+### Fixed
+
+- Backtests using next-bar fills without a separate fill schedule now record trades on the bar where they execute. For example, a signal on bar 0 fills on bar 1. The first close still shows the initial cash, and the execution record has `period_index = 1`.
+- Trade budgets, stops and closing balances now use that same execution bar. The final signal remains in `skipped_rebalances` when there is no following bar.
+
+Rerun affected backtests before comparing results across versions. Signal-bar closes and explicitly aligned fill schedules keep their previous timing.
+
 ## [0.20.1] - 2026-12-28
 
 This release brings the rebuilt order handling to the Python package. The order book, the
