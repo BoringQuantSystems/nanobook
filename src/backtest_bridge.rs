@@ -178,6 +178,8 @@ pub struct TearSheet {
 /// A still-open lot with no positive price on the fill or close bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnpricedHolding {
+    /// For a missing fill quote, the signal index that requested the fill.
+    /// For a missing close, the index of the valuation bar.
     pub period_index: usize,
     pub symbol: Symbol,
     /// True when the fill price map is missing the lot; false for the close map.
@@ -218,7 +220,7 @@ pub struct BacktestBridgeResult {
     pub symbol_returns: Vec<Vec<(Symbol, f64)>>,
     /// Stop-trigger events (empty when stop simulation disabled or no triggers).
     pub stop_events: Vec<BacktestStopEvent>,
-    /// Rebalance indices skipped when the fill policy needs the next bar.
+    /// Signal indices skipped because there was no corresponding fill bar.
     pub skipped_rebalances: Vec<usize>,
     /// Set when a held name has no positive price. Callers must treat this as
     /// a hard error, not as a finished run.
@@ -255,6 +257,11 @@ pub fn backtest_weights(
 /// mismatched schedule lengths, non-positive cash, NaN/Inf weights,
 /// or negative prices.
 /// Cash and bar prices use cents; sizing steps use micro-shares.
+/// On a next-bar policy without a separate fill schedule, bar i executes
+/// the target from i-1. Bar 0 only marks cash. Execution indices, budget
+/// windows and close-based stops refer to the actual execution bar.
+/// A supplied fill schedule is already aligned to the valuation rows,
+/// so row i executes target i at its explicitly supplied prices.
 /// Each period rebalances before checking stops at the close. When recording
 /// is enabled, return actual fills and close cash aligned with the schedule.
 /// Discard partial results if a held symbol has no usable price.
@@ -353,11 +360,15 @@ pub fn backtest_weights_with_options(
     let mut fill_index = BarIndex::default();
     let mut previous_bars: &[(Symbol, BarPrices)] = &[];
 
-    for (period_index, (weights, bars)) in weight_schedule
-        .iter()
-        .zip(price_schedule.iter())
-        .enumerate()
-    {
+    // A price read from the next bar must never change the preceding close.
+    // The last target cannot execute, even though the last bar can execute
+    // the preceding target. An explicit fill schedule supplies its own rows.
+    let delayed = fill_policy != FillPolicy::SignalBarClose && options.fill_schedule.is_none();
+    if delayed && let Some(last) = weight_schedule.len().checked_sub(1) {
+        skipped_rebalances.push(last);
+    }
+
+    for (period_index, bars) in price_schedule.iter().enumerate() {
         // The close index still describes `previous_bars` at this point.
         let same_layout = close_index.has_layout(bars);
         let mut period_symbol_returns = Vec::with_capacity(bars.len());
@@ -447,12 +458,15 @@ pub fn backtest_weights_with_options(
             portfolio.set_max_rebalance_notional(month_value_remaining);
         }
 
-        if let Some((fill_bars, fill_price)) = fill_bars_for_period(
-            price_schedule,
-            period_index,
-            fill_policy,
-            options.fill_schedule.as_deref(),
-        ) {
+        let signal_index = period_index.checked_sub(usize::from(delayed));
+        if let Some(signal) = signal_index
+            && let Some((fill_bars, fill_price)) = fill_bars_for_period(
+                price_schedule,
+                signal,
+                fill_policy,
+                options.fill_schedule.as_deref(),
+            )
+        {
             if !fill_index.has_layout(fill_bars) {
                 fill_index.rebuild(fill_bars);
             }
@@ -465,7 +479,7 @@ pub fn backtest_weights_with_options(
                 return unpriced_result(
                     initial_cash_cents,
                     UnpricedHolding {
-                        period_index,
+                        period_index: signal,
                         symbol,
                         at_fill: true,
                     },
@@ -475,7 +489,7 @@ pub fn backtest_weights_with_options(
             if options.record_executions {
                 portfolio.set_execution_context(period_index, ExecutionKind::Rebalance);
             }
-            portfolio.rebalance_simple_from_price_map(weights, &fill_prices);
+            portfolio.rebalance_simple_from_price_map(&weight_schedule[signal], &fill_prices);
             if windowed_budgets_active {
                 let orders = portfolio.last_rebalance_order_count();
                 trades_used_today += orders;
@@ -483,8 +497,8 @@ pub fn backtest_weights_with_options(
                 value_used_month =
                     value_used_month.saturating_add(portfolio.last_rebalance_notional());
             }
-        } else {
-            skipped_rebalances.push(period_index);
+        } else if let Some(signal) = signal_index {
+            skipped_rebalances.push(signal);
         }
 
         let close_prices = IndexedPrices {
@@ -1284,10 +1298,16 @@ mod tests {
                     assert!(records.iter().any(|r| r.quantity.is_negative()));
                     assert!(records.iter().all(|r| r.kind == ExecutionKind::Rebalance));
                     assert!(records.iter().all(|r| r.quantity.raw() % step == 0));
-                    assert_eq!(on.cash_snapshots.as_ref().unwrap()[2], on.equity_curve[3]);
+                    // The empty target at signal 2 liquidates on its fill bar.
+                    let flat = 2 + usize::from(policy != FillPolicy::SignalBarClose);
+                    assert_eq!(
+                        on.cash_snapshots.as_ref().unwrap()[flat],
+                        on.equity_curve[flat + 1]
+                    );
                     if policy != FillPolicy::SignalBarClose {
                         assert_eq!(on.skipped_rebalances, vec![4]);
-                        assert!(records.iter().all(|r| r.period_index < 4));
+                        assert!(records.iter().all(|r| (1..=4).contains(&r.period_index)));
+                        assert!(records.iter().any(|r| r.period_index == 4));
                     }
                 }
             }
