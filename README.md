@@ -248,7 +248,7 @@ are `None` by default; enabled empty or rejected runs have empty ledgers.
 Cash snapshots are period-close balances aligned with `returns` and `holdings`.
 
 Each execution contains `sequence` (zero-based engine order), `period_index`
-(index into your schedule, including with next-bar policies), `kind`
+(execution bar, one after the signal for implicit next-bar fills), `kind`
 (`Rebalance` or `StopExit`), `symbol`, `quantity`, `side`, `price`,
 `reference_price`, `notional`, `reference_notional`, `cost`, `cash_delta`, and
 `cash_after`. Quantity is signed raw micro-shares

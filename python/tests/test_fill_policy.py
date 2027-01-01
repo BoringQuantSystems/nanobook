@@ -23,6 +23,20 @@ def test_signal_bar_close_parity():
     assert result["equity_curve"][2] > result["equity_curve"][0]
 
 
+def test_signal_bar_close_uses_the_close_even_with_a_fill_schedule() -> None:
+    result = nanobook.backtest_weights(
+        [[("AAPL", 1.0)]],
+        [[("AAPL", make_degenerate_bar(100_00))]],
+        initial_cash=1_000_00,
+        cost_model=nanobook.CostModel.zero(),
+        fill_policy=nanobook.FillPolicy.SignalBarClose,
+        fill_schedule=[[("AAPL", make_degenerate_bar(200_00))]],
+        record_executions=True,
+    )
+    assert [r["price"] for r in result["executions"]] == [100_00]
+    assert result["skipped_rebalances"] == []
+
+
 def test_next_bar_open_fills():
     """NextBarOpen: fills happen at open[t+1], not close[t]."""
     n = 4
@@ -119,6 +133,7 @@ def test_fill_schedule_redirects_next_bar_open():
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.NextBarOpen,
         fill_schedule=fill,
+        record_executions=True,
     )
     legacy = nanobook.backtest_weights(
         weights,
@@ -127,7 +142,29 @@ def test_fill_schedule_redirects_next_bar_open():
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.NextBarOpen,
     )
+    assert [r["period_index"] for r in with_fill["executions"]] == [0]
+    assert with_fill["cash_snapshots"][0] == 0
     assert 2 in with_fill["skipped_rebalances"]
     assert 2 in legacy["skipped_rebalances"]
     assert with_fill["equity_curve"] != legacy["equity_curve"]
     assert with_fill["final_cash"] == 0
+
+
+def test_next_bar_price_cannot_change_the_signal_close() -> None:
+    """A gap before entry cannot earn a return or trip a stop."""
+    cash = 1_200_000
+    for policy in (nanobook.FillPolicy.NextBarOpen, nanobook.FillPolicy.NextBarTypical):
+        for next_price in (8_000, 10_000, 12_000):
+            result = nanobook.backtest_weights(
+                [[("X", 1.0)], []],
+                [[("X", make_degenerate_bar(p))] for p in (10_000, next_price)],
+                cash,
+                nanobook.CostModel.zero(),
+                policy,
+                stop_cfg={"fixed_stop_pct": 0.10},
+                record_executions=True,
+            )
+            assert result["equity_curve"] == [cash, cash, cash]
+            assert result["cash_snapshots"] == [cash, 0]
+            assert result["stop_events"] == []
+            assert [r["period_index"] for r in result["executions"]] == [1]
