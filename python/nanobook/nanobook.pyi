@@ -1,6 +1,9 @@
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+from numpy.typing import NDArray
+
 __version__: str
 
 class IbkrBroker:
@@ -283,18 +286,18 @@ class MultiExchange:
     ) -> ModifyResult: ...
     def len(self) -> int: ...
 
-def compute_metrics(
+def py_compute_metrics(
     returns: list[float], periods_per_year: float = 252.0, risk_free: float = 0.0
 ) -> Metrics | None: ...
 def py_drawdown_series(equity: list[float]) -> list[dict[str, Any]]: ...
 def py_rolling_max_drawdown(equity: list[float], window: int) -> list[float]: ...
 def sweep_equal_weight(
+    n_params: int,
     price_series: list[list[tuple[str, int]]],
     initial_cash: int,
-    cost_model: CostModel,
-    periods_per_year: float = 252.0,
+    periods_per_year: float = 12.0,
     risk_free: float = 0.0,
-) -> BacktestResult: ...
+) -> list[Metrics | None]: ...
 def run_backtest(
     strategy: Callable[[int, dict[str, int], Portfolio], list[tuple[str, float]]],
     price_series: list[dict[str, int]],
@@ -389,17 +392,39 @@ def py_ema_panel_by_column(
     close: list[float], n_names: int, period: int
 ) -> list[float]: ...
 def py_rsi(close: list[float], period: int) -> list[float]: ...
+def py_rsi_panel(close: list[float], n_names: int, period: int = 14) -> list[float]: ...
 def py_macd(
     close: list[float], fast_period: int, slow_period: int, signal_period: int
 ) -> tuple[list[float], list[float], list[float]]: ...
+def py_macd_panel(
+    close: list[float],
+    n_names: int,
+    fast_period: int = 12,
+    slow_period: int = 26,
+    signal_period: int = 9,
+) -> tuple[list[float], list[float], list[float]]: ...
 def py_bbands(
     close: list[float], period: int, num_std_up: float, num_std_dn: float
+) -> tuple[list[float], list[float], list[float]]: ...
+def py_bbands_panel(
+    close: list[float],
+    n_names: int,
+    period: int = 20,
+    num_std_up: float = 2.0,
+    num_std_dn: float = 2.0,
 ) -> tuple[list[float], list[float], list[float]]: ...
 def py_bollinger(
     close: list[float], period: int, num_std_up: float, num_std_dn: float
 ) -> tuple[list[float], list[float], list[float]]: ...
 def py_atr(
     high: list[float], low: list[float], close: list[float], period: int
+) -> list[float]: ...
+def py_atr_panel(
+    high: list[float],
+    low: list[float],
+    close: list[float],
+    n_names: int,
+    period: int = 14,
 ) -> list[float]: ...
 def py_wilder_atr(
     high: list[float], low: list[float], close: list[float], period: int
@@ -581,50 +606,6 @@ def backtest_weights(
     are period-close cash, aligned with returns and holdings.
     """
 
-def decompose_backtest(
-    weight_schedule: list[list[tuple[str, float]]],
-    return_schedule: list[list[tuple[str, float]]],
-) -> dict[str, Any]: ...
-def tear_sheet(
-    backtest_result: dict[str, Any],
-    rolling_window: int = 63,
-    periods_per_year: int = 252,
-) -> dict[str, Any]: ...
-def sma(close: list[float], period: int) -> list[float]: ...
-def ema(close: list[float], period: int) -> list[float]: ...
-def rsi(close: list[float], period: int = 14) -> list[float]: ...
-def macd(
-    close: list[float],
-    fast_period: int = 12,
-    slow_period: int = 26,
-    signal_period: int = 9,
-) -> tuple[list[float], list[float], list[float]]: ...
-def bollinger(
-    close: list[float],
-    period: int = 20,
-    num_std_up: float = 2.0,
-    num_std_dn: float = 2.0,
-) -> tuple[list[float], list[float], list[float]]: ...
-def wilder_atr(
-    high: list[float], low: list[float], close: list[float], period: int = 14
-) -> list[float]: ...
-def realized_vol(
-    open: list[float],
-    high: list[float],
-    low: list[float],
-    close: list[float],
-    method: str = "close_to_close",
-) -> float: ...
-def drawdown_series(equity: list[float]) -> list[dict[str, Any]]: ...
-def rolling_max_drawdown(equity: list[float], window: int) -> list[float]: ...
-def walkforward(
-    returns: list[float],
-    params: list[float] | None = None,
-    n_windows: int = 5,
-    train_pct: float = 0.7,
-    periods_per_year: float = 252.0,
-    risk_free: float = 0.0,
-) -> list[dict[str, Any]]: ...
 def garch_ewma_forecast(
     returns: list[float], p: int = 1, q: int = 1, mean: str = "zero"
 ) -> float: ...
@@ -647,13 +628,13 @@ def optimize_hrp(
     returns_matrix: list[list[float]], symbols: list[str]
 ) -> dict[str, float]: ...
 
-# Pure-Python scenarios (minimal deps)
+# Native scenario result, available when the extension includes scenarios.
 class MonteCarloResult:
     ticker: str
     method: str
     horizon_years: float
     current_price: float
-    terminal_prices: list[float]
+    terminal_prices: NDArray[np.float64]
     summary: dict[str, Any]
     median_price: float
     mean_price: float
@@ -663,23 +644,17 @@ class MonteCarloResult:
     def prob_above(self, level: float) -> float: ...
     def quantile(self, q: float) -> float: ...
     def as_log_returns(self) -> list[float]: ...
-    def to_price_paths(
-        self,
-        n_periods: int,
-        *,
-        seed: int | Any | None = None,
-        method: str = "linear",
-    ) -> list[list[float]]: ...
     def to_summary_dict(self) -> dict[str, Any]: ...
 
-def monte_carlo_stock_valuation(
+# Native scenario entry points; parameters mirror the PyO3 signatures.
+def monte_carlo_stock_valuation_native(
     ticker: str,
     current_price: float,
     *,
     version: str = "advanced",
     n_paths: int = 5000,
     horizon: float = 1.0,
-    seed: int | Any | None = 42,
+    seed: int | None = 42,
     expected_annual_return: float = 0.18,
     annual_vol: float = 0.38,
     gp_growth_mean: float = 0.16,
@@ -695,28 +670,26 @@ def monte_carlo_stock_valuation(
     bull_price: float | None = None,
     bear_price: float | None = None,
 ) -> MonteCarloResult: ...
-def calibrate_from_fundamentals(
+def monte_carlo_stock_valuation_parity(
     ticker: str,
-    *,
     current_price: float,
-    hist_vol: float | None = None,
-    expected_annual_return: float | None = None,
-    gp_growth: float | None = None,
-    margin_expansion: float | None = None,
-    fwd_multiple: float | None = None,
-    macro_drag: float | None = None,
-) -> dict[str, float]: ...
-def compute_annualized_vol(
-    returns: list[float], periods_per_year: int = 252
-) -> float: ...
-def terminal_prices_to_log_return_paths(
-    terminal_prices: list[float],
-    current_price: float,
-    n_periods: int,
     *,
-    seed: int | Any | None = None,
-    method: str = "linear",
-) -> list[list[float]]: ...
-def summarize_distribution(
-    prices: list[float], current_price: float
-) -> dict[str, float]: ...
+    version: str = "advanced",
+    n_paths: int = 5000,
+    horizon: float = 1.0,
+    seed: int | None = 42,
+    expected_annual_return: float = 0.18,
+    annual_vol: float = 0.38,
+    gp_growth_mean: float = 0.16,
+    gp_growth_sd: float = 0.06,
+    margin_boost_mean: float = 0.02,
+    margin_boost_sd: float = 0.03,
+    multiple_mean: float = 22.0,
+    multiple_sd: float = 3.5,
+    macro_shock_mean: float = -0.03,
+    macro_shock_sd: float = 0.11,
+    bear_skew_factor: float = 0.04,
+    hurdle_rate: float = 0.08,
+    bull_price: float | None = None,
+    bear_price: float | None = None,
+) -> MonteCarloResult: ...

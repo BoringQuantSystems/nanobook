@@ -4,7 +4,10 @@ The Rust extension keeps legacy ``py_*`` names for compatibility.
 These aliases provide clean v0.9 names for new callers.
 """
 
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
 from .nanobook import *
+from .nanobook import __version__ as __version__
 
 FillPolicy.SignalBarClose = FillPolicy.signal_bar_close()
 FillPolicy.NextBarOpen = FillPolicy.next_bar_open()
@@ -152,7 +155,7 @@ def optimize_hrp(returns_matrix, symbols):
 
 
 # Pure-Python research helpers (minimal deps, optional numpy accel)
-try:
+if _TYPE_CHECKING:
     from .scenarios import (
         MonteCarloResult,
         ValuationParams,
@@ -163,15 +166,26 @@ try:
         summarize_distribution,
         terminal_prices_to_log_return_paths,
     )
-except Exception:  # noqa: BLE001 - Optional native scenario bindings may fail during import.  # pragma: no cover
-    MonteCarloResult = None
-    monte_carlo_stock_valuation = None
-    monte_carlo_stock_valuation_parity = None
-    calibrate_from_fundamentals = None
-    compute_annualized_vol = None
-    terminal_prices_to_log_return_paths = None
-    summarize_distribution = None
-    ValuationParams = None
-
+else:
+    try:
+        from .scenarios import (
+            MonteCarloResult,
+            ValuationParams,
+            calibrate_from_fundamentals,
+            compute_annualized_vol,
+            monte_carlo_stock_valuation,
+            monte_carlo_stock_valuation_parity,
+            summarize_distribution,
+            terminal_prices_to_log_return_paths,
+        )
+    except Exception:  # noqa: BLE001 - Optional native scenario bindings may fail during import.  # pragma: no cover
+        MonteCarloResult = None
+        monte_carlo_stock_valuation = None
+        monte_carlo_stock_valuation_parity = None
+        calibrate_from_fundamentals = None
+        compute_annualized_vol = None
+        terminal_prices_to_log_return_paths = None
+        summarize_distribution = None
+        ValuationParams = None
 
 __all__ = [name for name in globals() if not name.startswith("_")]

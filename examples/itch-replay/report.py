@@ -52,7 +52,7 @@ def load_events(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
                 continue
             event = json.loads(line)
             if not isinstance(event, dict):
-                raise TypeError(f"{path}:{line_number}: expected JSON object")
+                raise ValueError(f"{path}:{line_number}: expected JSON object")  # noqa: TRY004 - Preserve the existing JSONL error contract.
             events.append(event)
             if limit is not None and len(events) >= limit:
                 break

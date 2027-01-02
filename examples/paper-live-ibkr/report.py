@@ -49,7 +49,7 @@ def read_audit_log(path: str | Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"invalid JSONL at line {line_no}: {exc}") from exc
             if not isinstance(row, dict):
-                raise TypeError(f"invalid JSONL at line {line_no}: expected object")
+                raise ValueError(f"invalid JSONL at line {line_no}: expected object")  # noqa: TRY004 - Preserve the existing JSONL error contract.
             rows.append(row)
     return rows
 

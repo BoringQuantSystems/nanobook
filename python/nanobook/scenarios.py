@@ -38,10 +38,10 @@ except ImportError:
 # Rust-backed paths (ADR-0007 native + ADR-0006 parity); int/None seeds only
 try:
     from nanobook.nanobook import (
-        monte_carlo_stock_valuation_native as _rust_monte_carlo_native,  # ty: ignore[missing-module-member] - This symbol exists only in a scenarios-enabled extension.
+        monte_carlo_stock_valuation_native as _rust_monte_carlo_native,
     )
     from nanobook.nanobook import (
-        monte_carlo_stock_valuation_parity as _rust_monte_carlo_parity,  # ty: ignore[missing-module-member] - This symbol exists only in a scenarios-enabled extension.
+        monte_carlo_stock_valuation_parity as _rust_monte_carlo_parity,
     )
 
     _HAS_RUST_SCENARIOS = True
@@ -193,7 +193,13 @@ def _make_pure_rng(seed: int | random.Random | None) -> random.Random:
     return rng
 
 
-def _get_rng(seed: int | random.Random | numpy_types.random.Generator | None) -> Any:
+def _get_rng(
+    seed: int
+    | random.Random
+    | numpy_types.random.Generator
+    | numpy_types.random.SeedSequence
+    | None,
+) -> Any:
     """Best RNG (np.Generator if avail+seed int, else random.Random)."""
     if _HAS_NUMPY and np is not None:
         if isinstance(seed, np.random.Generator):
