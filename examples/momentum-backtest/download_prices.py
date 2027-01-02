@@ -19,28 +19,107 @@ For production use, use a historical constituent database (e.g., CRSP, Compustat
 import argparse
 import hashlib
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-import yfinance as yf
-
+import yfinance as yf  # ty: ignore[import-not-found] - yfinance is an optional dependency for this example or reference check.
 
 # Current S&P 100 tickers (as of 2025-01)
 # Note: BRK.B changed to BRK-B for yfinance compatibility
 # Using smaller subset for parity check due to yfinance API limitations
 SP100_TICKERS = [
-    "AAPL", "MSFT", "GOOGL", "AMZN", "TSLA", "META", "BRK-B", "NVDA", "JPM",
-    "JNJ", "V", "PG", "XOM", "UNH", "HD", "MA", "BAC", "PFE", "ABBV", "KO",
-    "PEP", "COST", "TMO", "AVGO", "CRM", "MRK", "ABT", "CVX", "DHR", "NKE",
-    "ACN", "MCD", "WMT", "DIS", "VZ", "CSCO", "ADBE", "NFLX", "IBM", "INTC",
-    "ORCL", "CMCSA", "QCOM", "TXN", "HON", "AMD", "LIN", "GE", "LLY", "PM",
-    "SAP", "NEE", "RTX", "AMT", "UPS", "HCA", "PLD", "T", "LMT", "BA",
-    "CAT", "DE", "MMM", "BLK", "SPGI", "GS", "MS", "SCHW", "C", "AXP",
-    "CB", "USB", "PNC", "BK", "TJX", "SHW", "CL", "COP", "CVS", "WFC",
-    "ADP", "MO", "MDT", "ISRG", "GILD", "VRTX", "MRNA", "REGN", "EL", "LRCX",
+    "AAPL",
+    "MSFT",
+    "GOOGL",
+    "AMZN",
+    "TSLA",
+    "META",
+    "BRK-B",
+    "NVDA",
+    "JPM",
+    "JNJ",
+    "V",
+    "PG",
+    "XOM",
+    "UNH",
+    "HD",
+    "MA",
+    "BAC",
+    "PFE",
+    "ABBV",
+    "KO",
+    "PEP",
+    "COST",
+    "TMO",
+    "AVGO",
+    "CRM",
+    "MRK",
+    "ABT",
+    "CVX",
+    "DHR",
+    "NKE",
+    "ACN",
+    "MCD",
+    "WMT",
+    "DIS",
+    "VZ",
+    "CSCO",
+    "ADBE",
+    "NFLX",
+    "IBM",
+    "INTC",
+    "ORCL",
+    "CMCSA",
+    "QCOM",
+    "TXN",
+    "HON",
+    "AMD",
+    "LIN",
+    "GE",
+    "LLY",
+    "PM",
+    "SAP",
+    "NEE",
+    "RTX",
+    "AMT",
+    "UPS",
+    "HCA",
+    "PLD",
+    "T",
+    "LMT",
+    "BA",
+    "CAT",
+    "DE",
+    "MMM",
+    "BLK",
+    "SPGI",
+    "GS",
+    "MS",
+    "SCHW",
+    "C",
+    "AXP",
+    "CB",
+    "USB",
+    "PNC",
+    "BK",
+    "TJX",
+    "SHW",
+    "CL",
+    "COP",
+    "CVS",
+    "WFC",
+    "ADP",
+    "MO",
+    "MDT",
+    "ISRG",
+    "GILD",
+    "VRTX",
+    "MRNA",
+    "REGN",
+    "EL",
+    "LRCX",
 ]
 
 # For parity check, use only the first 20 tickers that download successfully
@@ -87,12 +166,14 @@ def save_checksums(checksums: dict) -> None:
 
 def download_ticker_data(
     ticker: str, start_date: str, end_date: str
-) -> pd.DataFrame:
+) -> pd.DataFrame | None:
     """Download OHLCV data for a single ticker."""
     try:
         # yfinance returns data with tz-aware index
         # Use auto_adjust=False to avoid the FutureWarning
-        df = yf.download(ticker, start=start_date, end=end_date, progress=False, auto_adjust=False)
+        df = yf.download(
+            ticker, start=start_date, end=end_date, progress=False, auto_adjust=False
+        )
         if df.empty:
             print(f"Warning: No data for {ticker}")
             return None
@@ -104,7 +185,7 @@ def download_ticker_data(
         df = df[["Date", "Open", "High", "Low", "Close", "Volume"]]
         df["Ticker"] = ticker
         return df
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Data providers can raise varied errors; continue with the remaining tickers.
         print(f"Error downloading {ticker}: {e}")
         return None
 
@@ -149,7 +230,9 @@ def main():
             print(f"{output_file} already exists and matches checksum")
             return
 
-    print(f"Downloading {len(tickers_to_download)} tickers from {args.start_date} to {args.end_date}")
+    print(
+        f"Downloading {len(tickers_to_download)} tickers from {args.start_date} to {args.end_date}"
+    )
 
     # Download data for all tickers
     all_data = []
@@ -187,7 +270,9 @@ def main():
     print("This script uses current S&P 100 constituents only.")
     print("Historical index changes (additions/deletions) are not accounted for.")
     print("This introduces survivorship bias into backtests.")
-    print("For production use, use a historical constituent database (CRSP, Compustat).")
+    print(
+        "For production use, use a historical constituent database (CRSP, Compustat)."
+    )
     print("=" * 70)
 
 

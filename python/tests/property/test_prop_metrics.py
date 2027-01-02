@@ -10,7 +10,8 @@ import math
 import pytest
 
 try:
-    from hypothesis import given, settings, strategies as st
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
 
     HAS_HYPOTHESIS = True
 except ImportError:
@@ -68,7 +69,9 @@ def test_max_drawdown_non_negative(returns):
 
 @given(
     st.lists(
-        st.floats(min_value=0.001, max_value=0.5, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.001, max_value=0.5, allow_nan=False, allow_infinity=False
+        ),
         min_size=10,
         max_size=500,
     )
@@ -85,7 +88,9 @@ def test_all_positive_returns_properties(returns):
 
 @given(
     st.lists(
-        st.floats(min_value=-0.5, max_value=-0.001, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=-0.5, max_value=-0.001, allow_nan=False, allow_infinity=False
+        ),
         min_size=10,
         max_size=500,
     )

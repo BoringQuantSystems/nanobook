@@ -27,15 +27,23 @@ def random_close(rng):
 def random_ohlc(random_close):
     """Simulated OHLC data derived from random close prices."""
     close = random_close
-    high = close * (1 + np.abs(np.random.default_rng(43).normal(0, 0.005, size=len(close))))
-    low = close * (1 - np.abs(np.random.default_rng(44).normal(0, 0.005, size=len(close))))
+    high = close * (
+        1 + np.abs(np.random.default_rng(43).normal(0, 0.005, size=len(close)))
+    )
+    low = close * (
+        1 - np.abs(np.random.default_rng(44).normal(0, 0.005, size=len(close)))
+    )
     return high, low, close
 
 
 @pytest.fixture
 def random_volume(random_close):
     """Simulated volume series aligned with random close prices."""
-    return np.random.default_rng(45).integers(1000, 10000, size=len(random_close)).astype(float)
+    return (
+        np.random.default_rng(45)
+        .integers(1000, 10000, size=len(random_close))
+        .astype(float)
+    )
 
 
 @pytest.fixture

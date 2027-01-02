@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 try:
-    from scipy import stats
+    from scipy import stats  # ty: ignore[import-not-found] - scipy is an optional dependency for this example or reference check.
 
     HAS_SCIPY = True
 except ImportError:
@@ -36,7 +36,7 @@ class TestSpearmanReference:
     def test_perfect_positive(self):
         x = list(range(50))
         y = list(range(50))
-        ref_corr, ref_p = stats.spearmanr(x, y)
+        ref_corr, ref_p = stats.spearmanr(x, y)  # noqa: RUF059 - Keep the reference tuple unpacking unchanged.
         got_corr, got_p = nanobook.py_spearman(
             [float(v) for v in x], [float(v) for v in y]
         )
@@ -46,7 +46,7 @@ class TestSpearmanReference:
     def test_perfect_negative(self):
         x = list(range(50))
         y = list(range(49, -1, -1))
-        got_corr, got_p = nanobook.py_spearman(
+        got_corr, got_p = nanobook.py_spearman(  # noqa: RUF059 - Keep the reference tuple unpacking unchanged.
             [float(v) for v in x], [float(v) for v in y]
         )
         assert abs(got_corr - (-1.0)) < 1e-10
@@ -62,8 +62,8 @@ class TestSpearmanReference:
     def test_small_n(self):
         x = [1.0, 2.0, 3.0]
         y = [3.0, 1.0, 2.0]
-        ref_corr, ref_p = stats.spearmanr(x, y)
-        got_corr, got_p = nanobook.py_spearman(x, y)
+        ref_corr, ref_p = stats.spearmanr(x, y)  # noqa: RUF059 - Keep the reference tuple unpacking unchanged.
+        got_corr, got_p = nanobook.py_spearman(x, y)  # noqa: RUF059 - Keep the reference tuple unpacking unchanged.
         assert abs(got_corr - ref_corr) < self.ATOL
 
 

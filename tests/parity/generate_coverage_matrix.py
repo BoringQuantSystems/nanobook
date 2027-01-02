@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import talib
+import talib  # ty: ignore[import-not-found] - talib is an optional dependency for this example or reference check.
 
 PARITY_DIR = Path(__file__).parent
 REGISTRY_PATH = PARITY_DIR / "indicator_registry.json"
@@ -20,14 +20,29 @@ OUT_PATH = PARITY_DIR.parent.parent / "docs" / "ta-lib-full-coverage-matrix.md"
 
 IMPLEMENTED_FUNCS: set[str] = set()
 GROUP_DEFER = {
-    "Pattern Recognition": ("deferred", "candlestick patterns — out of scope for v2 price filters"),
+    "Pattern Recognition": (
+        "deferred",
+        "candlestick patterns — out of scope for v2 price filters",
+    ),
     "Math Operators": ("deferred", "element-wise math — not strategy indicators"),
-    "Math Transform": ("deferred", "trigonometric transforms — not strategy indicators"),
-    "Statistic Functions": ("deferred", "stats primitives — covered elsewhere (nanobook stats)"),
+    "Math Transform": (
+        "deferred",
+        "trigonometric transforms — not strategy indicators",
+    ),
+    "Statistic Functions": (
+        "deferred",
+        "stats primitives — covered elsewhere (nanobook stats)",
+    ),
     "Price Transform": ("deferred", "AVGPRICE/MEDPRICE etc — low signal for manifests"),
-    "Cycle Indicators": ("deferred", "Hilbert transform family — niche for equity daily bars"),
+    "Cycle Indicators": (
+        "deferred",
+        "Hilbert transform family — niche for equity daily bars",
+    ),
 }
-DEFAULT_DEFER = ("deferred", "not in curated 25-35 high-signal set for Strategy Spec v2")
+DEFAULT_DEFER = (
+    "deferred",
+    "not in curated 25-35 high-signal set for Strategy Spec v2",
+)
 
 
 def load_implemented() -> set[str]:
@@ -86,7 +101,9 @@ def main() -> None:
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text("\n".join(lines) + "\n")
-    print(f"Wrote {OUT_PATH} ({total} rows, {counts.get('implemented', 0)} implemented)")
+    print(
+        f"Wrote {OUT_PATH} ({total} rows, {counts.get('implemented', 0)} implemented)"
+    )
 
 
 if __name__ == "__main__":

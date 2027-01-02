@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Regenerate tests/reference/scenarios_parity.json from nanobook pure-Python audit path.
 
 Run from repo root:
@@ -10,50 +9,56 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "nanobook" / "python"))
 
-import nanobook.scenarios as ref  # noqa: E402
+import nanobook.scenarios as ref
 
 # Frozen reference uses pure-Python numpy draws (not Rust hot path).
 ref._HAS_RUST_SCENARIOS = False
 ref._rust_monte_carlo_native = None
 ref._rust_monte_carlo_parity = None
 
-CASES = [
-    dict(
-        name="xyz_advanced_42",
-        ticker="XYZ",
-        current_price=74.0,
-        version="advanced",
-        n_paths=200,
-        seed=42,
-        gp_growth_mean=0.16,
-        multiple_mean=22.0,
-        macro_shock_mean=-0.03,
-    ),
-    dict(
-        name="simple_gbm_7",
-        ticker="S",
-        current_price=100.0,
-        version="simple",
-        n_paths=50,
-        seed=7,
-        expected_annual_return=0.18,
-        annual_vol=0.38,
-    ),
-    dict(
-        name="advanced_small_n",
-        ticker="A",
-        current_price=50.0,
-        version="advanced",
-        n_paths=5,
-        seed=99,
-    ),
+CASES: list[dict[str, Any]] = [
+    {
+        "name": "xyz_advanced_42",
+        "ticker": "XYZ",
+        "current_price": 74.0,
+        "version": "advanced",
+        "n_paths": 200,
+        "seed": 42,
+        "gp_growth_mean": 0.16,
+        "multiple_mean": 22.0,
+        "macro_shock_mean": -0.03,
+    },
+    {
+        "name": "simple_gbm_7",
+        "ticker": "S",
+        "current_price": 100.0,
+        "version": "simple",
+        "n_paths": 50,
+        "seed": 7,
+        "expected_annual_return": 0.18,
+        "annual_vol": 0.38,
+    },
+    {
+        "name": "advanced_small_n",
+        "ticker": "A",
+        "current_price": 50.0,
+        "version": "advanced",
+        "n_paths": 5,
+        "seed": 99,
+    },
 ]
 
-OUT = Path(__file__).resolve().parents[1] / "tests" / "reference" / "scenarios_parity.json"
+OUT = (
+    Path(__file__).resolve().parents[1]
+    / "tests"
+    / "reference"
+    / "scenarios_parity.json"
+)
 
 
 def main() -> int:

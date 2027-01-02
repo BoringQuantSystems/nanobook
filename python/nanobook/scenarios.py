@@ -18,31 +18,36 @@ import math
 import os
 import random
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+if TYPE_CHECKING:
+    import numpy as numpy_types
 
 _MC_AUDIT_MODE = os.environ.get("MC_AUDIT_MODE", "") == "1"
 _MC_NUMPY_BRIDGE = os.environ.get("MC_NUMPY_BRIDGE", "") == "1"
 
 # Try optional numpy for acceleration (dev/test only for parity & speed)
 try:
-    import numpy as np  # type: ignore
+    import numpy as np
 
     _HAS_NUMPY = True
 except ImportError:
-    np = None  # type: ignore
+    np = None
     _HAS_NUMPY = False
 
 # Rust-backed paths (ADR-0007 native + ADR-0006 parity); int/None seeds only
 try:
     from nanobook.nanobook import (
         monte_carlo_stock_valuation_native as _rust_monte_carlo_native,
+    )
+    from nanobook.nanobook import (
         monte_carlo_stock_valuation_parity as _rust_monte_carlo_parity,
     )
 
     _HAS_RUST_SCENARIOS = True
-except Exception:  # pragma: no cover
-    _rust_monte_carlo_native = None  # type: ignore
-    _rust_monte_carlo_parity = None  # type: ignore
+except Exception:  # noqa: BLE001 - Optional compiled scenario functions may be unavailable.  # pragma: no cover
+    _rust_monte_carlo_native = None
+    _rust_monte_carlo_parity = None
     _HAS_RUST_SCENARIOS = False
 
 
@@ -188,8 +193,14 @@ def _make_pure_rng(seed: int | random.Random | None) -> random.Random:
     return rng
 
 
-def _get_rng(seed: int | random.Random | np.random.Generator | None) -> Any:
-    """Best RNG (np.Generator if avail+seed int, else random.Random)."""  # noqa: E501
+def _get_rng(
+    seed: int
+    | random.Random
+    | numpy_types.random.Generator
+    | numpy_types.random.SeedSequence
+    | None,
+) -> Any:
+    """Best RNG (np.Generator if avail+seed int, else random.Random)."""
     if _HAS_NUMPY and np is not None:
         if isinstance(seed, np.random.Generator):
             return seed
@@ -198,7 +209,7 @@ def _get_rng(seed: int | random.Random | np.random.Generator | None) -> Any:
         if isinstance(seed, random.Random):
             return seed
         return np.random.default_rng(seed)
-    return _make_pure_rng(seed)
+    return _make_pure_rng(cast(int | random.Random | None, seed))
 
 
 def _pure_mean(xs: list[float]) -> float:
@@ -219,7 +230,7 @@ def _pure_median(xs: list[float]) -> float:
 
 
 def _pure_percentile(xs: list[float], q: float) -> float:
-    """Percentile (nearest-rank + linear interp to match np for parity)."""  # noqa: E501
+    """Percentile (nearest-rank + linear interp to match np for parity)."""
     if not xs:
         return 0.0
     s = sorted(xs)
@@ -287,7 +298,7 @@ def compute_annualized_vol(
     """Pure stdlib annualized vol. Accepts list or (if numpy) array-like."""
     if _HAS_NUMPY and hasattr(returns, "drop_nulls"):
         # compatibility with pl.Series from reference
-        arr = [float(x) for x in returns.drop_nulls().to_list() if x == x]
+        arr = [float(x) for x in cast(Any, returns).drop_nulls().to_list() if x == x]  # noqa: PLR0124 - NaN filtering preserves the reference result.
     elif _HAS_NUMPY and np is not None and hasattr(returns, "__array__"):
         arr = [float(x) for x in np.asarray(returns).ravel() if math.isfinite(x)]
     else:
@@ -394,26 +405,26 @@ def _mc_kwargs(
     bull_price: float | None,
     bear_price: float | None,
 ) -> dict[str, Any]:
-    return dict(
-        version=version,
-        n_paths=n_paths,
-        horizon=horizon,
-        seed=seed,
-        expected_annual_return=expected_annual_return,
-        annual_vol=annual_vol,
-        gp_growth_mean=gp_growth_mean,
-        gp_growth_sd=gp_growth_sd,
-        margin_boost_mean=margin_boost_mean,
-        margin_boost_sd=margin_boost_sd,
-        multiple_mean=multiple_mean,
-        multiple_sd=multiple_sd,
-        macro_shock_mean=macro_shock_mean,
-        macro_shock_sd=macro_shock_sd,
-        bear_skew_factor=bear_skew_factor,
-        hurdle_rate=hurdle_rate,
-        bull_price=bull_price,
-        bear_price=bear_price,
-    )
+    return {
+        "version": version,
+        "n_paths": n_paths,
+        "horizon": horizon,
+        "seed": seed,
+        "expected_annual_return": expected_annual_return,
+        "annual_vol": annual_vol,
+        "gp_growth_mean": gp_growth_mean,
+        "gp_growth_sd": gp_growth_sd,
+        "margin_boost_mean": margin_boost_mean,
+        "margin_boost_sd": margin_boost_sd,
+        "multiple_mean": multiple_mean,
+        "multiple_sd": multiple_sd,
+        "macro_shock_mean": macro_shock_mean,
+        "macro_shock_sd": macro_shock_sd,
+        "bear_skew_factor": bear_skew_factor,
+        "hurdle_rate": hurdle_rate,
+        "bull_price": bull_price,
+        "bear_price": bear_price,
+    }
 
 
 def _wrap_rust_mc(rust_res: Any) -> MonteCarloResult:
@@ -427,7 +438,9 @@ def _wrap_rust_mc(rust_res: Any) -> MonteCarloResult:
         current_price=rust_res.current_price,
         terminal_prices=(
             np.asarray(rust_res.terminal_prices, dtype=np.float64)
-            if _HAS_NUMPY and np is not None and not isinstance(rust_res.terminal_prices, list)
+            if _HAS_NUMPY
+            and np is not None
+            and not isinstance(rust_res.terminal_prices, list)
             else list(rust_res.terminal_prices)
         ),
         summary=summary,
@@ -462,7 +475,7 @@ def _pure_python_mc(
     use_np = _HAS_NUMPY and hasattr(rng, "normal")  # numpy Generator
 
     if version == "simple":
-        if use_np:
+        if use_np and np is not None:
             drift = (expected_annual_return - 0.5 * annual_vol**2) * horizon
             diffusion = annual_vol * np.sqrt(horizon) * rng.standard_normal(n_paths)
             prices = (current_price * np.exp(drift + diffusion)).tolist()
@@ -585,9 +598,7 @@ def monte_carlo_stock_valuation_parity(
         and _rust_monte_carlo_parity is not None
         and (seed is None or isinstance(seed, int))
     ):
-        return _wrap_rust_mc(
-            _rust_monte_carlo_parity(ticker, current_price, **kw)
-        )
+        return _wrap_rust_mc(_rust_monte_carlo_parity(ticker, current_price, **kw))
     return _pure_python_mc(ticker, current_price, **kw)
 
 
@@ -664,9 +675,7 @@ def monte_carlo_stock_valuation(
         and _rust_monte_carlo_native is not None
         and (seed is None or isinstance(seed, int))
     ):
-        return _wrap_rust_mc(
-            _rust_monte_carlo_native(ticker, current_price, **kw)
-        )
+        return _wrap_rust_mc(_rust_monte_carlo_native(ticker, current_price, **kw))
     return _pure_python_mc(ticker, current_price, **kw)
 
 

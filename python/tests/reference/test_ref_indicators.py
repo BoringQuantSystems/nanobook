@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 try:
-    import talib
+    import talib  # ty: ignore[import-not-found] - talib is an optional dependency for this example or reference check.
 
     HAS_TALIB = True
 except ImportError:
@@ -26,7 +26,9 @@ import nanobook
 pytestmark = pytest.mark.skipif(not HAS_TALIB, reason="ta-lib not installed")
 
 ATOL = 1e-10
-REGISTRY_PATH = Path(__file__).resolve().parents[3] / "tests" / "parity" / "indicator_registry.json"
+REGISTRY_PATH = (
+    Path(__file__).resolve().parents[3] / "tests" / "parity" / "indicator_registry.json"
+)
 
 
 def load_registry() -> list[dict]:
@@ -123,7 +125,9 @@ def assert_series_parity(ref, got, label: str) -> None:
     )
 
 
-@pytest.mark.parametrize("entry", load_registry(), ids=lambda e: e.get("golden_key") or e["name"])
+@pytest.mark.parametrize(
+    "entry", load_registry(), ids=lambda e: e.get("golden_key") or e["name"]
+)
 class TestRegistryParity:
     """Golden-registry entries must match TA-Lib on synthetic OHLC."""
 
@@ -154,12 +158,31 @@ class TestListSupported:
         supported = nanobook.list_supported_indicators()
         names = {item["name"] for item in supported}
         assert names == {
-            "sma", "ema", "rsi", "macd", "bbands", "atr",
-            "stoch", "stochf", "stochrsi",
-            "adx", "plus_di", "minus_di", "dx",
-            "cci", "willr", "ultosc",
-            "mom", "roc", "rocp", "rocr",
-            "obv", "ad", "adosc", "natr", "trange",
+            "sma",
+            "ema",
+            "rsi",
+            "macd",
+            "bbands",
+            "atr",
+            "stoch",
+            "stochf",
+            "stochrsi",
+            "adx",
+            "plus_di",
+            "minus_di",
+            "dx",
+            "cci",
+            "willr",
+            "ultosc",
+            "mom",
+            "roc",
+            "rocp",
+            "rocr",
+            "obv",
+            "ad",
+            "adosc",
+            "natr",
+            "trange",
         }
         assert all(item["has_parity"] for item in supported)
 
@@ -190,9 +213,7 @@ class TestRSIEdgeCases:
 
 class TestBBandsOrdering:
     def test_ordering(self, random_close):
-        upper, middle, lower = nanobook.py_bbands(
-            random_close.tolist(), 20, 2.0, 2.0
-        )
+        upper, middle, lower = nanobook.py_bbands(random_close.tolist(), 20, 2.0, 2.0)
         for i in range(19, len(upper)):
             if not np.isnan(upper[i]):
                 assert lower[i] <= middle[i] <= upper[i], f"ordering violated at {i}"

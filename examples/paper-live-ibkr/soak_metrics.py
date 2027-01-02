@@ -13,7 +13,15 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-INCIDENT_TOKENS = ("incident", "error", "failed", "reconnect", "stale", "kill", "mismatch")
+INCIDENT_TOKENS = (
+    "incident",
+    "error",
+    "failed",
+    "reconnect",
+    "stale",
+    "kill",
+    "mismatch",
+)
 ORDER_EVENTS = {"order_submitted", "order_intent", "order_submit_result"}
 FILL_EVENTS = {"order_filled", "fill", "order_fill"}
 RUN_EVENTS = {"run_completed", "cron_completed"}
@@ -65,7 +73,9 @@ def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
                 counts["reconcile_mismatches"] += len(event.get("mismatches", []))
 
         level = str(event.get("level", "")).lower()
-        if level in {"warn", "warning", "error"} or any(token in name_lower for token in INCIDENT_TOKENS):
+        if level in {"warn", "warning", "error"} or any(
+            token in name_lower for token in INCIDENT_TOKENS
+        ):
             counts["incidents"] += 1
             incident_events.append(event)
             recovery = str(event.get("recovery", event.get("resolution", ""))).lower()
@@ -89,7 +99,9 @@ def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
             {
                 "ts": event.get("ts"),
                 "event": event.get("event"),
-                "message": event.get("message") or event.get("error") or event.get("summary"),
+                "message": event.get("message")
+                or event.get("error")
+                or event.get("summary"),
             }
             for event in incident_events
         ],

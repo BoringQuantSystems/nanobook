@@ -149,18 +149,14 @@ def test_cancel_stop():
 
 def test_trailing_stop_fixed():
     ex = nanobook.Exchange()
-    result = ex.submit_trailing_stop_market(
-        "sell", 9500, 100, "fixed", 200
-    )
+    result = ex.submit_trailing_stop_market("sell", 9500, 100, "fixed", 200)
     assert result.status == "Pending"
     assert ex.pending_stop_count() == 1
 
 
 def test_trailing_stop_percentage():
     ex = nanobook.Exchange()
-    result = ex.submit_trailing_stop_market(
-        "sell", 9500, 100, "percentage", 0.05
-    )
+    result = ex.submit_trailing_stop_market("sell", 9500, 100, "percentage", 0.05)
     assert result.status == "Pending"
 
 

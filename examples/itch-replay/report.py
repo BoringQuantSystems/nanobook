@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -10,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import nanobook
-
 
 ROOT = Path(__file__).resolve().parent
 
@@ -24,7 +22,9 @@ def placeholder(title: str) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build the v0.11 ITCH replay report skeleton.")
+    parser = argparse.ArgumentParser(
+        description="Build the v0.11 ITCH replay report skeleton."
+    )
     parser.add_argument(
         "--input",
         type=Path,
@@ -37,7 +37,9 @@ def parse_args() -> argparse.Namespace:
         default=ROOT / "data" / "replay" / "report.html",
         help="Output report HTML path.",
     )
-    parser.add_argument("--limit", type=int, default=None, help="Optional max events to load.")
+    parser.add_argument(
+        "--limit", type=int, default=None, help="Optional max events to load."
+    )
     return parser.parse_args()
 
 
@@ -50,7 +52,7 @@ def load_events(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
                 continue
             event = json.loads(line)
             if not isinstance(event, dict):
-                raise ValueError(f"{path}:{line_number}: expected JSON object")
+                raise ValueError(f"{path}:{line_number}: expected JSON object")  # noqa: TRY004 - Preserve the existing JSONL error contract.
             events.append(event)
             if limit is not None and len(events) >= limit:
                 break
@@ -59,9 +61,15 @@ def load_events(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
 
 def summarize(events: list[dict[str, Any]]) -> dict[str, Any]:
     event_counts = Counter(str(event.get("type", "unknown")) for event in events)
-    timestamps = [event["timestamp"] for event in events if isinstance(event.get("timestamp"), int)]
+    timestamps = [
+        event["timestamp"]
+        for event in events
+        if isinstance(event.get("timestamp"), int)
+    ]
     symbols = {str(event["stock"]) for event in events if event.get("stock")}
-    total_volume = sum(int(event.get("qty", event.get("shares", 0))) for event in events)
+    total_volume = sum(
+        int(event.get("qty", event.get("shares", 0))) for event in events
+    )
     return {
         "events": len(events),
         "event_counts": event_counts,
@@ -110,14 +118,14 @@ def svg_latency_histogram(latency_data: dict[str, Any], title: str) -> str:
 
     if not parse_latencies and not book_latencies:
         return placeholder(title)
-    
+
     width = 920
     height = 320
     pad_left = 54
     pad_right = 18
     pad_top = 22
     pad_bottom = 42
-    
+
     # Create buckets for histogram (log scale for latency)
     def bucket_values(values: list[int]) -> list[tuple[int, int]]:
         if not values:
@@ -126,31 +134,33 @@ def svg_latency_histogram(latency_data: dict[str, Any], title: str) -> str:
         for v in values:
             # Bucket by powers of 10 (1ns, 10ns, 100ns, 1us, 10us, etc.)
             exp = max(0, int(math.log10(max(1, v))))
-            buckets[10 ** exp] += 1
+            buckets[10**exp] += 1
         return sorted(buckets.items())
-    
+
     parse_buckets = bucket_values(parse_latencies)
     book_buckets = bucket_values(book_latencies)
-    
+
     max_count = max(
         [count for _, count in parse_buckets] + [count for _, count in book_buckets],
-        default=1
+        default=1,
     )
-    
+
     max_latency = max(
         [lat for lat, _ in parse_buckets] + [lat for lat, _ in book_buckets],
-        default=1000
+        default=1000,
     )
-    
+
     span_y = max(1, max_count)
     span_x = max(1, max_latency)
-    
+
     def x_pos(latency: int) -> float:
-        return pad_left + math.log10(max(1, latency)) / math.log10(span_x) * (width - pad_left - pad_right)
-    
+        return pad_left + math.log10(max(1, latency)) / math.log10(span_x) * (
+            width - pad_left - pad_right
+        )
+
     def bar_height(count: int) -> float:
         return count / span_y * (height - pad_top - pad_bottom)
-    
+
     # Draw parse latency bars (blue)
     parse_bars = []
     for latency, count in parse_buckets:
@@ -161,7 +171,7 @@ def svg_latency_histogram(latency_data: dict[str, Any], title: str) -> str:
         parse_bars.append(
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{h:.1f}" fill="#4a6fa5" opacity="0.78"/>'
         )
-    
+
     # Draw book latency bars (green)
     book_bars = []
     for latency, count in book_buckets:
@@ -172,7 +182,7 @@ def svg_latency_histogram(latency_data: dict[str, Any], title: str) -> str:
         book_bars.append(
             f'<rect x="{x:.1f}" y="{y:.1f}" width="{bar_w:.1f}" height="{h:.1f}" fill="#2a7f5f" opacity="0.78"/>'
         )
-    
+
     # Format latency numbers nicely
     def format_ns(ns: int) -> str:
         if ns >= 1_000_000:
@@ -181,7 +191,7 @@ def svg_latency_histogram(latency_data: dict[str, Any], title: str) -> str:
             return f"{ns / 1_000:.1f}ns"
         else:
             return f"{ns}ns"
-    
+
     parse_count = latency_data.get("parse_count", len(parse_latencies))
     book_count = latency_data.get("book_count", len(book_latencies))
     total_events = latency_data.get("total_events", 0)
@@ -352,7 +362,9 @@ def render_latency(events: list[dict[str, Any]]) -> str:
     return svg_latency_histogram(latency_data, "Latency distribution")
 
 
-def book_snapshots(events: list[dict[str, Any]], count: int = 3) -> list[dict[str, Any]]:
+def book_snapshots(
+    events: list[dict[str, Any]], count: int = 3
+) -> list[dict[str, Any]]:
     candidates = [
         event
         for event in events

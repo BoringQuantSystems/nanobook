@@ -9,9 +9,8 @@ from __future__ import annotations
 import math
 import random
 
-import pytest
-
 import nanobook
+import pytest
 from nanobook.scenarios import (
     MonteCarloResult,
     ValuationParams,
@@ -88,7 +87,9 @@ class TestInitWrappers:
         highs = [105.0] * 20
         lows = [95.0] * 20
         closes = [100.0, 101.0, 102.0, 101.0, 103.0] * 4
-        result = nanobook.realized_vol(opens, highs, lows, closes, method="close_to_close")
+        result = nanobook.realized_vol(
+            opens, highs, lows, closes, method="close_to_close"
+        )
         assert isinstance(result, float)
         assert result >= 0.0
 
@@ -403,7 +404,7 @@ class TestRngAndNormal:
         rng = _make_pure_rng(42)
         assert isinstance(rng, random.Random)
         val1 = rng.random()
-        
+
         rng2 = _make_pure_rng(42)
         val2 = rng2.random()
         assert val1 == val2
@@ -519,7 +520,7 @@ class TestSimpleGBM:
         )
         assert len(prices1) == 100
         assert all(p > 0 for p in prices1)
-        
+
         # Same seed should give same results
         rng2 = random.Random(42)
         prices2 = simple_gbm_terminal(
@@ -562,7 +563,7 @@ class TestAdvancedMultiDriver:
         )
         assert len(prices1) == 100
         assert all(p > 0 for p in prices1)
-        
+
         # Same seed should give same results
         rng2 = random.Random(42)
         prices2 = advanced_multi_driver_terminal(
@@ -668,7 +669,7 @@ class TestTerminalPricesPaths:
         path1 = paths[0]
         assert len(path1) == 3
         assert all(p == pytest.approx(100.0, abs=1e-4) for p in path1)
-        
+
         # Second terminal = 130, so interpolated path
         path2 = paths[1]
         assert len(path2) == 3

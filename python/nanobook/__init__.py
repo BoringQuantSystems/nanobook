@@ -4,7 +4,10 @@ The Rust extension keeps legacy ``py_*`` names for compatibility.
 These aliases provide clean v0.9 names for new callers.
 """
 
-from .nanobook import *  # noqa: F401,F403
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+from .nanobook import *
+from .nanobook import __version__ as __version__
 
 FillPolicy.SignalBarClose = FillPolicy.signal_bar_close()
 FillPolicy.NextBarOpen = FillPolicy.next_bar_open()
@@ -110,8 +113,17 @@ def rolling_max_drawdown(equity, window):
     return py_rolling_max_drawdown(equity, window)
 
 
-def walkforward(returns, params=None, n_windows=5, train_pct=0.7, periods_per_year=252.0, risk_free=0.0):
-    return py_walkforward(returns, params, n_windows, train_pct, periods_per_year, risk_free)
+def walkforward(
+    returns,
+    params=None,
+    n_windows=5,
+    train_pct=0.7,
+    periods_per_year=252.0,
+    risk_free=0.0,
+):
+    return py_walkforward(
+        returns, params, n_windows, train_pct, periods_per_year, risk_free
+    )
 
 
 def garch_ewma_forecast(returns, p=1, q=1, mean="zero"):
@@ -143,26 +155,37 @@ def optimize_hrp(returns_matrix, symbols):
 
 
 # Pure-Python research helpers (minimal deps, optional numpy accel)
-try:
+if _TYPE_CHECKING:  # pragma: no cover
     from .scenarios import (
         MonteCarloResult,
-        monte_carlo_stock_valuation,
-        monte_carlo_stock_valuation_parity,
+        ValuationParams,
         calibrate_from_fundamentals,
         compute_annualized_vol,
-        terminal_prices_to_log_return_paths,
+        monte_carlo_stock_valuation,
+        monte_carlo_stock_valuation_parity,
         summarize_distribution,
-        ValuationParams,
+        terminal_prices_to_log_return_paths,
     )
-except Exception:  # pragma: no cover
-    MonteCarloResult = None  # type: ignore
-    monte_carlo_stock_valuation = None  # type: ignore
-    monte_carlo_stock_valuation_parity = None  # type: ignore
-    calibrate_from_fundamentals = None  # type: ignore
-    compute_annualized_vol = None  # type: ignore
-    terminal_prices_to_log_return_paths = None  # type: ignore
-    summarize_distribution = None  # type: ignore
-    ValuationParams = None  # type: ignore
-
+else:
+    try:
+        from .scenarios import (
+            MonteCarloResult,
+            ValuationParams,
+            calibrate_from_fundamentals,
+            compute_annualized_vol,
+            monte_carlo_stock_valuation,
+            monte_carlo_stock_valuation_parity,
+            summarize_distribution,
+            terminal_prices_to_log_return_paths,
+        )
+    except Exception:  # noqa: BLE001 - Optional native scenario bindings may fail during import.  # pragma: no cover
+        MonteCarloResult = None
+        monte_carlo_stock_valuation = None
+        monte_carlo_stock_valuation_parity = None
+        calibrate_from_fundamentals = None
+        compute_annualized_vol = None
+        terminal_prices_to_log_return_paths = None
+        summarize_distribution = None
+        ValuationParams = None
 
 __all__ = [name for name in globals() if not name.startswith("_")]

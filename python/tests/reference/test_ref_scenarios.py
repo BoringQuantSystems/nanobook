@@ -6,9 +6,8 @@ import json
 import math
 from pathlib import Path
 
-import pytest
-
 import nanobook
+import pytest
 
 _FIXTURE = Path(__file__).with_name("scenarios_parity.json")
 
@@ -23,8 +22,12 @@ def test_numpy_path_matches_frozen_reference(case):
     params = dict(case["params"])
     res = nanobook.monte_carlo_stock_valuation_parity(**params)
     expected = case["summary"]
-    assert math.isclose(res.median_price, expected["median_price"], rel_tol=1e-9, abs_tol=1e-6)
-    assert math.isclose(res.mean_price, expected["mean_price"], rel_tol=1e-9, abs_tol=1e-6)
+    assert math.isclose(
+        res.median_price, expected["median_price"], rel_tol=1e-9, abs_tol=1e-6
+    )
+    assert math.isclose(
+        res.mean_price, expected["mean_price"], rel_tol=1e-9, abs_tol=1e-6
+    )
     assert math.isclose(
         res.implied_median_annual_return,
         expected["implied_median_annual_return"],

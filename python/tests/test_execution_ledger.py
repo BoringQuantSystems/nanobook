@@ -7,12 +7,23 @@ from typing import Any
 import nanobook
 import pytest
 
-
 SCALE = 1_000_000
 METRICS = (
-    "total_return", "cagr", "volatility", "sharpe", "sortino", "max_drawdown",
-    "calmar", "num_periods", "winning_periods", "losing_periods", "cvar_95",
-    "win_rate", "profit_factor", "payoff_ratio", "kelly",
+    "total_return",
+    "cagr",
+    "volatility",
+    "sharpe",
+    "sortino",
+    "max_drawdown",
+    "calmar",
+    "num_periods",
+    "winning_periods",
+    "losing_periods",
+    "cvar_95",
+    "win_rate",
+    "profit_factor",
+    "payoff_ratio",
+    "kelly",
 )
 
 
@@ -41,7 +52,9 @@ def assert_legacy_equal(off: dict[str, Any], on: dict[str, Any]) -> None:
         assert on["metrics"] is None
     else:
         for name in METRICS:
-            assert bits(getattr(off["metrics"], name)) == bits(getattr(on["metrics"], name))
+            assert bits(getattr(off["metrics"], name)) == bits(
+                getattr(on["metrics"], name)
+            )
     assert off["executions"] is None
     assert off["cash_snapshots"] is None
 
@@ -59,12 +72,26 @@ def assert_reconciles(
     """Reconcile fills with costs, cash, equity, and period holdings."""
     records = result["executions"]
     cash = result["initial_cash"]
-    assert len(result["cash_snapshots"]) == len(result["returns"]) == len(result["holdings"])
+    assert (
+        len(result["cash_snapshots"])
+        == len(result["returns"])
+        == len(result["holdings"])
+    )
     for sequence, record in enumerate(records):
         assert record.keys() == {
-            "sequence", "period_index", "kind", "symbol", "quantity", "side",
-            "price", "reference_price", "notional", "reference_notional", "cost",
-            "cash_delta", "cash_after",
+            "sequence",
+            "period_index",
+            "kind",
+            "symbol",
+            "quantity",
+            "side",
+            "price",
+            "reference_price",
+            "notional",
+            "reference_notional",
+            "cost",
+            "cash_delta",
+            "cash_after",
         }
         assert record["sequence"] == sequence
         assert 0 <= record["period_index"] < len(prices)
@@ -98,19 +125,32 @@ def assert_reconciles(
         equity = cash + sum(values.values())
         assert result["equity_curve"][period + 1] == equity
         for symbol, weight in result["holdings"][period]:
-            assert weight == pytest.approx(values[symbol] / equity, rel=1e-12, abs=1e-15)
+            assert weight == pytest.approx(
+                values[symbol] / equity, rel=1e-12, abs=1e-15
+            )
     assert cursor == len(records)
 
 
 @pytest.mark.parametrize("step", [SCALE, 1_000])
-@pytest.mark.parametrize("policy_name", ["SignalBarClose", "NextBarOpen", "NextBarTypical"])
+@pytest.mark.parametrize(
+    "policy_name", ["SignalBarClose", "NextBarOpen", "NextBarTypical"]
+)
 @pytest.mark.parametrize("with_cost", [False, True])
-def test_parity_and_reconciliation(step: int, policy_name: str, with_cost: bool) -> None:
+def test_parity_and_reconciliation(
+    step: int, policy_name: str, with_cost: bool
+) -> None:
     """Check recording parity across sizing steps, fill policies, and costs."""
-    weights = [[("AAA", 1.0)], [("AAA", 0.4), ("BBB", 0.5)], [],
-               [("BBB", 1.0)], [("AAA", 0.6), ("BBB", 0.3)]]
+    weights = [
+        [("AAA", 1.0)],
+        [("AAA", 0.4), ("BBB", 0.5)],
+        [],
+        [("BBB", 1.0)],
+        [("AAA", 0.6), ("BBB", 0.3)],
+    ]
     prices = [[("AAA", bar(p)), ("BBB", bar(2 * p))] for p in [333, 350, 310, 320, 340]]
-    cost = nanobook.CostModel(15.0, 50.0, 75) if with_cost else nanobook.CostModel.zero()
+    cost = (
+        nanobook.CostModel(15.0, 50.0, 75) if with_cost else nanobook.CostModel.zero()
+    )
     args = (weights, prices, 10_000, cost, getattr(nanobook.FillPolicy, policy_name))
     off = nanobook.backtest_weights(*args, quantity_step=step)
     on = nanobook.backtest_weights(*args, quantity_step=step, record_executions=True)
@@ -132,10 +172,18 @@ def test_trimmed_buy_records_filled_quantity_and_legacy_positional_calls() -> No
     """Check trimmed fills and compatibility with legacy positional calls."""
     cost = nanobook.CostModel(10.0, 100.0, 75)
     prices = [[("AAA", bar(100))]]
-    args = ([[("AAA", 1.0)]], prices, 1_000, cost,
-            nanobook.FillPolicy.SignalBarClose, 252.0, 0.0, None)
+    args = (
+        [[("AAA", 1.0)]],
+        prices,
+        1_000,
+        cost,
+        nanobook.FillPolicy.SignalBarClose,
+        252.0,
+        0.0,
+        None,
+    )
     off = nanobook.backtest_weights(*args, None)
-    legacy = nanobook.py_backtest_weights(*args, *([None] * 11))
+    legacy = nanobook.py_backtest_weights(*args, *([None] * 11))  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     on = nanobook.backtest_weights(*args, record_executions=True)
     native_on = nanobook.py_backtest_weights(*args, record_executions=True)
     assert_legacy_equal(off, on)
@@ -160,10 +208,17 @@ def test_trimmed_buy_records_filled_quantity_and_legacy_positional_calls() -> No
 def test_stop_exit_and_reentry(stop_key: str) -> None:
     """Check stop-exit recording and subsequent rebalance reentry."""
     prices = [[("AAA", bar(p))] for p in [100, 120, 80, 100]]
-    args = ([[("AAA", 1.0)]] * 4, prices, 10_000,
-            nanobook.CostModel.zero(), nanobook.FillPolicy.SignalBarClose)
+    args = (
+        [[("AAA", 1.0)]] * 4,
+        prices,
+        10_000,
+        nanobook.CostModel.zero(),
+        nanobook.FillPolicy.SignalBarClose,
+    )
     off = nanobook.backtest_weights(*args, stop_cfg={stop_key: 0.1})
-    on = nanobook.backtest_weights(*args, stop_cfg={stop_key: 0.1}, record_executions=True)
+    on = nanobook.backtest_weights(
+        *args, stop_cfg={stop_key: 0.1}, record_executions=True
+    )
     assert_legacy_equal(off, on)
     assert_reconciles(on, prices, args[3])
     stops = [r for r in on["executions"] if r["kind"] == "StopExit"]
@@ -171,15 +226,22 @@ def test_stop_exit_and_reentry(stop_key: str) -> None:
     assert stops[0]["period_index"] == on["stop_events"][0]["period_index"] == 2
     assert stops[0]["symbol"] == on["stop_events"][0]["symbol"]
     assert stops[0]["price"] == on["stop_events"][0]["exit_price"]
-    assert any(r["period_index"] == 3 and r["kind"] == "Rebalance" for r in on["executions"])
+    assert any(
+        r["period_index"] == 3 and r["kind"] == "Rebalance" for r in on["executions"]
+    )
 
 
 def test_reference_prices_and_side_aware_slippage() -> None:
     """Check known buy and sell references before slippage rounding."""
     prices = [[("AAA", bar(333))]] * 2
     cost = nanobook.CostModel(0.0, 50.0, 0)
-    args = ([[("AAA", 0.07)], []], prices, 10_000, cost,
-            nanobook.FillPolicy.SignalBarClose)
+    args = (
+        [[("AAA", 0.07)], []],
+        prices,
+        10_000,
+        cost,
+        nanobook.FillPolicy.SignalBarClose,
+    )
     off = nanobook.backtest_weights(*args)
     on = nanobook.backtest_weights(*args, record_executions=True)
     assert_legacy_equal(off, on)
@@ -206,7 +268,9 @@ def test_reference_notional_clamps_above_i64_maximum() -> None:
     """Check that a large short clamps its reference but keeps its effective notional."""
     prices = [[("AAA", bar(2**62))]]
     args = (
-        [[("AAA", -2.0)]], prices, 2**62,
+        [[("AAA", -2.0)]],
+        prices,
+        2**62,
         nanobook.CostModel(0.0, 5_000.0, 0),
         nanobook.FillPolicy.SignalBarClose,
     )
@@ -227,13 +291,20 @@ def test_reference_notional_clamps_above_i64_maximum() -> None:
 
 
 @pytest.mark.parametrize("hold_day", [False, True])
-def test_stop_reference_is_close_with_or_without_rebalance_fill_bar(hold_day: bool) -> None:
+def test_stop_reference_is_close_with_or_without_rebalance_fill_bar(
+    hold_day: bool,
+) -> None:
     """Check that a zero-slippage stop records the close even on a hold day."""
     stop_bar = nanobook.BarPrices(open=10_000, high=10_000, low=9_000, close=9_000)
     prices = [[("AAA", bar(10_000))], [("AAA", stop_bar)]]
     fills = [[("AAA", bar(10_000))], [] if hold_day else [("AAA", bar(10_000))]]
-    args = ([[("AAA", 1.0)]] * 2, prices, 10_000,
-            nanobook.CostModel.zero(), nanobook.FillPolicy.NextBarOpen)
+    args = (
+        [[("AAA", 1.0)]] * 2,
+        prices,
+        10_000,
+        nanobook.CostModel.zero(),
+        nanobook.FillPolicy.NextBarOpen,
+    )
     kwargs = {"stop_cfg": {"fixed_stop_pct": 0.05}, "fill_schedule": fills}
     off = nanobook.backtest_weights(*args, **kwargs)
     on = nanobook.backtest_weights(*args, **kwargs, record_executions=True)
@@ -254,7 +325,9 @@ def test_stop_reference_is_close_with_or_without_rebalance_fill_bar(hold_day: bo
     assert stop["reference_notional"] - stop["notional"] == 0
 
 
-@pytest.mark.parametrize("weights", [[], [[("AAA", 0.0)]], [[("AAA", 1.0)]], [[("AAA", -0.5)]]])
+@pytest.mark.parametrize(
+    "weights", [[], [[("AAA", 0.0)]], [[("AAA", 1.0)]], [[("AAA", -0.5)]]]
+)
 def test_empty_and_rejected_fills(weights: list[list[tuple[str, float]]]) -> None:
     """Check that empty schedules and rejected fills leave an empty ledger."""
     prices = [[("AAA", bar(10))]] * len(weights)

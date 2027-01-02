@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Compare native ChaCha20 hot path vs audit parity baseline (median wall time).
 
 Hot path: ``monte_carlo_stock_valuation`` (ChaCha20 native PyO3).
@@ -16,6 +15,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 # Prefer nanotrade venv (release extension); fall back to local import path.
@@ -27,18 +27,18 @@ for py in (
         sys.path.insert(0, str(ROOT / "nanobook" / "python"))
         break
 
-import nanobook.scenarios as sc  # noqa: E402
+import nanobook.scenarios as sc
 
-PARAMS = dict(
-    ticker="XYZ",
-    current_price=74.0,
-    version="advanced",
-    n_paths=5000,
-    seed=42,
-    gp_growth_mean=0.16,
-    multiple_mean=22.0,
-    macro_shock_mean=-0.03,
-)
+PARAMS: dict[str, Any] = {
+    "ticker": "XYZ",
+    "current_price": 74.0,
+    "version": "advanced",
+    "n_paths": 5000,
+    "seed": 42,
+    "gp_growth_mean": 0.16,
+    "multiple_mean": 22.0,
+    "macro_shock_mean": -0.03,
+}
 N = 30
 MIN_RATIO = 10.0
 
@@ -70,9 +70,7 @@ def main() -> int:
         import importlib
 
         importlib.reload(sc)
-        bridge_ms = _median_ms(
-            lambda: sc.monte_carlo_stock_valuation_parity(**PARAMS)
-        )
+        bridge_ms = _median_ms(lambda: sc.monte_carlo_stock_valuation_parity(**PARAMS))
     finally:
         if old is None:
             os.environ.pop("MC_NUMPY_BRIDGE", None)
@@ -82,9 +80,7 @@ def main() -> int:
 
         importlib.reload(sc)
     bridge_ratio = bridge_ms / hot_ms if hot_ms > 0 else float("inf")
-    print(
-        f"numpy_bridge_median_ms={bridge_ms:.3f} bridge_ratio={bridge_ratio:.1f}x"
-    )
+    print(f"numpy_bridge_median_ms={bridge_ms:.3f} bridge_ratio={bridge_ratio:.1f}x")
 
     if ratio < MIN_RATIO:
         print(f"WARN: parity/hot ratio {ratio:.1f}x < {MIN_RATIO:.0f}x target")

@@ -12,9 +12,8 @@ import importlib
 import math
 import sys
 
-import pytest
-
 import nanobook
+import pytest
 from nanobook import scenarios
 
 
@@ -196,14 +195,14 @@ class _SeriesLike:
         return _SeriesLike([v for v in self._values if v is not None])
 
     def to_list(self) -> list[float]:
-        return list(self._values)
+        return list(self._values)  # ty: ignore[invalid-explicit-return] - This test helper is only called after null values are removed.
 
 
 def test_annualized_vol_accepts_an_object_with_drop_nulls() -> None:
     """The drop_nulls branch must give the same answer as the plain list."""
     values = [0.01, -0.02, 0.03, 0.005, -0.01]
 
-    from_series = scenarios.compute_annualized_vol(_SeriesLike(values))
+    from_series = scenarios.compute_annualized_vol(_SeriesLike(values))  # ty: ignore[invalid-argument-type] - The test exercises a supported runtime input through a broad inferred type.
     from_list = scenarios.compute_annualized_vol(values)
 
     assert from_series == pytest.approx(from_list)
@@ -214,7 +213,9 @@ def test_annualized_vol_drops_nulls_before_computing() -> None:
     """Nulls are removed, so the answer matches the same data without them."""
     values = [0.01, -0.02, 0.03, 0.005, -0.01]
 
-    with_nulls = scenarios.compute_annualized_vol(_SeriesLike([0.01, None, -0.02, 0.03, None, 0.005, -0.01]))
+    with_nulls = scenarios.compute_annualized_vol(
+        _SeriesLike([0.01, None, -0.02, 0.03, None, 0.005, -0.01])
+    )
 
     assert with_nulls == pytest.approx(scenarios.compute_annualized_vol(values))
 
@@ -256,7 +257,9 @@ def test_module_falls_back_to_pure_python_when_numpy_cannot_be_imported(
         assert reloaded.np is None
         assert reloaded._HAS_NUMPY is False
         # The pure-Python path still answers.
-        assert reloaded._pure_percentile([1.0, 2.0, 3.0, 4.0], 0.5) == pytest.approx(2.5)
+        assert reloaded._pure_percentile([1.0, 2.0, 3.0, 4.0], 0.5) == pytest.approx(
+            2.5
+        )
     finally:
         monkeypatch.undo()
         importlib.reload(scenarios)

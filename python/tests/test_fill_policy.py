@@ -97,7 +97,9 @@ def test_last_bar_skip_diagnostics():
     """Last-bar skip: skipped_rebalances contains N-1, earlier bars unaffected."""
     n = 3
     p = 100_00
-    price_schedule = [[("AAPL", nanobook.BarPrices(open=p, high=p, low=p, close=p))]] * n
+    price_schedule = [
+        [("AAPL", nanobook.BarPrices(open=p, high=p, low=p, close=p))]
+    ] * n
     weight_schedule = [[("AAPL", 1.0)]] * n
     result = nanobook.backtest_weights(
         weight_schedule,
