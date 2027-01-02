@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 try:
-    import talib
+    import talib  # ty: ignore[import-not-found] - talib is an optional dependency for this example or reference check.
 
     HAS_TALIB = True
 except ImportError:

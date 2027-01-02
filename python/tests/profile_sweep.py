@@ -27,7 +27,7 @@ def profile_sweep():
 
     print(f"Starting sweep with {n_params} params...")
     start = time.perf_counter()
-    results = nanobook.sweep_equal_weight(
+    results = nanobook.sweep_equal_weight(  # noqa: F841 - The assignment preserves the existing test setup.
         n_params=n_params,
         price_series=price_series,
         initial_cash=1_000_000_00,

@@ -16,7 +16,7 @@ from typing import Any
 def parse_scenario(yaml_path: Path) -> dict[str, Any]:
     """Parse a YAML scenario file."""
     try:
-        import yaml
+        import yaml  # ty: ignore[import-not-found] - yaml is an optional dependency for this example or reference check.
     except ImportError:
         print("Error: PyYAML is required. Install with: uv add pyyaml")
         sys.exit(1)

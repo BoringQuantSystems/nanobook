@@ -26,7 +26,7 @@ def connected(behaviour):
     )
     requests = []
     try:
-        port = int(server.stdout.readline())
+        port = int(server.stdout.readline())  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
         broker = nanobook.IbkrBroker("127.0.0.1", port, CLIENT_ID)
         broker.connect()
         yield broker, requests
@@ -109,7 +109,7 @@ def test_no_order_goes_out_after_the_gateway_lost_the_servers() -> None:
 
 
 def test_an_order_without_a_quantity_is_not_sent() -> None:
-    with connected("fills") as (broker, requests):
+    with connected("fills") as (broker, requests):  # noqa: SIM117 - Keep the existing context manager nesting in this test.
         with pytest.raises(RuntimeError, match="order error"):
             broker.submit_order("AAPL", "buy", 0, "limit", limit_price_cents=5_050)
     assert all(request[0] != "3" for request in requests)

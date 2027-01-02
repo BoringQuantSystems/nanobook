@@ -183,7 +183,7 @@ def test_trimmed_buy_records_filled_quantity_and_legacy_positional_calls() -> No
         None,
     )
     off = nanobook.backtest_weights(*args, None)
-    legacy = nanobook.py_backtest_weights(*args, *([None] * 11))
+    legacy = nanobook.py_backtest_weights(*args, *([None] * 11))  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     on = nanobook.backtest_weights(*args, record_executions=True)
     native_on = nanobook.py_backtest_weights(*args, record_executions=True)
     assert_legacy_equal(off, on)

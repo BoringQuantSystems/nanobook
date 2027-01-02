@@ -71,7 +71,7 @@ def test_parse_itch_replace_order():
     try:
         events = nanobook.parse_itch(path)
         assert len(events) == 1
-        symbol, event = events[0]
+        symbol, event = events[0]  # noqa: RUF059 - Keep the reference tuple unpacking unchanged.
         assert event.kind == "modify"
         assert "order_id: OrderId(1)" in repr(event)
         assert "new_price: Price(10100)" in repr(event)

@@ -10,8 +10,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
+import matplotlib.dates as mdates  # ty: ignore[import-not-found] - matplotlib.dates is an optional dependency for this example or reference check.
+import matplotlib.pyplot as plt  # ty: ignore[import-not-found] - matplotlib.pyplot is an optional dependency for this example or reference check.
 
 
 def load_results(results_file: Path) -> dict[str, Any]:

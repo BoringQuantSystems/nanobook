@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import talib
+import talib  # ty: ignore[import-not-found] - talib is an optional dependency for this example or reference check.
 
 PARITY_DIR = Path(__file__).parent
 REGISTRY_PATH = PARITY_DIR / "indicator_registry.json"

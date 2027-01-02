@@ -31,9 +31,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import quantstats as qs
-import scipy.stats as sps
-import talib
+import quantstats as qs  # ty: ignore[import-not-found] - quantstats is an optional dependency for this example or reference check.
+import scipy.stats as sps  # ty: ignore[import-not-found] - scipy.stats is an optional dependency for this example or reference check.
+import talib  # ty: ignore[import-not-found] - talib is an optional dependency for this example or reference check.
 
 SEED = 42
 N = 500
@@ -174,7 +174,7 @@ def main() -> int:
     tail_n = int(np.ceil(N * alpha))
     empirical_cvar_95 = float(sorted_returns[:tail_n].mean())
 
-    import scipy
+    import scipy  # ty: ignore[import-not-found] - scipy is an optional dependency for this example or reference check.
 
     versions = {
         "numpy": np.__version__,

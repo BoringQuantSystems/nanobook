@@ -8,7 +8,7 @@ Dev dependencies: scikit-learn
 import pytest
 
 try:
-    from sklearn.model_selection import TimeSeriesSplit
+    from sklearn.model_selection import TimeSeriesSplit  # ty: ignore[import-not-found] - sklearn.model_selection is an optional dependency for this example or reference check.
 
     HAS_SKLEARN = True
 except ImportError:

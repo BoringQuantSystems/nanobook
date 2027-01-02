@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-_PARAMS = dict(
+_PARAMS = dict(  # noqa: C408 - Keep the test parameter dictionary unchanged.
     ticker="XYZ",
     current_price=74.0,
     version="advanced",
@@ -30,15 +30,15 @@ _STAT_PARAMS = {**_PARAMS, "seed": 0}
 
 
 def test_native_hot_path_bitwise_reproducible():
-    a = sc.monte_carlo_stock_valuation(**_PARAMS)
-    b = sc.monte_carlo_stock_valuation(**_PARAMS)
+    a = sc.monte_carlo_stock_valuation(**_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+    b = sc.monte_carlo_stock_valuation(**_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     assert np.array_equal(np.asarray(a.terminal_prices), np.asarray(b.terminal_prices))
     assert a.median_price == b.median_price
 
 
 def test_hot_vs_parity_summary_scalars():
-    hot = sc.monte_carlo_stock_valuation(**_STAT_PARAMS)
-    parity = sc.monte_carlo_stock_valuation_parity(**_STAT_PARAMS)
+    hot = sc.monte_carlo_stock_valuation(**_STAT_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+    parity = sc.monte_carlo_stock_valuation_parity(**_STAT_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     assert math.isclose(hot.median_price, parity.median_price, rel_tol=0.005)
     assert math.isclose(hot.p10_price, parity.p10_price, rel_tol=0.01)
     assert math.isclose(hot.p90_price, parity.p90_price, rel_tol=0.01)
@@ -52,9 +52,9 @@ def _ks_d(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def test_hot_vs_parity_terminal_distribution():
-    hot = np.asarray(sc.monte_carlo_stock_valuation(**_STAT_PARAMS).terminal_prices)
+    hot = np.asarray(sc.monte_carlo_stock_valuation(**_STAT_PARAMS).terminal_prices)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     parity = np.asarray(
-        sc.monte_carlo_stock_valuation_parity(**_STAT_PARAMS).terminal_prices
+        sc.monte_carlo_stock_valuation_parity(**_STAT_PARAMS).terminal_prices  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     )
     bins = np.linspace(min(hot.min(), parity.min()), max(hot.max(), parity.max()), 21)
     h_hot, _ = np.histogram(hot, bins=bins, density=True)
@@ -80,8 +80,8 @@ def test_mc_audit_mode_forces_parity():
         import importlib
 
         importlib.reload(sc)
-        audit = sc.monte_carlo_stock_valuation(**_PARAMS)
-        parity = sc.monte_carlo_stock_valuation_parity(**_PARAMS)
+        audit = sc.monte_carlo_stock_valuation(**_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+        parity = sc.monte_carlo_stock_valuation_parity(**_PARAMS)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
         assert np.array_equal(
             np.asarray(audit.terminal_prices), np.asarray(parity.terminal_prices)
         )

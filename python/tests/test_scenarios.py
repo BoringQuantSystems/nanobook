@@ -83,11 +83,11 @@ def test_parity_with_reference_impl():
     # Reference is the numpy version in nanotrade/calc (same monorepo)
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "nanotrade"))
-        from calc import scenarios as ref_scenarios
-    except Exception:
+        from calc import scenarios as ref_scenarios  # ty: ignore[import-not-found] - The reference calc module is added to sys.path during this test.
+    except Exception:  # noqa: BLE001 - This test accepts failures from several native exception types.
         pytest.skip("reference nanotrade/calc/scenarios not importable in this env")
 
-    params = dict(
+    params = dict(  # noqa: C408 - Keep the test parameter dictionary unchanged.
         ticker="XYZ",
         current_price=74.0,
         version="advanced",
@@ -98,7 +98,7 @@ def test_parity_with_reference_impl():
         macro_shock_mean=-0.03,
     )
     ref_res = ref_scenarios.monte_carlo_stock_valuation(**params)
-    our_res = nanobook.monte_carlo_stock_valuation(**params)
+    our_res = nanobook.monte_carlo_stock_valuation(**params)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
 
     # When numpy accel is used, results should match closely
     assert abs(our_res.median_price - ref_res.median_price) < 0.5
@@ -124,7 +124,7 @@ def test_to_price_paths_usable_with_nanobook():
     # Can be turned into cents schedule for nanobook (smoke)
     # Just check it doesn't crash if we try a tiny backtest
     # (full integration tested in e2e elsewhere)
-    cents0 = int(round(paths[0][-1] * 100))
+    cents0 = int(round(paths[0][-1] * 100))  # noqa: RUF046 - Keep the explicit integer conversion in this test.
     assert cents0 > 0
 
 
@@ -133,7 +133,7 @@ def test_calibrate_and_summary():
         "Z", current_price=80.0, hist_vol=0.4
     )
     assert "annual_vol" in drivers
-    res = nanobook.monte_carlo_stock_valuation("Z", 80.0, **drivers, n_paths=50, seed=1)
+    res = nanobook.monte_carlo_stock_valuation("Z", 80.0, **drivers, n_paths=50, seed=1)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     d = res.to_summary_dict()
     assert "implied_median_annual_return" in d
     assert "p10" in d
@@ -207,7 +207,7 @@ def test_e2e_scenario_paths_into_backtest_weights():
     price_schedule = []
     for path in paths[:1]:
         for price in path:
-            cents = int(round(price * 100))
+            cents = int(round(price * 100))  # noqa: RUF046 - Keep the explicit integer conversion in this test.
             price_schedule.append(
                 [("XYZ", nanobook.BarPrices(cents, cents, cents, cents))]
             )

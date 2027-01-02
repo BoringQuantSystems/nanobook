@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import vectorbt as vbt
+import vectorbt as vbt  # ty: ignore[import-not-found] - vectorbt is an optional dependency for this example or reference check.
 from strategy import (
     compute_momentum_signal,
     get_target_weights,

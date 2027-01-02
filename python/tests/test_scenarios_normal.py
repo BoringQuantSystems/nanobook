@@ -91,14 +91,14 @@ def test_normal_box_muller_fallback_reproducible():
 
 
 def test_monte_carlo_pure_path_reproducible():
-    base = dict(
+    base = dict(  # noqa: C408 - Keep the test parameter dictionary unchanged.
         ticker="TEST",
         current_price=100.0,
         n_paths=25,
         version="advanced",
     )
-    r1 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))
-    r2 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))
+    r1 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+    r2 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     assert np.array_equal(
         np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
     )
@@ -106,15 +106,15 @@ def test_monte_carlo_pure_path_reproducible():
 
 
 def test_monte_carlo_numpy_path_reproducible():
-    kwargs = dict(
+    kwargs = dict(  # noqa: C408 - Keep the test parameter dictionary unchanged.
         ticker="TEST",
         current_price=100.0,
         n_paths=25,
         seed=42,
         version="simple",
     )
-    r1 = monte_carlo_stock_valuation(**kwargs)
-    r2 = monte_carlo_stock_valuation(**kwargs)
+    r1 = monte_carlo_stock_valuation(**kwargs)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+    r2 = monte_carlo_stock_valuation(**kwargs)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     assert np.array_equal(
         np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
     )

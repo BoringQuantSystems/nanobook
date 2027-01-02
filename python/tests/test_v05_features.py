@@ -10,15 +10,15 @@ def test_order_class():
     res = ex.submit_limit("buy", 10050, 100, "gtc")
     order = ex.get_order(res.order_id)
 
-    assert order.id == res.order_id
-    assert order.side == "buy"
-    assert order.price == 10050
-    assert order.original_quantity == 100
-    assert order.remaining_quantity == 100
-    assert order.filled_quantity == 0
-    assert order.status == "new"
-    assert order.time_in_force == "gtc"
-    assert isinstance(order.timestamp, int)
+    assert order.id == res.order_id  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.side == "buy"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.price == 10050  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.original_quantity == 100  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.remaining_quantity == 100  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.filled_quantity == 0  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.status == "new"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.time_in_force == "gtc"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert isinstance(order.timestamp, int)  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
     assert "Order" in repr(order)
 
 
@@ -27,9 +27,9 @@ def test_order_partial_fill():
     ex.submit_limit("sell", 10000, 40)
     res = ex.submit_limit("buy", 10000, 100)
     order = ex.get_order(res.order_id)
-    assert order.status == "partiallyfilled"
-    assert order.filled_quantity == 40
-    assert order.remaining_quantity == 60
+    assert order.status == "partiallyfilled"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.filled_quantity == 40  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert order.remaining_quantity == 60  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
 
 def test_book_snapshot_analytics():
@@ -40,7 +40,7 @@ def test_book_snapshot_analytics():
     snap = ex.full_book()
     assert snap.mid_price() == 10100.0
     assert snap.spread() == 200
-    assert abs(snap.imbalance() - 0.5) < 1e-6  # (300-100)/(300+100) = 0.5
+    assert abs(snap.imbalance() - 0.5) < 1e-6  # (300-100)/(300+100) = 0.5  # ty: ignore[unsupported-operator] - The test setup supplies the optional value used in this assertion.
     assert snap.weighted_mid() == 10150.0  # (100*10000 + 300*10200)/400 = 10150
     assert "BookSnapshot" in repr(snap)
 
@@ -112,10 +112,10 @@ def test_stop_order_query():
     res = ex.submit_stop_market("buy", 10500, 100)
     stop = ex.get_stop_order(res.order_id)
 
-    assert stop["id"] == res.order_id
-    assert stop["side"] == "buy"
-    assert stop["stop_price"] == 10500
-    assert stop["status"] == "pending"
+    assert stop["id"] == res.order_id  # ty: ignore[not-subscriptable] - The preceding order submission creates this stop record.
+    assert stop["side"] == "buy"  # ty: ignore[not-subscriptable] - The preceding order submission creates this stop record.
+    assert stop["stop_price"] == 10500  # ty: ignore[not-subscriptable] - The preceding order submission creates this stop record.
+    assert stop["status"] == "pending"  # ty: ignore[not-subscriptable] - The preceding order submission creates this stop record.
 
 
 def test_stop_order_not_found():
@@ -128,10 +128,10 @@ def test_portfolio_positions():
     portfolio.rebalance_simple([("AAPL", 1.0)], [("AAPL", 100_00)])
 
     pos = portfolio.position("AAPL")
-    assert pos.symbol == "AAPL"
-    assert pos.quantity == 10000
-    assert pos.avg_entry_price == 100_00
-    assert pos.total_cost == 1_000_000_00
+    assert pos.symbol == "AAPL"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.quantity == 10000  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.avg_entry_price == 100_00  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.total_cost == 1_000_000_00  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
     assert "Position" in repr(pos)
 
     positions = portfolio.positions()
@@ -144,13 +144,13 @@ def test_position_pnl():
     portfolio.rebalance_simple([("AAPL", 1.0)], [("AAPL", 100_00)])
     pos = portfolio.position("AAPL")
 
-    assert pos.unrealized_pnl(110_00) == 100_000_00  # (110-100) * 10000
+    assert pos.unrealized_pnl(110_00) == 100_000_00  # (110-100) * 10000  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
     # Sell half at 110
     portfolio.rebalance_simple([("AAPL", 0.5)], [("AAPL", 110_00)])
     pos = portfolio.position("AAPL")
-    assert pos.realized_pnl == 50_000_00  # profit on 5000 shares
-    assert pos.quantity == 5000
+    assert pos.realized_pnl == 50_000_00  # profit on 5000 shares  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.quantity == 5000  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
 
 def test_position_shorting():
@@ -158,9 +158,9 @@ def test_position_shorting():
     # Target negative weight = short
     portfolio.rebalance_simple([("AAPL", -0.5)], [("AAPL", 100_00)])
     pos = portfolio.position("AAPL")
-    assert pos.quantity < 0
-    assert pos.unrealized_pnl(90_00) > 0  # profit when price drops
-    assert pos.unrealized_pnl(110_00) < 0
+    assert pos.quantity < 0  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.unrealized_pnl(90_00) > 0  # profit when price drops  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
+    assert pos.unrealized_pnl(110_00) < 0  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
 
 def test_portfolio_snapshot():
@@ -225,7 +225,7 @@ def test_run_backtest_callback():
     )
 
     assert len(res.portfolio.returns()) == 3
-    assert res.metrics.total_return > 0
+    assert res.metrics.total_return > 0  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
     assert "BacktestResult" in repr(res)
 
 
@@ -263,7 +263,7 @@ def test_portfolio_rebalance_lob():
     # This should buy from the LOB
     portfolio.rebalance_lob([("AAPL", 1.0)], multi)
 
-    assert portfolio.position("AAPL").quantity > 0
+    assert portfolio.position("AAPL").quantity > 0  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
     assert multi.get_or_create("AAPL").best_ask() is None  # Swept the book
 
 
@@ -294,7 +294,7 @@ def test_portfolio_save_load_json_persistence():
         p.save_json(path)
         p2 = nanobook.Portfolio.load_json(path)
         assert p2.cash == p.cash
-        assert p2.position("AAPL").quantity == p.position("AAPL").quantity
+        assert p2.position("AAPL").quantity == p.position("AAPL").quantity  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
     finally:
         if os.path.exists(path):
             os.remove(path)
@@ -303,7 +303,7 @@ def test_portfolio_save_load_json_persistence():
 def test_metrics_serialization():
     m = nanobook.py_compute_metrics([0.01, 0.02, -0.01], 252, 0.0)
     # Metrics doesn't have explicit serialization in WP1, but let's check it's accessible
-    assert m.sharpe is not None
+    assert m.sharpe is not None  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
 
 def test_multiexchange_len_symbols():
@@ -356,7 +356,7 @@ def test_order_status_terminal():
     ex.submit_limit("buy", 10000, 100)
     ex.cancel(1)
     order = ex.get_order(1)
-    assert order.status == "cancelled"
+    assert order.status == "cancelled"  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.
 
 
 def test_portfolio_total_equity_multiple_stocks():

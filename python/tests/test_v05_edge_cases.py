@@ -31,21 +31,21 @@ def test_multi_exchange_get_or_create_idempotency():
 
 def test_exchange_modify_terminal_order():
     ex = nanobook.Exchange()
-    res = ex.submit_limit("buy", 10000, 100)
+    res = ex.submit_limit("buy", 10000, 100)  # noqa: F841 - The assignment preserves the existing test setup.
     ex.cancel(1)
     # Trying to modify a cancelled order
     res2 = ex.modify(1, 10100, 200)
     assert not res2.success
-    assert "OrderNotActive" in res2.error
+    assert "OrderNotActive" in res2.error  # ty: ignore[unsupported-operator] - The test setup supplies the optional value used in this assertion.
 
 
 def test_exchange_cancel_terminal_order():
     ex = nanobook.Exchange()
-    res = ex.submit_limit("buy", 10000, 100)
+    res = ex.submit_limit("buy", 10000, 100)  # noqa: F841 - The assignment preserves the existing test setup.
     ex.cancel(1)
     res2 = ex.cancel(1)
     assert not res2.success
-    assert "OrderNotActive" in res2.error
+    assert "OrderNotActive" in res2.error  # ty: ignore[unsupported-operator] - The test setup supplies the optional value used in this assertion.
 
 
 def test_portfolio_positions_iter():
@@ -106,4 +106,4 @@ def test_order_timestamp_is_increasing():
     ex = nanobook.Exchange()
     o1 = ex.get_order(ex.submit_limit("buy", 10000, 100).order_id)
     o2 = ex.get_order(ex.submit_limit("buy", 10000, 100).order_id)
-    assert o2.timestamp >= o1.timestamp
+    assert o2.timestamp >= o1.timestamp  # ty: ignore[missing-union-attribute] - The test setup supplies this optional value.

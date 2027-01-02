@@ -34,7 +34,7 @@ def test_readme_examples_run_as_printed() -> None:
     namespace: dict[str, Any] = {}
     for index, block in enumerate(blocks, 1):
         try:
-            exec(compile(block, f"README.md python block {index}", "exec"), namespace)
+            exec(compile(block, f"README.md python block {index}", "exec"), namespace)  # noqa: S102 - This test intentionally executes README examples.
         except Exception as exc:
             raise AssertionError(
                 f"README example block {index} failed with {type(exc).__name__}: {exc}\n"

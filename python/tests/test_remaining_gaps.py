@@ -195,14 +195,14 @@ class _SeriesLike:
         return _SeriesLike([v for v in self._values if v is not None])
 
     def to_list(self) -> list[float]:
-        return list(self._values)
+        return list(self._values)  # ty: ignore[invalid-explicit-return] - This test helper is only called after null values are removed.
 
 
 def test_annualized_vol_accepts_an_object_with_drop_nulls() -> None:
     """The drop_nulls branch must give the same answer as the plain list."""
     values = [0.01, -0.02, 0.03, 0.005, -0.01]
 
-    from_series = scenarios.compute_annualized_vol(_SeriesLike(values))
+    from_series = scenarios.compute_annualized_vol(_SeriesLike(values))  # ty: ignore[invalid-argument-type] - The test exercises a supported runtime input through a broad inferred type.
     from_list = scenarios.compute_annualized_vol(values)
 
     assert from_series == pytest.approx(from_list)

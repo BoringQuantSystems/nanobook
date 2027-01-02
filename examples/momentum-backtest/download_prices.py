@@ -24,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-import yfinance as yf
+import yfinance as yf  # ty: ignore[import-not-found] - yfinance is an optional dependency for this example or reference check.
 
 # Current S&P 100 tickers (as of 2025-01)
 # Note: BRK.B changed to BRK-B for yfinance compatibility

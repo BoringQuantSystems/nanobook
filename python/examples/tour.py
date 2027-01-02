@@ -362,11 +362,11 @@ def scene5() -> None:
 
 
 def save_figure(s1: dict) -> None:
-    import matplotlib
+    import matplotlib  # ty: ignore[import-not-found] - matplotlib is an optional dependency for this example or reference check.
 
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    import matplotlib.ticker
+    import matplotlib.pyplot as plt  # ty: ignore[import-not-found] - matplotlib.pyplot is an optional dependency for this example or reference check.
+    import matplotlib.ticker  # ty: ignore[import-not-found] - matplotlib.ticker is an optional dependency for this example or reference check.
 
     path = Path(__file__).resolve().parents[2] / "assets" / "tour-equity.png"
     gross = [c / 100 for c in s1["gross"]["equity_curve"]]

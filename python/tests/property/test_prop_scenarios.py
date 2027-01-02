@@ -63,15 +63,15 @@ def test_median_between_p10_and_p90(current_price, n_paths, seed):
 @given(seed=st.integers(min_value=0, max_value=9999))
 @settings(max_examples=50)
 def test_same_seed_same_output(seed):
-    kwargs = dict(
+    kwargs = dict(  # noqa: C408 - Keep the test parameter dictionary unchanged.
         ticker="R",
         current_price=88.0,
         n_paths=40,
         version="advanced",
         seed=seed,
     )
-    r1 = nanobook.monte_carlo_stock_valuation(**kwargs)
-    r2 = nanobook.monte_carlo_stock_valuation(**kwargs)
+    r1 = nanobook.monte_carlo_stock_valuation(**kwargs)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
+    r2 = nanobook.monte_carlo_stock_valuation(**kwargs)  # ty: ignore[invalid-argument-type] - Heterogeneous test arguments lose their per-key types through unpacking.
     assert np.array_equal(
         np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
     )
