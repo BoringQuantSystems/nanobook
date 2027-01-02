@@ -7,7 +7,6 @@ from typing import Any
 import nanobook
 import pytest
 
-
 SCALE = 1_000_000
 METRICS = (
     "total_return",

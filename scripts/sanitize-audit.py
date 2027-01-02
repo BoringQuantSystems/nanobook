@@ -14,7 +14,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-
 # Placeholder values for scrubbed PII
 ACCOUNT_PLACEHOLDER = "ACCOUNT_REDACTED"
 IBKR_ID_PLACEHOLDER = 999999
@@ -65,9 +64,7 @@ def has_pii(obj: dict[str, Any], pii_fields: set[str]) -> bool:
 
     for key, value in obj.items():
         if key in pii_fields:
-            if isinstance(value, str) and value != ACCOUNT_PLACEHOLDER:
-                return True
-            elif isinstance(value, int) and value != IBKR_ID_PLACEHOLDER:
+            if isinstance(value, str) and value != ACCOUNT_PLACEHOLDER or isinstance(value, int) and value != IBKR_ID_PLACEHOLDER:
                 return True
         elif isinstance(value, dict):
             if has_pii(value, pii_fields):

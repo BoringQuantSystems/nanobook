@@ -7,14 +7,13 @@ that exercises the MockTws with the specified failure sequences.
 """
 
 import argparse
-import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any
 
 
-def parse_scenario(yaml_path: Path) -> Dict[str, Any]:
+def parse_scenario(yaml_path: Path) -> dict[str, Any]:
     """Parse a YAML scenario file."""
     try:
         import yaml
@@ -26,7 +25,7 @@ def parse_scenario(yaml_path: Path) -> Dict[str, Any]:
         return yaml.safe_load(f)
 
 
-def generate_rust_test(scenario: Dict[str, Any]) -> str:
+def generate_rust_test(scenario: dict[str, Any]) -> str:
     """Generate Rust test code from a scenario definition."""
     name = scenario.get("name", "unnamed_scenario")
     steps = scenario.get("steps", [])
@@ -146,7 +145,7 @@ def run_scenario(yaml_path: Path) -> bool:
     return result.returncode == 0
 
 
-def list_scenarios(scenarios_dir: Path) -> List[Path]:
+def list_scenarios(scenarios_dir: Path) -> list[Path]:
     """List all scenario YAML files in the directory."""
     return list(scenarios_dir.glob("*.yaml")) + list(scenarios_dir.glob("*.yml"))
 

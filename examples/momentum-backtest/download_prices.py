@@ -19,14 +19,12 @@ For production use, use a historical constituent database (e.g., CRSP, Compustat
 import argparse
 import hashlib
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
-
 
 # Current S&P 100 tickers (as of 2025-01)
 # Note: BRK.B changed to BRK-B for yfinance compatibility

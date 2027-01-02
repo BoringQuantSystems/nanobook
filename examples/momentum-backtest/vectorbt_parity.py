@@ -25,11 +25,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import vectorbt as vbt
-
 from strategy import (
-    load_data,
     compute_momentum_signal,
     get_target_weights,
+    load_data,
     run_backtest,
 )
 

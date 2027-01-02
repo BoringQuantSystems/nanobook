@@ -1,8 +1,9 @@
-import nanobook
-import pytest
+import os
 import struct
 import tempfile
-import os
+
+import nanobook
+import pytest
 
 
 def test_parse_itch_add_order():

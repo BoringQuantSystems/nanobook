@@ -4,7 +4,7 @@ The Rust extension keeps legacy ``py_*`` names for compatibility.
 These aliases provide clean v0.9 names for new callers.
 """
 
-from .nanobook import *  # noqa: F401,F403
+from .nanobook import *
 
 FillPolicy.SignalBarClose = FillPolicy.signal_bar_close()
 FillPolicy.NextBarOpen = FillPolicy.next_bar_open()
@@ -155,13 +155,13 @@ def optimize_hrp(returns_matrix, symbols):
 try:
     from .scenarios import (
         MonteCarloResult,
-        monte_carlo_stock_valuation,
-        monte_carlo_stock_valuation_parity,
+        ValuationParams,
         calibrate_from_fundamentals,
         compute_annualized_vol,
-        terminal_prices_to_log_return_paths,
+        monte_carlo_stock_valuation,
+        monte_carlo_stock_valuation_parity,
         summarize_distribution,
-        ValuationParams,
+        terminal_prices_to_log_return_paths,
     )
 except Exception:  # pragma: no cover
     MonteCarloResult = None  # type: ignore

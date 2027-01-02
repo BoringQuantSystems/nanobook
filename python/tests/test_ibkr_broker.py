@@ -11,9 +11,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-import pytest
-
 import nanobook
+import pytest
 
 GATEWAY = Path(__file__).with_name("simulated_gateway.py")
 CLIENT_ID = 7

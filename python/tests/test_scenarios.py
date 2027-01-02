@@ -10,15 +10,13 @@ Focus on:
 from __future__ import annotations
 
 import math
-import random
 import subprocess
 import sys
 from pathlib import Path
 
+import nanobook
 import numpy as np
 import pytest
-
-import nanobook
 
 
 def _terminal_prices_equal(a, b) -> bool:

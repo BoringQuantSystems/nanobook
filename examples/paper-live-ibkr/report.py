@@ -33,7 +33,7 @@ def event_day(event: dict[str, Any]) -> str:
     return ts.date().isoformat() if ts else "unknown"
 
 
-def money(cents: int | float | None) -> float | None:
+def money(cents: float | None) -> float | None:
     if cents is None:
         return None
     return float(cents) / CENTS

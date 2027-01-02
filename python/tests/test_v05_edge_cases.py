@@ -1,5 +1,4 @@
 import nanobook
-import pytest
 
 
 def test_exchange_replay_no_events():

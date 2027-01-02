@@ -1,6 +1,7 @@
-import nanobook
-import time
 import random
+import time
+
+import nanobook
 
 
 def generate_price_series(n_bars, n_stocks):

@@ -4,17 +4,18 @@ Generate HTML report for momentum backtest results.
 """
 
 import argparse
-import json
-from pathlib import Path
-from typing import Any, Dict
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-from datetime import datetime
 import base64
+import json
+from datetime import datetime
 from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 
 
-def load_results(results_file: Path) -> Dict[str, Any]:
+def load_results(results_file: Path) -> dict[str, Any]:
     """Load backtest results from JSON file."""
     with open(results_file, "r") as f:
         return json.load(f)
@@ -97,7 +98,7 @@ def plot_drawdown(equity_curve: list, dates: list) -> str:
     return image_base64
 
 
-def generate_html_report(results: Dict[str, Any], output_file: Path):
+def generate_html_report(results: dict[str, Any], output_file: Path):
     """Generate HTML report from backtest results."""
 
     # Extract data

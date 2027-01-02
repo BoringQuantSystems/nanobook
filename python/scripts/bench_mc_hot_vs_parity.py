@@ -27,7 +27,7 @@ for py in (
         sys.path.insert(0, str(ROOT / "nanobook" / "python"))
         break
 
-import nanobook.scenarios as sc  # noqa: E402
+import nanobook.scenarios as sc
 
 PARAMS = dict(
     ticker="XYZ",

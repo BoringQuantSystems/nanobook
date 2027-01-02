@@ -6,9 +6,8 @@ import json
 import math
 from pathlib import Path
 
-import pytest
-
 import nanobook
+import pytest
 
 _FIXTURE = Path(__file__).with_name("scenarios_parity.json")
 

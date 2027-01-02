@@ -12,9 +12,8 @@ import importlib
 import math
 import sys
 
-import pytest
-
 import nanobook
+import pytest
 from nanobook import scenarios
 
 

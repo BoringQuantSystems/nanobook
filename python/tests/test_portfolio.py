@@ -1,8 +1,9 @@
 """Tests for the Portfolio Python bindings."""
 
-import nanobook
-import tempfile
 import os
+import tempfile
+
+import nanobook
 
 
 def test_cost_model_zero():

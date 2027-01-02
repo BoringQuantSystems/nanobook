@@ -25,7 +25,7 @@ from pathlib import Path
 
 _T0 = time.perf_counter()  # the printed run time includes the nanobook import
 
-import nanobook as nb  # noqa: E402
+import nanobook as nb
 
 Bars = list[list[nb.BarPrices]]  # bars[day][symbol]
 

@@ -11,7 +11,6 @@ from typing import Any
 
 import nanobook
 
-
 ROOT = Path(__file__).resolve().parent
 
 

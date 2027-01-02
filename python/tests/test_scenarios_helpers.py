@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import math
 
-import pytest
-
 import nanobook
+import pytest
 
 
 def test_summarize_distribution_keys_and_prob():

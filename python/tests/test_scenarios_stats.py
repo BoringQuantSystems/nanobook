@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from nanobook.scenarios import _pure_median, _pure_percentile
 
 np = pytest.importorskip("numpy")

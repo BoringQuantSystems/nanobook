@@ -36,6 +36,8 @@ except ImportError:
 try:
     from nanobook.nanobook import (
         monte_carlo_stock_valuation_native as _rust_monte_carlo_native,
+    )
+    from nanobook.nanobook import (
         monte_carlo_stock_valuation_parity as _rust_monte_carlo_parity,
     )
 
@@ -189,7 +191,7 @@ def _make_pure_rng(seed: int | random.Random | None) -> random.Random:
 
 
 def _get_rng(seed: int | random.Random | np.random.Generator | None) -> Any:
-    """Best RNG (np.Generator if avail+seed int, else random.Random)."""  # noqa: E501
+    """Best RNG (np.Generator if avail+seed int, else random.Random)."""
     if _HAS_NUMPY and np is not None:
         if isinstance(seed, np.random.Generator):
             return seed
@@ -219,7 +221,7 @@ def _pure_median(xs: list[float]) -> float:
 
 
 def _pure_percentile(xs: list[float], q: float) -> float:
-    """Percentile (nearest-rank + linear interp to match np for parity)."""  # noqa: E501
+    """Percentile (nearest-rank + linear interp to match np for parity)."""
     if not xs:
         return 0.0
     s = sorted(xs)

@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "nanobook" / "python"))
 
-import nanobook.scenarios as ref  # noqa: E402
+import nanobook.scenarios as ref
 
 # Frozen reference uses pure-Python numpy draws (not Rust hot path).
 ref._HAS_RUST_SCENARIOS = False

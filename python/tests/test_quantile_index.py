@@ -16,7 +16,6 @@ off by one element is a wrong figure that still looks entirely plausible.
 from __future__ import annotations
 
 import pytest
-
 from nanobook.scenarios import MonteCarloResult
 
 

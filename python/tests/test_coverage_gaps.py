@@ -9,9 +9,8 @@ from __future__ import annotations
 import math
 import random
 
-import pytest
-
 import nanobook
+import pytest
 from nanobook.scenarios import (
     MonteCarloResult,
     ValuationParams,

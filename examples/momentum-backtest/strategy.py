@@ -20,11 +20,8 @@ Output:
 import argparse
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
-from typing import List, Tuple
 
-import numpy as np
 import pandas as pd
 
 try:
@@ -127,7 +124,7 @@ def get_target_weights(
     date: pd.Timestamp,
     top_decile: float = 0.1,
     bottom_decile: float = 0.1,
-) -> List[Tuple[str, float]]:
+) -> list[tuple[str, float]]:
     """
     Generate target weights for a given rebalance date.
 
@@ -293,7 +290,7 @@ def print_results(results: dict):
 
     if results["metrics"]:
         m = results["metrics"]
-        print(f"\nMetrics:")
+        print("\nMetrics:")
         print(f"  Sharpe ratio: {m.sharpe:.2f}")
         print(f"  Sortino ratio: {m.sortino:.2f}")
         print(f"  Max drawdown: {m.max_drawdown:.2%}")

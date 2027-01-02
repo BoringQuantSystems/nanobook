@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import math
 
+import nanobook.scenarios as sc
 import numpy as np
 import pytest
-
-import nanobook.scenarios as sc
-
 
 pytestmark = pytest.mark.skipif(
     not getattr(sc, "_HAS_RUST_SCENARIOS", False),

@@ -5,8 +5,6 @@ from __future__ import annotations
 import random
 
 import numpy as np
-import pytest
-
 from nanobook.scenarios import (
     _make_pure_rng,
     _normal,
