@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 VectorBT parity check for cross-sectional momentum strategy.
 Goal: compare nanobook and vectorbt equity curves with an explicit cost model.
@@ -123,10 +122,6 @@ def main():
     )
 
     # Extract equity curves
-    nb_equity = nb_results["equity_curve"]
-    # The nanobook equity curve is only sampled on rebalance dates (and end).
-    nb_dates = [s["date"] for s in nb_results["snapshots"]]
-
     vbt_equity_series = vbt_portfolio.value()
     if isinstance(vbt_equity_series, pd.DataFrame):
         # Defensive: some vectorbt configurations may return a 2D value series.

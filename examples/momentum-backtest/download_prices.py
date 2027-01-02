@@ -164,7 +164,9 @@ def save_checksums(checksums: dict) -> None:
         json.dump(checksums, f, indent=2, sort_keys=True)
 
 
-def download_ticker_data(ticker: str, start_date: str, end_date: str) -> pd.DataFrame:
+def download_ticker_data(
+    ticker: str, start_date: str, end_date: str
+) -> pd.DataFrame | None:
     """Download OHLCV data for a single ticker."""
     try:
         # yfinance returns data with tz-aware index
@@ -183,7 +185,7 @@ def download_ticker_data(ticker: str, start_date: str, end_date: str) -> pd.Data
         df = df[["Date", "Open", "High", "Low", "Close", "Volume"]]
         df["Ticker"] = ticker
         return df
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Data providers can raise varied errors; continue with the remaining tickers.
         print(f"Error downloading {ticker}: {e}")
         return None
 

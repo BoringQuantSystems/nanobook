@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Generate HTML report for momentum backtest results.
 """
@@ -23,7 +22,7 @@ def load_results(results_file: Path) -> dict[str, Any]:
 
 def plot_equity_curve(equity_curve: list, dates: list) -> str:
     """Generate equity curve plot and return as base64-encoded image."""
-    fig, ax = plt.subplots(figsize=(12, 6))
+    _, ax = plt.subplots(figsize=(12, 6))
 
     # Convert dates to datetime objects if they're strings
     if dates and isinstance(dates[0], str):
@@ -68,7 +67,7 @@ def plot_drawdown(equity_curve: list, dates: list) -> str:
         for i in range(len(equity_array))
     ]
 
-    fig, ax = plt.subplots(figsize=(12, 4))
+    _, ax = plt.subplots(figsize=(12, 4))
 
     if dates and isinstance(dates[0], str):
         dates = [datetime.fromisoformat(d) for d in dates]

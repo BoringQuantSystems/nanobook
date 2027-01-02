@@ -116,7 +116,7 @@ def run_scenario(yaml_path: Path) -> bool:
             f.write(test_code)
         print(f"Generated test file: {test_file}")
         print(f"Test file exists: {test_file.exists()}")
-    except Exception as e:
+    except OSError as e:
         print(f"Error writing test file: {e}", file=sys.stderr)
         return False
 
@@ -130,6 +130,7 @@ def run_scenario(yaml_path: Path) -> bool:
 
     result = subprocess.run(
         ["cargo", "test", "-p", "nanobook-broker", test_fn_name],
+        check=False,
         cwd=workspace_root,
         capture_output=True,
         text=True,

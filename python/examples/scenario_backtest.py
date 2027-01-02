@@ -12,6 +12,8 @@ from nanobook.scenarios import _HAS_RUST_SCENARIOS
 
 def main():
     # 1. Run scenario forecast (Rust when available, else pure-Python)
+    if nanobook.monte_carlo_stock_valuation is None:
+        raise RuntimeError("scenario valuation is unavailable")
     res = nanobook.monte_carlo_stock_valuation(
         "XYZ",
         current_price=74.0,
@@ -29,7 +31,7 @@ def main():
     one_path = paths[0]
     price_schedule = []
     for p in one_path:
-        cents = int(round(p * 100))
+        cents = round(p * 100)
         price_schedule.append([("XYZ", nanobook.BarPrices(cents, cents, cents, cents))])
 
     # 3. Simple weight schedule (hold 100%)

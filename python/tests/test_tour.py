@@ -29,12 +29,12 @@ def money(text: str) -> float:
 
 
 def scene(output: str, n: int) -> str:
-    parts = re.split(r"^=== Scene (\d): .* ===$", output, flags=re.MULTILINE)
+    parts = re.split(r"^=== Scene (\d): .* ===$", output, flags=re.M)
     return dict(zip(parts[1::2], parts[2::2]))[str(n)]
 
 
 def test_five_scenes_and_runtime(output: str) -> None:
-    assert re.findall(r"^=== Scene (\d):", output, flags=re.MULTILINE) == [
+    assert re.findall(r"^=== Scene (\d):", output, flags=re.M) == [
         "1",
         "2",
         "3",
@@ -47,7 +47,7 @@ def test_five_scenes_and_runtime(output: str) -> None:
 
 def test_scene1_backtest_numbers(output: str) -> None:
     s = scene(output, 1)
-    net, gross = re.search(r"with costs:(.*?)zero cost:(.*)", s, flags=re.DOTALL).groups()
+    net, gross = re.search(r"with costs:(.*?)zero cost:(.*)", s, flags=re.S).groups()
     net_eq = money(re.search(r"final equity\s+(\$[\d,.]+)", net).group(1))
     gross_eq = money(re.search(r"final equity\s+(\$[\d,.]+)", gross).group(1))
     assert net_eq == pytest.approx(1_127_584.21, abs=0.01)
@@ -97,7 +97,7 @@ def test_scene4_first_rebalance_orders(output: str) -> None:
     lines = re.findall(
         r"^\s+(buy|sell)\s+([\d.]+) (\w+) @ (\$[\d,.]+)\s+notional (\$[\d,.]+)",
         first,
-        flags=re.MULTILINE,
+        flags=re.M,
     )
     assert lines == [
         ("buy", "3426.0000", "AAA", "$97.33", "$333,452.58"),
@@ -113,11 +113,11 @@ def test_scene4_first_rebalance_orders(output: str) -> None:
 
 def test_scene5_lists_every_lean_law(output: str) -> None:
     s = scene(output, 5)
-    assert len(re.findall(r"^\s+law\s+\d+:", s, flags=re.MULTILINE)) == 11
+    assert len(re.findall(r"^\s+law\s+\d+:", s, flags=re.M)) == 11
     assert "verification/lean/check.sh 0" in s
     assert "verification/lean/differential.sh 1000" in s
     if not LAWS.exists():
         pytest.skip("the Lean files are not next to python/ (installed layout)")
-    assert re.findall(r"^def law(\d+) ", LAWS.read_text(), flags=re.MULTILINE) == [
+    assert re.findall(r"^def law(\d+) ", LAWS.read_text(), flags=re.M) == [
         str(n) for n in range(1, 12)
     ]

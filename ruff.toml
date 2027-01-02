@@ -1,0 +1,38 @@
+extend-exclude = ["*.md"]
+
+[lint.per-file-ignores]
+"python/tests/profile_sweep.py" = [
+  "F841", # line 30: retain the benchmark's assigned result without changing this locked test utility.
+]
+"python/tests/property/test_prop_scenarios.py" = [
+  "C408", # line 66: preserve the locked test's keyword dictionary construction.
+]
+"python/tests/reference/test_ref_stats.py" = [
+  "RUF059", # lines 39, 49, 65, 66: keep the locked reference tuples intact.
+]
+"python/tests/test_ibkr_broker.py" = [
+  "SIM117", # line 112: preserve the locked test's nested context managers.
+]
+"python/tests/test_itch.py" = [
+  "RUF059", # line 74: preserve the locked fixture unpacking.
+]
+"python/tests/test_readme_examples.py" = [
+  "S102", # line 37: the test intentionally executes README examples.
+]
+"python/tests/test_scenarios.py" = [
+  "BLE001", # line 87: the test intentionally checks failures from varied native exceptions.
+  "C408", # line 90: preserve the locked test's keyword dictionary construction.
+  "RUF046", # lines 127, 210: preserve the locked test's explicit integer casts.
+]
+"python/tests/test_scenarios_native_hot_path.py" = [
+  "C408", # line 17: preserve the locked test's keyword dictionary construction.
+]
+"python/tests/test_scenarios_normal.py" = [
+  "C408", # lines 94, 109: preserve the locked test's keyword dictionary construction.
+]
+"python/tests/test_tour.py" = [
+  "FURB167", # lines 32, 37, 50, 100, 116, 121: preserve the locked assertions' regex flags.
+]
+"python/tests/test_v05_edge_cases.py" = [
+  "F841", # lines 34, 44: preserve the locked test's assignment of submit results.
+]

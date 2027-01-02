@@ -163,15 +163,15 @@ try:
         summarize_distribution,
         terminal_prices_to_log_return_paths,
     )
-except Exception:  # pragma: no cover
-    MonteCarloResult = None  # type: ignore
-    monte_carlo_stock_valuation = None  # type: ignore
-    monte_carlo_stock_valuation_parity = None  # type: ignore
-    calibrate_from_fundamentals = None  # type: ignore
-    compute_annualized_vol = None  # type: ignore
-    terminal_prices_to_log_return_paths = None  # type: ignore
-    summarize_distribution = None  # type: ignore
-    ValuationParams = None  # type: ignore
+except Exception:  # noqa: BLE001 - Optional native scenario bindings may fail during import.  # pragma: no cover
+    MonteCarloResult = None
+    monte_carlo_stock_valuation = None
+    monte_carlo_stock_valuation_parity = None
+    calibrate_from_fundamentals = None
+    compute_annualized_vol = None
+    terminal_prices_to_log_return_paths = None
+    summarize_distribution = None
+    ValuationParams = None
 
 
 __all__ = [name for name in globals() if not name.startswith("_")]

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -53,7 +52,7 @@ def load_events(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
                 continue
             event = json.loads(line)
             if not isinstance(event, dict):
-                raise ValueError(f"{path}:{line_number}: expected JSON object")
+                raise TypeError(f"{path}:{line_number}: expected JSON object")
             events.append(event)
             if limit is not None and len(events) >= limit:
                 break

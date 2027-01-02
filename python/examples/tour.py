@@ -35,7 +35,7 @@ N_DAYS = 252
 REBALANCE_EVERY = 21  # trading days, about one month
 INITIAL_CASH_CENTS = 1_000_000_00
 SEED = 20261114
-COSTS = dict(commission_bps=10.0, slippage_bps=5.0)
+COSTS = {"commission_bps": 10.0, "slippage_bps": 5.0}
 
 # Plain-language statements of the laws in verification/lean/Nanobook/Laws.lean, in the same order.
 LAWS = [
@@ -155,7 +155,13 @@ def scene1() -> dict:
         f"{COSTS['commission_bps']:.0f} bps commission + {COSTS['slippage_bps']:.0f} bps slippage.",
     )
     schedules = build_schedules(make_bars())
-    net, net_ms = run_backtest(schedules, nb.CostModel(**COSTS))
+    net, net_ms = run_backtest(
+        schedules,
+        nb.CostModel(
+            commission_bps=COSTS["commission_bps"],
+            slippage_bps=COSTS["slippage_bps"],
+        ),
+    )
     gross, gross_ms = run_backtest(schedules, nb.CostModel.zero())
 
     out = {"net": net, "gross": gross, "net_ms": net_ms, "gross_ms": gross_ms}
@@ -235,6 +241,7 @@ def scene2() -> dict:
 
     ioc = ex.submit_limit("buy", 10200, 100, "ioc")
     order = ex.get_order(ioc.order_id)
+    assert order is not None
     print("immediate-or-cancel buy 100 @ $102.00, 20 fill and the rest cannot rest:")
     print(
         f"  result {ioc.status}: filled {ioc.filled_quantity}, cancelled {ioc.cancelled_quantity}"

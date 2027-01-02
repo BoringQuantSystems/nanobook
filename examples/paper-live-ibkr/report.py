@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate a reconstructable HTML report for the paper-live IBKR soak.
 
 The report is intentionally derived from sanitized audit JSONL excerpts only.
@@ -23,7 +22,7 @@ def parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
+        return datetime.fromisoformat(value).astimezone(UTC)
     except ValueError:
         return None
 
@@ -50,7 +49,7 @@ def read_audit_log(path: str | Path) -> list[dict[str, Any]]:
             except json.JSONDecodeError as exc:
                 raise ValueError(f"invalid JSONL at line {line_no}: {exc}") from exc
             if not isinstance(row, dict):
-                raise ValueError(f"invalid JSONL at line {line_no}: expected object")
+                raise TypeError(f"invalid JSONL at line {line_no}: expected object")
             rows.append(row)
     return rows
 
@@ -155,9 +154,13 @@ def extract_metrics(
             or fill.get("fill_price_cents")
         )
         expected_usd = (
-            money(expected) if isinstance(expected, int) else float(expected or 0)
+            float(expected) / CENTS
+            if isinstance(expected, int)
+            else float(expected or 0)
         )
-        actual_usd = money(actual) if isinstance(actual, int) else float(actual or 0)
+        actual_usd = (
+            float(actual) / CENTS if isinstance(actual, int) else float(actual or 0)
+        )
         slippage_rows.append(
             {
                 "order_id": oid,
@@ -178,10 +181,11 @@ def extract_metrics(
             for i, value in enumerate(config["daily_equity"])
         ]
 
-    first_equity = daily_equity[0]["equity"] if daily_equity else 0.0
-    last_equity = daily_equity[-1]["equity"] if daily_equity else first_equity
+    equity_values = [float(row["equity"]) for row in daily_equity]
+    first_equity = equity_values[0] if equity_values else 0.0
+    last_equity = equity_values[-1] if equity_values else first_equity
     return_pct = ((last_equity / first_equity) - 1.0) * 100.0 if first_equity else 0.0
-    max_drawdown_pct = compute_max_drawdown([row["equity"] for row in daily_equity])
+    max_drawdown_pct = compute_max_drawdown(equity_values)
 
     return {
         "start_date": start_date,
