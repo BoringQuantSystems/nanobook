@@ -155,7 +155,7 @@ def optimize_hrp(returns_matrix, symbols):
 
 
 # Pure-Python research helpers (minimal deps, optional numpy accel)
-if _TYPE_CHECKING:
+if _TYPE_CHECKING:  # pragma: no cover
     from .scenarios import (
         MonteCarloResult,
         ValuationParams,
