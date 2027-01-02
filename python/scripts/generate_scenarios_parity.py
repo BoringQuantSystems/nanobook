@@ -53,7 +53,12 @@ CASES = [
     ),
 ]
 
-OUT = Path(__file__).resolve().parents[1] / "tests" / "reference" / "scenarios_parity.json"
+OUT = (
+    Path(__file__).resolve().parents[1]
+    / "tests"
+    / "reference"
+    / "scenarios_parity.json"
+)
 
 
 def main() -> int:

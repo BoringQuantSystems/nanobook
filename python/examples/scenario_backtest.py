@@ -9,6 +9,7 @@ Run with: python examples/scenario_backtest.py
 import nanobook
 from nanobook.scenarios import _HAS_RUST_SCENARIOS
 
+
 def main():
     # 1. Run scenario forecast (Rust when available, else pure-Python)
     res = nanobook.monte_carlo_stock_valuation(
@@ -42,7 +43,10 @@ def main():
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.NextBarOpen,
     )
-    print("nanobook backtest on scenario path final equity cents:", result["equity_curve"][-1])
+    print(
+        "nanobook backtest on scenario path final equity cents:",
+        result["equity_curve"][-1],
+    )
     backend = "Rust scenarios" if _HAS_RUST_SCENARIOS else "pure-Python scenarios"
     print(f"Example complete. {backend} + Rust backtest execution.")
 

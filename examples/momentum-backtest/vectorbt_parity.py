@@ -26,7 +26,13 @@ import numpy as np
 import pandas as pd
 import vectorbt as vbt
 
-from strategy import load_data, compute_momentum_signal, get_target_weights, run_backtest
+from strategy import (
+    load_data,
+    compute_momentum_signal,
+    get_target_weights,
+    run_backtest,
+)
+
 
 def run_vbt_backtest(
     data_file: Path,
@@ -46,7 +52,9 @@ def run_vbt_backtest(
     # No forward-fill needed since we aligned rebalance dates to trading days
 
     # VectorBT expects target percentages. We build a dataframe of target weights.
-    target_weights = pd.DataFrame(np.nan, index=close_prices.index, columns=close_prices.columns)
+    target_weights = pd.DataFrame(
+        np.nan, index=close_prices.index, columns=close_prices.columns
+    )
 
     for rebalance_date in rebalance_dates:
         # Check if the rebalance_date is in our price index (after forward fill)
@@ -68,7 +76,7 @@ def run_vbt_backtest(
     portfolio = vbt.Portfolio.from_orders(
         close=close_prices,
         size=target_weights,
-        size_type='targetpercent',
+        size_type="targetpercent",
         # group_by applies to *columns* (assets). Here we intentionally group all
         # tickers into a single portfolio for comparison against nanobook.
         group_by=True,
@@ -76,10 +84,11 @@ def run_vbt_backtest(
         init_cash=initial_cash,
         fees=cost_rate,
         slippage=cost_rate,
-        freq='D'
+        freq="D",
     )
 
     return portfolio
+
 
 def main():
     parser = argparse.ArgumentParser(description="VectorBT parity check")
@@ -102,7 +111,7 @@ def main():
         end_date=args.end_date,
         initial_cash=args.initial_cash * 100,  # cents
         commission_bps=args.cost_bps,
-        slippage_bps=args.cost_bps
+        slippage_bps=args.cost_bps,
     )
 
     print(f"\nRunning vectorbt backtest ({args.cost_bps} bps cost)...")
@@ -111,7 +120,7 @@ def main():
         start_date=args.start_date,
         end_date=args.end_date,
         initial_cash=args.initial_cash,
-        cost_bps=args.cost_bps
+        cost_bps=args.cost_bps,
     )
 
     # Extract equity curves
@@ -128,9 +137,9 @@ def main():
         else:
             vbt_equity_series = vbt_equity_series.sum(axis=1)
 
-    print("\n" + "="*70)
+    print("\n" + "=" * 70)
     print(f"PARITY CHECK RESULTS (Cost: {args.cost_bps} bps)")
-    print("="*70)
+    print("=" * 70)
 
     differences = []
 
@@ -146,7 +155,9 @@ def main():
             differences.append(diff)
             # We want to print significant differences
             if diff > 1e-4:
-                print(f"Date: {date.date()} | Nanobook: ${nb_val:,.2f} | VectorBT: ${vbt_val:,.2f} | Diff: {diff:.4%}")
+                print(
+                    f"Date: {date.date()} | Nanobook: ${nb_val:,.2f} | VectorBT: ${vbt_val:,.2f} | Diff: {diff:.4%}"
+                )
         else:
             print(f"Date {date.date()} not found in VectorBT results.")
 
@@ -162,7 +173,9 @@ def main():
         # (0.4-2.0%) due to valuation differences
         # For full-period validation, restrict end-date to 2022-11-30
         if max_diff < 0.01:
-            print("PARITY ACHIEVED: Max difference is within acceptable epsilon (< 1%).")
+            print(
+                "PARITY ACHIEVED: Max difference is within acceptable epsilon (< 1%)."
+            )
             sys.exit(0)
         else:
             print("PARITY FAILED: Max difference exceeds acceptable epsilon.")
@@ -171,6 +184,7 @@ def main():
                 "valuation validation, use --cost-bps 0 --end-date 2022-11-30."
             )
             sys.exit(1)
+
 
 if __name__ == "__main__":
     main()

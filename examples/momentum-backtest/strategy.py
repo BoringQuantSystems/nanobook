@@ -75,11 +75,13 @@ def compute_momentum_signal(
         # Group by year-month and take last trading day
         ticker_df["YearMonth"] = ticker_df.index.to_period("M")
         monthly_close = ticker_df.groupby("YearMonth")["Close"].last()
-        monthly_df = pd.DataFrame({
-            "Date": monthly_close.index.to_timestamp(),  # Convert to timestamp (month-end)
-            "Ticker": ticker,
-            "Close": monthly_close.values
-        })
+        monthly_df = pd.DataFrame(
+            {
+                "Date": monthly_close.index.to_timestamp(),  # Convert to timestamp (month-end)
+                "Ticker": ticker,
+                "Close": monthly_close.values,
+            }
+        )
         monthly_dfs.append(monthly_df)
 
     # Combine all tickers
@@ -89,9 +91,13 @@ def compute_momentum_signal(
     # Compute momentum: (price_t-skip / price_t-lookback-skip) - 1
     # NOTE: the `shift(-skip_months)` must be applied per ticker; otherwise it will
     # leak across tickers due to the MultiIndex ordering (Date, then Ticker).
-    pct = monthly_df["Close"].groupby(level="Ticker").pct_change(
-        lookback_months + skip_months,
-        fill_method=None,
+    pct = (
+        monthly_df["Close"]
+        .groupby(level="Ticker")
+        .pct_change(
+            lookback_months + skip_months,
+            fill_method=None,
+        )
     )
     momentum = pct.groupby(level="Ticker").shift(-skip_months)
 
@@ -106,9 +112,11 @@ def compute_momentum_signal(
     # This avoids forward-fill complexity
     trading_dates = df[["Date"]].drop_duplicates().sort_values("Date")
     momentum["Date"] = momentum["Date"].apply(
-        lambda d: trading_dates[trading_dates["Date"] >= d].iloc[0]["Date"]
-        if len(trading_dates[trading_dates["Date"] >= d]) > 0
-        else d
+        lambda d: (
+            trading_dates[trading_dates["Date"] >= d].iloc[0]["Date"]
+            if len(trading_dates[trading_dates["Date"] >= d]) > 0
+            else d
+        )
     )
 
     return momentum
@@ -197,7 +205,9 @@ def run_backtest(
 
     # Initialize portfolio
     cost_model = nanobook.CostModel(
-        commission_bps=float(commission_bps), slippage_bps=float(slippage_bps), min_commission=0
+        commission_bps=float(commission_bps),
+        slippage_bps=float(slippage_bps),
+        min_commission=0,
     )
     portfolio = nanobook.Portfolio(initial_cash, cost_model)
 
@@ -210,7 +220,9 @@ def run_backtest(
 
     # Run backtest month by month
     for i, rebalance_date in enumerate(rebalance_dates):
-        print(f"[{i+1}/{len(rebalance_dates)}] Rebalancing on {rebalance_date.date()}")
+        print(
+            f"[{i + 1}/{len(rebalance_dates)}] Rebalancing on {rebalance_date.date()}"
+        )
 
         # Get target weights
         targets = get_target_weights(momentum_df, rebalance_date)
@@ -359,25 +371,41 @@ def main():
         output_path = Path(args.output)
         # Convert datetime objects to strings for JSON serialization
         json_results = results.copy()
-        if 'snapshots' in json_results:
-            json_results['snapshots'] = [
-                {**s, 'date': s['date'].isoformat() if hasattr(s['date'], 'isoformat') else str(s['date'])}
-                for s in json_results['snapshots']
+        if "snapshots" in json_results:
+            json_results["snapshots"] = [
+                {
+                    **s,
+                    "date": s["date"].isoformat()
+                    if hasattr(s["date"], "isoformat")
+                    else str(s["date"]),
+                }
+                for s in json_results["snapshots"]
             ]
         # Convert the Metrics pyclass to a plain dict (it has no __dict__)
-        m = json_results.get('metrics')
+        m = json_results.get("metrics")
         if m is not None and not isinstance(m, dict):
-            json_results['metrics'] = {
+            json_results["metrics"] = {
                 k: getattr(m, k)
                 for k in (
-                    'total_return', 'cagr', 'volatility', 'sharpe', 'sortino',
-                    'max_drawdown', 'calmar', 'num_periods', 'winning_periods',
-                    'losing_periods', 'cvar_95', 'win_rate', 'profit_factor',
-                    'payoff_ratio', 'kelly',
+                    "total_return",
+                    "cagr",
+                    "volatility",
+                    "sharpe",
+                    "sortino",
+                    "max_drawdown",
+                    "calmar",
+                    "num_periods",
+                    "winning_periods",
+                    "losing_periods",
+                    "cvar_95",
+                    "win_rate",
+                    "profit_factor",
+                    "payoff_ratio",
+                    "kelly",
                 )
             }
-        
-        with open(output_path, 'w') as f:
+
+        with open(output_path, "w") as f:
             json.dump(json_results, f, indent=2)
         print(f"Results saved to {output_path}")
 

@@ -71,8 +71,12 @@ def make_bars(seed: int = SEED) -> Bars:
     """Daily bars (cents) for three symbols: geometric random walks from a fixed seed."""
     rng = random.Random(seed)
 
-    def normal() -> float:  # Box-Muller from random(), whose stream is fixed across Python versions
-        return math.sqrt(-2.0 * math.log(1.0 - rng.random())) * math.cos(2.0 * math.pi * rng.random())
+    def normal() -> (
+        float
+    ):  # Box-Muller from random(), whose stream is fixed across Python versions
+        return math.sqrt(-2.0 * math.log(1.0 - rng.random())) * math.cos(
+            2.0 * math.pi * rng.random()
+        )
 
     closes = [[p * 100.0] for p in START_PRICES_USD]
     bars = []  # bars[t][i] = BarPrices
@@ -116,11 +120,15 @@ def build_schedules(bars: Bars) -> tuple[list, list, list]:
             current = inverse_vol_weights(bars, t)
         weights.append(list(zip(SYMBOLS, current)))
         prices.append(list(zip(SYMBOLS, bars[t])))
-        fills.append(list(zip(SYMBOLS, bars[t + 1])) if rebalance and t + 1 < N_DAYS else [])
+        fills.append(
+            list(zip(SYMBOLS, bars[t + 1])) if rebalance and t + 1 < N_DAYS else []
+        )
     return weights, prices, fills
 
 
-def run_backtest(schedules: tuple[list, list, list], cost_model: nb.CostModel) -> tuple[dict, float]:
+def run_backtest(
+    schedules: tuple[list, list, list], cost_model: nb.CostModel
+) -> tuple[dict, float]:
     weights, prices, fills = schedules
     t0 = time.perf_counter()
     result = nb.backtest_weights(
@@ -154,7 +162,9 @@ def scene1() -> dict:
     for label, res, ms in (("with costs", net, net_ms), ("zero cost", gross, gross_ms)):
         m = res["metrics"]
         print(f"{label}:")
-        print(f"  final equity     {usd(res['equity_curve'][-1])}  (start {usd(INITIAL_CASH_CENTS)})")
+        print(
+            f"  final equity     {usd(res['equity_curve'][-1])}  (start {usd(INITIAL_CASH_CENTS)})"
+        )
         print(f"  CAGR             {m.cagr * 100:.2f} %")
         print(f"  Sharpe           {m.sharpe:.2f}")
         print(f"  max drawdown     {m.max_drawdown * 100:.2f} %")
@@ -202,24 +212,36 @@ def scene2() -> dict:
     cross = ex.submit_limit("buy", 10200, 80)
     print("buy 80 @ $102.00 crosses the asks:")
     for tr in cross.trades:
-        print(f"  trade {tr.quantity} @ {usd(tr.price)} (aggressor: {tr.aggressor_side})")
-    print(f"  order status {cross.status}; {fmt_bba(ex.best_bid_ask())}; ask left at $102.00: "
-          f"{ex.depth(1).asks[0].quantity}")
+        print(
+            f"  trade {tr.quantity} @ {usd(tr.price)} (aggressor: {tr.aggressor_side})"
+        )
+    print(
+        f"  order status {cross.status}; {fmt_bba(ex.best_bid_ask())}; ask left at $102.00: "
+        f"{ex.depth(1).asks[0].quantity}"
+    )
 
     before = book_state(ex)
     fok = ex.submit_limit("buy", 10200, 100, "fok")
     after = book_state(ex)
     print("fill-or-kill buy 100 @ $102.00, only 20 are available:")
-    print(f"  result {fok.status}, filled {fok.filled_quantity}, trades {len(fok.trades)}")
+    print(
+        f"  result {fok.status}, filled {fok.filled_quantity}, trades {len(fok.trades)}"
+    )
     print(f"  before: {fmt_bba(before[0])}")
     print(f"  after:  {fmt_bba(after[0])}")
-    print(f"  book unchanged: {before == after}; stored record: {ex.get_order(fok.order_id)}")
+    print(
+        f"  book unchanged: {before == after}; stored record: {ex.get_order(fok.order_id)}"
+    )
 
     ioc = ex.submit_limit("buy", 10200, 100, "ioc")
     order = ex.get_order(ioc.order_id)
     print("immediate-or-cancel buy 100 @ $102.00, 20 fill and the rest cannot rest:")
-    print(f"  result {ioc.status}: filled {ioc.filled_quantity}, cancelled {ioc.cancelled_quantity}")
-    print(f"  get_order -> status {order.status!r}, filled {order.filled_quantity}, remaining {order.remaining_quantity}")
+    print(
+        f"  result {ioc.status}: filled {ioc.filled_quantity}, cancelled {ioc.cancelled_quantity}"
+    )
+    print(
+        f"  get_order -> status {order.status!r}, filled {order.filled_quantity}, remaining {order.remaining_quantity}"
+    )
     return {
         "cross_trades": [(tr.price, tr.quantity) for tr in cross.trades],
         "fok_status": fok.status,
@@ -252,13 +274,17 @@ def scene3() -> dict:
 
     ok = risk.check_batch(
         [("AAA", "buy", 300, 10_000), ("BBB", "buy", 400, 10_000)],
-        equity, [], [("AAA", 0.30), ("BBB", 0.40)],
+        equity,
+        [],
+        [("AAA", 0.30), ("BBB", 0.40)],
     )
     print_report("batch A: buy $30,000 AAA + $40,000 BBB (0.70x):", ok)
 
     bad = risk.check_batch(
         [("AAA", "buy", 900, 10_000), ("BBB", "buy", 950, 10_000)],
-        equity, [], [("AAA", 0.90), ("BBB", 0.95)],
+        equity,
+        [],
+        [("AAA", 0.90), ("BBB", 0.95)],
     )
     print_report("batch B: buy $90,000 AAA + $95,000 BBB (1.85x):", bad)
 
@@ -281,13 +307,22 @@ def scene4(net: dict) -> dict:
     ex = net["executions"]
     periods = sorted({e["period_index"] for e in ex})[:2]
     for p in periods:
-        label = "first rebalance" if p == periods[0] else "second rebalance (the change from drifted holdings)"
+        label = (
+            "first rebalance"
+            if p == periods[0]
+            else "second rebalance (the change from drifted holdings)"
+        )
         print(f"period {p}, {label}:")
         for e in ex:
             if e["period_index"] == p:
-                print(f"  {e['side']:<4} {abs(e['quantity']) / 1e6:>9.4f} {e['symbol']} @ {usd(e['price'])}"
-                      f"  notional {usd(e['notional'])}  cost {usd(e['cost'])}")
-    return {"periods": periods, "first": [e for e in ex if e["period_index"] == periods[0]]}
+                print(
+                    f"  {e['side']:<4} {abs(e['quantity']) / 1e6:>9.4f} {e['symbol']} @ {usd(e['price'])}"
+                    f"  notional {usd(e['notional'])}  cost {usd(e['cost'])}"
+                )
+    return {
+        "periods": periods,
+        "first": [e for e in ex if e["period_index"] == periods[0]],
+    }
 
 
 # --------------------------------------------------------------------------- scene 5
@@ -301,7 +336,14 @@ def scene5() -> None:
         "A comparison program replays the same event logs through the Rust engine and the model.",
     )
     for n, text in enumerate(LAWS, 1):
-        print(textwrap.fill(text, width=100, initial_indent=f"  law {n:>2}: ", subsequent_indent=" " * 11))
+        print(
+            textwrap.fill(
+                text,
+                width=100,
+                initial_indent=f"  law {n:>2}: ",
+                subsequent_indent=" " * 11,
+            )
+        )
     print()
     print("recheck the proofs yourself, from the repository root:")
     print("  verification/lean/check.sh 0")
@@ -324,14 +366,36 @@ def save_figure(s1: dict) -> None:
     net = [c / 100 for c in s1["net"]["equity_curve"]]
     days = list(range(len(net)))
     fig, ax = plt.subplots(figsize=(7, 4.2))
-    ax.plot(days, gross, marker="o", markersize=4, markevery=12, linewidth=4.0, color="tab:blue",
-            label=f"gross of costs ({s1['gross_ms']:.2f} ms)")
-    ax.plot(days, net, marker="s", markersize=4, markevery=(6, 12), linewidth=1.6, color="tab:orange",
-            label=f"net of costs ({s1['net_ms']:.2f} ms)")
+    ax.plot(
+        days,
+        gross,
+        marker="o",
+        markersize=4,
+        markevery=12,
+        linewidth=4.0,
+        color="tab:blue",
+        label=f"gross of costs ({s1['gross_ms']:.2f} ms)",
+    )
+    ax.plot(
+        days,
+        net,
+        marker="s",
+        markersize=4,
+        markevery=(6, 12),
+        linewidth=1.6,
+        color="tab:orange",
+        label=f"net of costs ({s1['net_ms']:.2f} ms)",
+    )
     ax.set_xlabel("trading day")
-    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.yaxis.set_major_formatter(
+        matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}")
+    )
     ax.set_ylabel("equity (USD)")
-    ax.set_title("(a) equity, net vs gross of costs (SYNTHETIC prices, seeded)", loc="left", fontsize=10)
+    ax.set_title(
+        "(a) equity, net vs gross of costs (SYNTHETIC prices, seeded)",
+        loc="left",
+        fontsize=10,
+    )
     ax.legend(frameon=True)
     ax.grid(alpha=0.3)
     fig.tight_layout()

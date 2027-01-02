@@ -31,15 +31,21 @@ def test_rust_scenarios_path_active_when_extension_built():
     """Int/None seeds delegate to the Rust extension (ChaCha20 native hot path)."""
     import nanobook.scenarios as sc
 
-    assert sc._HAS_RUST_SCENARIOS, "extension should be built with scenarios feature in dev/CI"
-    res = nanobook.monte_carlo_stock_valuation("T", 100.0, n_paths=10, seed=42, version="simple")
+    assert sc._HAS_RUST_SCENARIOS, (
+        "extension should be built with scenarios feature in dev/CI"
+    )
+    res = nanobook.monte_carlo_stock_valuation(
+        "T", 100.0, n_paths=10, seed=42, version="simple"
+    )
     assert type(res).__name__ == "MonteCarloResult"
     assert isinstance(res.terminal_prices, (list, np.ndarray))
 
 
 def test_monte_carlo_exposed_and_runs():
     assert hasattr(nanobook, "monte_carlo_stock_valuation")
-    res = nanobook.monte_carlo_stock_valuation("T", 100.0, n_paths=100, seed=123, version="simple")
+    res = nanobook.monte_carlo_stock_valuation(
+        "T", 100.0, n_paths=100, seed=123, version="simple"
+    )
     assert res.ticker == "T"
     assert "MonteCarloResult" in repr(res)
     assert len(res.terminal_prices) == 100
@@ -49,20 +55,32 @@ def test_monte_carlo_exposed_and_runs():
 
 
 def test_reproducibility_same_seed():
-    r1 = nanobook.monte_carlo_stock_valuation("A", 50.0, n_paths=200, seed=42, version="advanced")
-    r2 = nanobook.monte_carlo_stock_valuation("A", 50.0, n_paths=200, seed=42, version="advanced")
+    r1 = nanobook.monte_carlo_stock_valuation(
+        "A", 50.0, n_paths=200, seed=42, version="advanced"
+    )
+    r2 = nanobook.monte_carlo_stock_valuation(
+        "A", 50.0, n_paths=200, seed=42, version="advanced"
+    )
     assert _terminal_prices_equal(r1.terminal_prices, r2.terminal_prices)
     assert r1.median_price == r2.median_price
 
 
 def test_simple_vs_advanced_differ():
-    r_s = nanobook.monte_carlo_stock_valuation("X", 74.0, n_paths=1000, seed=99, version="simple")
-    r_a = nanobook.monte_carlo_stock_valuation("X", 74.0, n_paths=1000, seed=99, version="advanced")
+    r_s = nanobook.monte_carlo_stock_valuation(
+        "X", 74.0, n_paths=1000, seed=99, version="simple"
+    )
+    r_a = nanobook.monte_carlo_stock_valuation(
+        "X", 74.0, n_paths=1000, seed=99, version="advanced"
+    )
     # They use different models so results differ (unless by chance)
     assert abs(r_s.median_price - r_a.median_price) > 1e-6 or r_s.method != r_a.method
 
 
-@pytest.mark.skipif(not getattr(nanobook, "scenarios", None) or not getattr(nanobook.scenarios, "_HAS_NUMPY", False), reason="numpy not available for parity")
+@pytest.mark.skipif(
+    not getattr(nanobook, "scenarios", None)
+    or not getattr(nanobook.scenarios, "_HAS_NUMPY", False),
+    reason="numpy not available for parity",
+)
 def test_parity_with_reference_impl():
     # Reference is the numpy version in nanotrade/calc (same monorepo)
     try:
@@ -86,15 +104,22 @@ def test_parity_with_reference_impl():
 
     # When numpy accel is used, results should match closely
     assert abs(our_res.median_price - ref_res.median_price) < 0.5
-    assert abs(our_res.implied_median_annual_return - ref_res.implied_median_annual_return) < 0.01
+    assert (
+        abs(our_res.implied_median_annual_return - ref_res.implied_median_annual_return)
+        < 0.01
+    )
     # For the exact seed + np path we expect very close (the reference used np)
     ref_med = ref_res.median_price
     our_med = our_res.median_price
-    assert math.isclose(our_med, ref_med, rel_tol=1e-3, abs_tol=0.2), f"median mismatch {our_med} vs ref {ref_med}"
+    assert math.isclose(our_med, ref_med, rel_tol=1e-3, abs_tol=0.2), (
+        f"median mismatch {our_med} vs ref {ref_med}"
+    )
 
 
 def test_to_price_paths_usable_with_nanobook():
-    res = nanobook.monte_carlo_stock_valuation("P", 100.0, n_paths=5, seed=7, version="simple")
+    res = nanobook.monte_carlo_stock_valuation(
+        "P", 100.0, n_paths=5, seed=7, version="simple"
+    )
     paths = res.to_price_paths(4)  # 4 periods
     assert len(paths) == 5
     assert len(paths[0]) == 4
@@ -106,7 +131,9 @@ def test_to_price_paths_usable_with_nanobook():
 
 
 def test_calibrate_and_summary():
-    drivers = nanobook.calibrate_from_fundamentals("Z", current_price=80.0, hist_vol=0.4)
+    drivers = nanobook.calibrate_from_fundamentals(
+        "Z", current_price=80.0, hist_vol=0.4
+    )
     assert "annual_vol" in drivers
     res = nanobook.monte_carlo_stock_valuation("Z", 80.0, **drivers, n_paths=50, seed=1)
     d = res.to_summary_dict()
@@ -214,7 +241,10 @@ print("ok")
 
 def test_scenarios_importable_in_subprocess_without_numpy():
     """Smoke: fresh interpreter with numpy blocked still runs pure scenarios."""
-    env = {**dict(**__import__("os").environ), "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    env = {
+        **dict(**__import__("os").environ),
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+    }
     proc = subprocess.run(
         [sys.executable, "-c", _NO_NUMPY_SNIPPET],
         env=env,

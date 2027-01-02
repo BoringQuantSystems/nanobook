@@ -214,7 +214,9 @@ def test_annualized_vol_drops_nulls_before_computing() -> None:
     """Nulls are removed, so the answer matches the same data without them."""
     values = [0.01, -0.02, 0.03, 0.005, -0.01]
 
-    with_nulls = scenarios.compute_annualized_vol(_SeriesLike([0.01, None, -0.02, 0.03, None, 0.005, -0.01]))
+    with_nulls = scenarios.compute_annualized_vol(
+        _SeriesLike([0.01, None, -0.02, 0.03, None, 0.005, -0.01])
+    )
 
     assert with_nulls == pytest.approx(scenarios.compute_annualized_vol(values))
 
@@ -256,7 +258,9 @@ def test_module_falls_back_to_pure_python_when_numpy_cannot_be_imported(
         assert reloaded.np is None
         assert reloaded._HAS_NUMPY is False
         # The pure-Python path still answers.
-        assert reloaded._pure_percentile([1.0, 2.0, 3.0, 4.0], 0.5) == pytest.approx(2.5)
+        assert reloaded._pure_percentile([1.0, 2.0, 3.0, 4.0], 0.5) == pytest.approx(
+            2.5
+        )
     finally:
         monkeypatch.undo()
         importlib.reload(scenarios)

@@ -121,7 +121,6 @@ def test_py_atr_panel_last_matches_py_atr() -> None:
         assert abs(a - b) <= 1e-6
 
 
-
 def test_sma_panel_and_ema_panel_wrappers_match_py_functions() -> None:
     n_time, n_names, close = _close_panel()
     for period in (8, 21):

@@ -34,9 +34,7 @@ _STAT_PARAMS = {**_PARAMS, "seed": 0}
 def test_native_hot_path_bitwise_reproducible():
     a = sc.monte_carlo_stock_valuation(**_PARAMS)
     b = sc.monte_carlo_stock_valuation(**_PARAMS)
-    assert np.array_equal(
-        np.asarray(a.terminal_prices), np.asarray(b.terminal_prices)
-    )
+    assert np.array_equal(np.asarray(a.terminal_prices), np.asarray(b.terminal_prices))
     assert a.median_price == b.median_price
 
 

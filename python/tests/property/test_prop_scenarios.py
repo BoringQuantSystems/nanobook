@@ -20,7 +20,9 @@ pytestmark = pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis not insta
 
 
 @given(
-    current_price=st.floats(min_value=1.0, max_value=500.0, allow_nan=False, allow_infinity=False),
+    current_price=st.floats(
+        min_value=1.0, max_value=500.0, allow_nan=False, allow_infinity=False
+    ),
     n_paths=st.integers(min_value=10, max_value=200),
     seed=st.integers(min_value=0, max_value=10_000),
 )
@@ -38,7 +40,9 @@ def test_terminal_prices_positive(current_price, n_paths, seed):
 
 
 @given(
-    current_price=st.floats(min_value=5.0, max_value=200.0, allow_nan=False, allow_infinity=False),
+    current_price=st.floats(
+        min_value=5.0, max_value=200.0, allow_nan=False, allow_infinity=False
+    ),
     n_paths=st.integers(min_value=20, max_value=150),
     seed=st.integers(min_value=0, max_value=5000),
 )
@@ -67,13 +71,19 @@ def test_same_seed_same_output(seed):
     )
     r1 = nanobook.monte_carlo_stock_valuation(**kwargs)
     r2 = nanobook.monte_carlo_stock_valuation(**kwargs)
-    assert np.array_equal(np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices))
+    assert np.array_equal(
+        np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
+    )
     assert r1.summary == r2.summary
 
 
 @given(
-    current_price=st.floats(min_value=10.0, max_value=300.0, allow_nan=False, allow_infinity=False),
-    expected_return=st.floats(min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False),
+    current_price=st.floats(
+        min_value=10.0, max_value=300.0, allow_nan=False, allow_infinity=False
+    ),
+    expected_return=st.floats(
+        min_value=0.0, max_value=0.5, allow_nan=False, allow_infinity=False
+    ),
 )
 @settings(max_examples=60)
 def test_zero_vol_simple_is_deterministic(current_price, expected_return):
@@ -86,5 +96,8 @@ def test_zero_vol_simple_is_deterministic(current_price, expected_return):
         annual_vol=0.0,
         expected_annual_return=expected_return,
     )
-    assert all(math.isclose(p, res.terminal_prices[0], rel_tol=1e-9) for p in res.terminal_prices)
+    assert all(
+        math.isclose(p, res.terminal_prices[0], rel_tol=1e-9)
+        for p in res.terminal_prices
+    )
     assert res.terminal_prices[0] > 0.0

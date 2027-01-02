@@ -70,9 +70,7 @@ def main() -> int:
         import importlib
 
         importlib.reload(sc)
-        bridge_ms = _median_ms(
-            lambda: sc.monte_carlo_stock_valuation_parity(**PARAMS)
-        )
+        bridge_ms = _median_ms(lambda: sc.monte_carlo_stock_valuation_parity(**PARAMS))
     finally:
         if old is None:
             os.environ.pop("MC_NUMPY_BRIDGE", None)
@@ -82,9 +80,7 @@ def main() -> int:
 
         importlib.reload(sc)
     bridge_ratio = bridge_ms / hot_ms if hot_ms > 0 else float("inf")
-    print(
-        f"numpy_bridge_median_ms={bridge_ms:.3f} bridge_ratio={bridge_ratio:.1f}x"
-    )
+    print(f"numpy_bridge_median_ms={bridge_ms:.3f} bridge_ratio={bridge_ratio:.1f}x")
 
     if ratio < MIN_RATIO:
         print(f"WARN: parity/hot ratio {ratio:.1f}x < {MIN_RATIO:.0f}x target")

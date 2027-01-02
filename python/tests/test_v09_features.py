@@ -71,8 +71,8 @@ def test_optimizers_return_valid_weights():
 
 def test_backtest_weights_v09_payload():
     result = nanobook.py_backtest_weights(
-        weight_schedule=[[('AAPL', 1.0)], [('AAPL', 1.0)]],
-        price_schedule=[[('AAPL', _bar(100_00))], [('AAPL', _bar(102_00))]],
+        weight_schedule=[[("AAPL", 1.0)], [("AAPL", 1.0)]],
+        price_schedule=[[("AAPL", _bar(100_00))], [("AAPL", _bar(102_00))]],
         initial_cash=100_000_00,
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.SignalBarClose,
@@ -99,8 +99,8 @@ def test_backtest_weights_v09_payload():
 
 def test_backtest_weights_fixed_stop():
     result = nanobook.py_backtest_weights(
-        weight_schedule=[[('AAPL', 1.0)], [('AAPL', 1.0)]],
-        price_schedule=[[('AAPL', _bar(100_00))], [('AAPL', _bar(85_00))]],
+        weight_schedule=[[("AAPL", 1.0)], [("AAPL", 1.0)]],
+        price_schedule=[[("AAPL", _bar(100_00))], [("AAPL", _bar(85_00))]],
         initial_cash=100_000_00,
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.SignalBarClose,
@@ -119,7 +119,11 @@ def test_backtest_weights_fixed_stop():
 def test_backtest_first_breach_once_per_position_lifecycle():
     result = nanobook.py_backtest_weights(
         weight_schedule=[[("AAPL", 1.0)], [("AAPL", 1.0)], [("AAPL", 1.0)]],
-        price_schedule=[[("AAPL", _bar(100_00))], [("AAPL", _bar(90_00))], [("AAPL", _bar(89_00))]],
+        price_schedule=[
+            [("AAPL", _bar(100_00))],
+            [("AAPL", _bar(90_00))],
+            [("AAPL", _bar(89_00))],
+        ],
         initial_cash=100_000_00,
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.SignalBarClose,
@@ -134,7 +138,11 @@ def test_backtest_first_breach_once_per_position_lifecycle():
 def test_backtest_reports_tightest_stop_reason():
     result = nanobook.py_backtest_weights(
         weight_schedule=[[("AAPL", 1.0)], [("AAPL", 1.0)], [("AAPL", 1.0)]],
-        price_schedule=[[("AAPL", _bar(100_00))], [("AAPL", _bar(110_00))], [("AAPL", _bar(103_00))]],
+        price_schedule=[
+            [("AAPL", _bar(100_00))],
+            [("AAPL", _bar(110_00))],
+            [("AAPL", _bar(103_00))],
+        ],
         initial_cash=100_000_00,
         cost_model=nanobook.CostModel.zero(),
         fill_policy=nanobook.FillPolicy.SignalBarClose,
@@ -151,19 +159,19 @@ def test_clean_aliases_equivalent():
     symbols = ["AAPL", "MSFT", "NVDA"]
     r = _sample_returns_matrix()
 
-    assert nanobook.garch_ewma_forecast([0.01, -0.003, 0.007, -0.002, 0.004]) == nanobook.py_garch_ewma_forecast(
+    assert nanobook.garch_ewma_forecast(
         [0.01, -0.003, 0.007, -0.002, 0.004]
-    )
+    ) == nanobook.py_garch_ewma_forecast([0.01, -0.003, 0.007, -0.002, 0.004])
 
-    assert nanobook.optimize_min_variance(r, symbols) == nanobook.py_optimize_min_variance(
+    assert nanobook.optimize_min_variance(
         r, symbols
-    )
+    ) == nanobook.py_optimize_min_variance(r, symbols)
     assert nanobook.optimize_max_sharpe(
         r, symbols, risk_free=0.0
     ) == nanobook.py_optimize_max_sharpe(r, symbols, risk_free=0.0)
-    assert nanobook.optimize_risk_parity(r, symbols) == nanobook.py_optimize_risk_parity(
+    assert nanobook.optimize_risk_parity(
         r, symbols
-    )
+    ) == nanobook.py_optimize_risk_parity(r, symbols)
     assert nanobook.inverse_cvar_weights(
         r, symbols, alpha=0.95
     ) == nanobook.py_inverse_cvar_weights(r, symbols, alpha=0.95)

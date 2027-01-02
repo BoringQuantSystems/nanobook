@@ -167,9 +167,7 @@ def main() -> int:
     qs_sharpe = qs.stats.sharpe(returns_series, rf=0.0, periods=252, annualize=True)
     qs_sortino = qs.stats.sortino(returns_series, rf=0.0, periods=252, annualize=True)
     qs_max_dd = qs.stats.max_drawdown(returns_series)
-    qs_cvar_95_parametric = qs.stats.expected_shortfall(
-        returns_series, confidence=0.95
-    )
+    qs_cvar_95_parametric = qs.stats.expected_shortfall(returns_series, confidence=0.95)
 
     alpha = 0.05
     sorted_returns = np.sort(returns)

@@ -24,7 +24,9 @@ pytestmark = pytest.mark.skipif(not HAS_HYPOTHESIS, reason="hypothesis not insta
 
 @given(
     st.lists(
-        st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=30,
         max_size=500,
     )
@@ -40,7 +42,9 @@ def test_rsi_bounds(close):
 
 @given(
     st.lists(
-        st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=30,
         max_size=500,
     )
@@ -54,7 +58,9 @@ def test_rsi_output_length(close):
 
 @given(
     st.lists(
-        st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=30,
         max_size=500,
     )
@@ -71,7 +77,9 @@ def test_bbands_ordering(close):
 
 @given(
     st.lists(
-        st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=30,
         max_size=500,
     )
@@ -90,7 +98,9 @@ def test_atr_non_negative(close):
 
 @given(
     st.lists(
-        st.floats(min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False),
+        st.floats(
+            min_value=0.01, max_value=100_000.0, allow_nan=False, allow_infinity=False
+        ),
         min_size=40,
         max_size=500,
     )

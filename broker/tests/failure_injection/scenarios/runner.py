@@ -22,14 +22,14 @@ def parse_scenario(yaml_path: Path) -> Dict[str, Any]:
         print("Error: PyYAML is required. Install with: uv add pyyaml")
         sys.exit(1)
 
-    with open(yaml_path, 'r') as f:
+    with open(yaml_path, "r") as f:
         return yaml.safe_load(f)
 
 
 def generate_rust_test(scenario: Dict[str, Any]) -> str:
     """Generate Rust test code from a scenario definition."""
-    name = scenario.get('name', 'unnamed_scenario')
-    steps = scenario.get('steps', [])
+    name = scenario.get("name", "unnamed_scenario")
+    steps = scenario.get("steps", [])
 
     # Generate test code
     test_code = f"""//! Auto-generated test for scenario: {name}
@@ -39,57 +39,57 @@ mod mock_tws;
 use mock_tws::{{MockTws, FailureMode, FailureTiming}};
 
 #[test]
-fn scenario_{name.replace(' ', '_').replace('-', '_').lower()}() {{
+fn scenario_{name.replace(" ", "_").replace("-", "_").lower()}() {{
     let mock = MockTws::new();
 """
 
     for step in steps:
-        action = step.get('action')
+        action = step.get("action")
 
-        if action == 'connect':
+        if action == "connect":
             test_code += "    mock.connect().unwrap();\n"
 
-        elif action == 'disconnect':
+        elif action == "disconnect":
             test_code += "    mock.disconnect().unwrap();\n"
 
-        elif action == 'submit_order':
-            symbol = step.get('symbol', 'AAPL')
-            quantity = step.get('quantity', 100)
-            test_code += f"    let order_id = mock.submit_order(\"{symbol}\", {quantity}).unwrap();\n"
+        elif action == "submit_order":
+            symbol = step.get("symbol", "AAPL")
+            quantity = step.get("quantity", 100)
+            test_code += f'    let order_id = mock.submit_order("{symbol}", {quantity}).unwrap();\n'
 
-        elif action == 'fill_order':
-            order_id = step.get('order_id', 1)
-            quantity = step.get('quantity', 100)
+        elif action == "fill_order":
+            order_id = step.get("order_id", 1)
+            quantity = step.get("quantity", 100)
             test_code += f"    mock.fill_order({order_id}, {quantity}).unwrap();\n"
 
-        elif action == 'cancel_order':
-            order_id = step.get('order_id', 1)
+        elif action == "cancel_order":
+            order_id = step.get("order_id", 1)
             test_code += f"    mock.cancel_order({order_id}).unwrap();\n"
 
-        elif action == 'inject_failure':
-            mode = step.get('mode', 'F1')
-            timing = step.get('timing', 'PreSubmit')
+        elif action == "inject_failure":
+            mode = step.get("mode", "F1")
+            timing = step.get("timing", "PreSubmit")
             test_code += f"    mock.inject_failure(FailureMode::{mode}, FailureTiming::{timing});\n"
 
-        elif action == 'assert':
-            condition = step.get('condition')
+        elif action == "assert":
+            condition = step.get("condition")
 
-            if condition == 'disconnected':
+            if condition == "disconnected":
                 test_code += "    assert!(!mock.is_connected());\n"
-            elif condition == 'connected':
+            elif condition == "connected":
                 test_code += "    assert!(mock.is_connected());\n"
-            elif condition == 'error':
+            elif condition == "error":
                 test_code += "    // Expected error condition\n"
-            elif condition == 'callback_count':
-                count = step.get('count', 0)
+            elif condition == "callback_count":
+                count = step.get("count", 0)
                 test_code += f"    assert!(mock.callbacks().len() >= {count});\n"
             else:
                 test_code += f"    // Unknown assertion: {condition}\n"
 
-        elif action == 'clear_failure':
+        elif action == "clear_failure":
             test_code += "    mock.clear_failure();\n"
 
-        elif action == 'clear_callbacks':
+        elif action == "clear_callbacks":
             test_code += "    mock.clear_callbacks();\n"
 
     test_code += "}\n"
@@ -113,7 +113,7 @@ def run_scenario(yaml_path: Path) -> bool:
     test_file = tests_dir / f"scenario_{test_name}.rs"
 
     try:
-        with open(test_file, 'w') as f:
+        with open(test_file, "w") as f:
             f.write(test_code)
         print(f"Generated test file: {test_file}")
         print(f"Test file exists: {test_file.exists()}")
@@ -126,14 +126,14 @@ def run_scenario(yaml_path: Path) -> bool:
     workspace_root = tests_dir.parent.parent  # nanobook/
 
     # Generate the test function name from scenario name
-    scenario_name = scenario.get('name', test_name)
-    test_fn_name = scenario_name.replace(' ', '_').replace('-', '_').lower()
+    scenario_name = scenario.get("name", test_name)
+    test_fn_name = scenario_name.replace(" ", "_").replace("-", "_").lower()
 
     result = subprocess.run(
-        ['cargo', 'test', '-p', 'nanobook-broker', test_fn_name],
+        ["cargo", "test", "-p", "nanobook-broker", test_fn_name],
         cwd=workspace_root,
         capture_output=True,
-        text=True
+        text=True,
     )
 
     print(result.stdout)
@@ -148,35 +148,29 @@ def run_scenario(yaml_path: Path) -> bool:
 
 def list_scenarios(scenarios_dir: Path) -> List[Path]:
     """List all scenario YAML files in the directory."""
-    return list(scenarios_dir.glob('*.yaml')) + list(scenarios_dir.glob('*.yml'))
+    return list(scenarios_dir.glob("*.yaml")) + list(scenarios_dir.glob("*.yml"))
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description='Run failure injection scenarios'
-    )
+    parser = argparse.ArgumentParser(description="Run failure injection scenarios")
     parser.add_argument(
-        'scenario',
-        nargs='?',
-        help='Specific scenario file to run (runs all if not specified)'
+        "scenario",
+        nargs="?",
+        help="Specific scenario file to run (runs all if not specified)",
     )
+    parser.add_argument("--list", action="store_true", help="List available scenarios")
     parser.add_argument(
-        '--list',
-        action='store_true',
-        help='List available scenarios'
-    )
-    parser.add_argument(
-        '--scenarios-dir',
+        "--scenarios-dir",
         type=Path,
         default=Path(__file__).parent,
-        help='Directory containing scenario files'
+        help="Directory containing scenario files",
     )
 
     args = parser.parse_args()
 
     if args.list:
         scenarios = list_scenarios(args.scenarios_dir)
-        print('Available scenarios:')
+        print("Available scenarios:")
         for s in scenarios:
             print(f"  - {s.name}")
         return 0
@@ -191,10 +185,10 @@ def main():
         # Run all scenarios
         scenarios = list_scenarios(args.scenarios_dir)
         if not scenarios:
-            print('No scenarios found')
+            print("No scenarios found")
             return 0
 
-        print(f'Found {len(scenarios)} scenario(s)')
+        print(f"Found {len(scenarios)} scenario(s)")
         all_passed = True
         for scenario_path in scenarios:
             print()
@@ -204,5 +198,5 @@ def main():
         return 0 if all_passed else 1
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     sys.exit(main())

@@ -427,7 +427,9 @@ def _wrap_rust_mc(rust_res: Any) -> MonteCarloResult:
         current_price=rust_res.current_price,
         terminal_prices=(
             np.asarray(rust_res.terminal_prices, dtype=np.float64)
-            if _HAS_NUMPY and np is not None and not isinstance(rust_res.terminal_prices, list)
+            if _HAS_NUMPY
+            and np is not None
+            and not isinstance(rust_res.terminal_prices, list)
             else list(rust_res.terminal_prices)
         ),
         summary=summary,
@@ -585,9 +587,7 @@ def monte_carlo_stock_valuation_parity(
         and _rust_monte_carlo_parity is not None
         and (seed is None or isinstance(seed, int))
     ):
-        return _wrap_rust_mc(
-            _rust_monte_carlo_parity(ticker, current_price, **kw)
-        )
+        return _wrap_rust_mc(_rust_monte_carlo_parity(ticker, current_price, **kw))
     return _pure_python_mc(ticker, current_price, **kw)
 
 
@@ -664,9 +664,7 @@ def monte_carlo_stock_valuation(
         and _rust_monte_carlo_native is not None
         and (seed is None or isinstance(seed, int))
     ):
-        return _wrap_rust_mc(
-            _rust_monte_carlo_native(ticker, current_price, **kw)
-        )
+        return _wrap_rust_mc(_rust_monte_carlo_native(ticker, current_price, **kw))
     return _pure_python_mc(ticker, current_price, **kw)
 
 

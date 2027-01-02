@@ -101,7 +101,9 @@ def test_monte_carlo_pure_path_reproducible():
     )
     r1 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))
     r2 = monte_carlo_stock_valuation(**base, seed=_make_pure_rng(42))
-    assert np.array_equal(np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices))
+    assert np.array_equal(
+        np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
+    )
     assert r1.summary == r2.summary
 
 
@@ -115,7 +117,9 @@ def test_monte_carlo_numpy_path_reproducible():
     )
     r1 = monte_carlo_stock_valuation(**kwargs)
     r2 = monte_carlo_stock_valuation(**kwargs)
-    assert np.array_equal(np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices))
+    assert np.array_equal(
+        np.asarray(r1.terminal_prices), np.asarray(r2.terminal_prices)
+    )
 
 
 def test_monte_carlo_numpy_matches_default_rng_reference():

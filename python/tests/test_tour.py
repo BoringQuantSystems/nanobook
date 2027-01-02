@@ -15,7 +15,11 @@ LAWS = PYTHON_DIR.parent / "verification" / "lean" / "Nanobook" / "Laws.lean"
 @pytest.fixture(scope="module")
 def output() -> str:
     proc = subprocess.run(
-        [sys.executable, str(TOUR)], capture_output=True, text=True, timeout=60, check=True
+        [sys.executable, str(TOUR)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
     )
     return proc.stdout
 
@@ -30,7 +34,13 @@ def scene(output: str, n: int) -> str:
 
 
 def test_five_scenes_and_runtime(output: str) -> None:
-    assert re.findall(r"^=== Scene (\d):", output, flags=re.M) == ["1", "2", "3", "4", "5"]
+    assert re.findall(r"^=== Scene (\d):", output, flags=re.M) == [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+    ]
     seconds = float(re.search(r"tour finished in ([\d.]+) s", output).group(1))
     assert seconds < 10.0
 
@@ -43,9 +53,15 @@ def test_scene1_backtest_numbers(output: str) -> None:
     assert net_eq == pytest.approx(1_127_584.21, abs=0.01)
     assert gross_eq == pytest.approx(1_131_767.05, abs=0.01)
     assert gross_eq > net_eq  # costs reduce final equity
-    assert float(re.search(r"Sharpe\s+([\d.-]+)", net).group(1)) == pytest.approx(1.22, abs=0.02)
-    assert float(re.search(r"CAGR\s+([\d.-]+) %", net).group(1)) == pytest.approx(12.76, abs=0.1)
-    assert float(re.search(r"max drawdown\s+([\d.]+) %", net).group(1)) == pytest.approx(9.88, abs=0.1)
+    assert float(re.search(r"Sharpe\s+([\d.-]+)", net).group(1)) == pytest.approx(
+        1.22, abs=0.02
+    )
+    assert float(re.search(r"CAGR\s+([\d.-]+) %", net).group(1)) == pytest.approx(
+        12.76, abs=0.1
+    )
+    assert float(
+        re.search(r"max drawdown\s+([\d.]+) %", net).group(1)
+    ) == pytest.approx(9.88, abs=0.1)
     assert int(re.search(r"executions\s+(\d+)", net).group(1)) == 31
     assert float(re.search(r"backtest time\s+([\d.]+) ms", net).group(1)) > 0.0
     cost = money(re.search(r"took (\$[\d,.]+) of final equity", s).group(1))
@@ -78,14 +94,20 @@ def test_scene3_risk_checks(output: str) -> None:
 def test_scene4_first_rebalance_orders(output: str) -> None:
     s = scene(output, 4)
     first = s.split("period 21")[0]
-    lines = re.findall(r"^\s+(buy|sell)\s+([\d.]+) (\w+) @ (\$[\d,.]+)\s+notional (\$[\d,.]+)", first, flags=re.M)
+    lines = re.findall(
+        r"^\s+(buy|sell)\s+([\d.]+) (\w+) @ (\$[\d,.]+)\s+notional (\$[\d,.]+)",
+        first,
+        flags=re.M,
+    )
     assert lines == [
         ("buy", "3426.0000", "AAA", "$97.33", "$333,452.58"),
         ("buy", "6583.0000", "BBB", "$50.66", "$333,494.78"),
         ("buy", "1705.0000", "CCC", "$194.72", "$331,997.60"),
     ]
     total = sum(money(line[4]) for line in lines)
-    assert total == pytest.approx(1_000_000.0, rel=0.01)  # three roughly equal thirds of the cash
+    assert total == pytest.approx(
+        1_000_000.0, rel=0.01
+    )  # three roughly equal thirds of the cash
     assert "period 21" in s
 
 
@@ -96,4 +118,6 @@ def test_scene5_lists_every_lean_law(output: str) -> None:
     assert "verification/lean/differential.sh 1000" in s
     if not LAWS.exists():
         pytest.skip("the Lean files are not next to python/ (installed layout)")
-    assert re.findall(r"^def law(\d+) ", LAWS.read_text(), flags=re.M) == [str(n) for n in range(1, 12)]
+    assert re.findall(r"^def law(\d+) ", LAWS.read_text(), flags=re.M) == [
+        str(n) for n in range(1, 12)
+    ]

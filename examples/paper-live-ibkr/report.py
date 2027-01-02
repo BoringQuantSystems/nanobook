@@ -65,7 +65,9 @@ def extract_positions(event: dict[str, Any]) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
+def extract_metrics(
+    audit_data: list[dict[str, Any]], config: dict[str, Any]
+) -> dict[str, Any]:
     events = sorted(audit_data, key=lambda row: row.get("ts", ""))
     days = [day for event in events if (day := event_day(event)) != "unknown"]
     start_date = config.get("start_date") or (days[0] if days else "unknown")
@@ -112,8 +114,12 @@ def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) ->
             reconciles.append(
                 {
                     "when": event.get("ts", "unknown"),
-                    "summary": str(event.get("summary") or f"{mismatch_count} mismatch(es)"),
-                    "details": json.dumps(event.get("mismatches", event), sort_keys=True),
+                    "summary": str(
+                        event.get("summary") or f"{mismatch_count} mismatch(es)"
+                    ),
+                    "details": json.dumps(
+                        event.get("mismatches", event), sort_keys=True
+                    ),
                 }
             )
 
@@ -122,8 +128,14 @@ def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) ->
                 {
                     "when": event.get("ts", "unknown"),
                     "type": classify_incident(event),
-                    "description": str(event.get("message") or event.get("error") or name),
-                    "recovery": str(event.get("recovery") or event.get("resolution") or "see audit trail"),
+                    "description": str(
+                        event.get("message") or event.get("error") or name
+                    ),
+                    "recovery": str(
+                        event.get("recovery")
+                        or event.get("resolution")
+                        or "see audit trail"
+                    ),
                 }
             )
 
@@ -132,9 +144,19 @@ def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) ->
         fill = filled.get(oid)
         if not fill:
             continue
-        expected = sub.get("limit_price_cents") or sub.get("limit") or sub.get("expected_price_cents")
-        actual = fill.get("avg_price_cents") or fill.get("avg_price") or fill.get("fill_price_cents")
-        expected_usd = money(expected) if isinstance(expected, int) else float(expected or 0)
+        expected = (
+            sub.get("limit_price_cents")
+            or sub.get("limit")
+            or sub.get("expected_price_cents")
+        )
+        actual = (
+            fill.get("avg_price_cents")
+            or fill.get("avg_price")
+            or fill.get("fill_price_cents")
+        )
+        expected_usd = (
+            money(expected) if isinstance(expected, int) else float(expected or 0)
+        )
         actual_usd = money(actual) if isinstance(actual, int) else float(actual or 0)
         slippage_rows.append(
             {
@@ -147,7 +169,9 @@ def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) ->
             }
         )
 
-    daily_equity = [{"day": day, "equity": equity} for day, equity in sorted(equity_by_day.items())]
+    daily_equity = [
+        {"day": day, "equity": equity} for day, equity in sorted(equity_by_day.items())
+    ]
     if not daily_equity and config.get("daily_equity"):
         daily_equity = [
             {"day": f"d{i + 1}", "equity": float(value)}
@@ -162,14 +186,17 @@ def extract_metrics(audit_data: list[dict[str, Any]], config: dict[str, Any]) ->
     return {
         "start_date": start_date,
         "end_date": end_date,
-        "duration_days": len({row["day"] for row in daily_equity}) or config.get("duration_days", 0),
+        "duration_days": len({row["day"] for row in daily_equity})
+        or config.get("duration_days", 0),
         "account": account,
         "universe": config.get("universe", "sanitized universe"),
         "orders_sent": len(submitted),
         "orders_filled": len(filled),
         "reconcile_count": len(reconciles),
         "incidents": len(incidents),
-        "auto_recovered": sum(1 for incident in incidents if incident["recovery"] != "manual"),
+        "auto_recovered": sum(
+            1 for incident in incidents if incident["recovery"] != "manual"
+        ),
         "daily_equity": daily_equity,
         "positions_by_day": dict(sorted(positions_by_day.items())),
         "reconciles": reconciles,
@@ -193,15 +220,31 @@ def compute_max_drawdown(values: list[float]) -> float:
 def is_incident(event: dict[str, Any]) -> bool:
     name = str(event.get("event", "")).lower()
     level = str(event.get("level", "")).lower()
-    return (
-        level in {"warn", "warning", "error"}
-        or any(token in name for token in ["incident", "error", "failed", "reconnect", "kill", "stale", "mismatch"])
+    return level in {"warn", "warning", "error"} or any(
+        token in name
+        for token in [
+            "incident",
+            "error",
+            "failed",
+            "reconnect",
+            "kill",
+            "stale",
+            "mismatch",
+        ]
     )
 
 
 def classify_incident(event: dict[str, Any]) -> str:
     text = f"{event.get('event', '')} {event.get('message', '')} {event.get('error', '')}".lower()
-    for token in ["reconnect", "cancel", "stale", "partial", "clock", "kill", "mismatch"]:
+    for token in [
+        "reconnect",
+        "cancel",
+        "stale",
+        "partial",
+        "clock",
+        "kill",
+        "mismatch",
+    ]:
         if token in text:
             return token
     if "error" in text or "failed" in text:
@@ -210,7 +253,11 @@ def classify_incident(event: dict[str, Any]) -> str:
 
 
 def rows_html(rows: list[str]) -> str:
-    return "\n".join(rows) if rows else '<tr><td colspan="99">None observed in sanitized audit excerpt.</td></tr>'
+    return (
+        "\n".join(rows)
+        if rows
+        else '<tr><td colspan="99">None observed in sanitized audit excerpt.</td></tr>'
+    )
 
 
 def esc(value: Any) -> str:
@@ -248,16 +295,16 @@ body{{margin:0;background:#f8f8f6;color:#1a1a1a;font-family:-apple-system,BlinkM
 </style>
 </head>
 <body><main>
-<p class="meta">Reconstructable from sanitized audit JSONL · {esc(config.get('label', 'v0.15 paper-live soak'))}</p>
+<p class="meta">Reconstructable from sanitized audit JSONL · {esc(config.get("label", "v0.15 paper-live soak"))}</p>
 <h1>Paper-live soak report</h1>
-<p class="caption">{esc(metrics['start_date'])} to {esc(metrics['end_date'])} · account {esc(metrics['account'])} · {esc(metrics['universe'])}</p>
+<p class="caption">{esc(metrics["start_date"])} to {esc(metrics["end_date"])} · account {esc(metrics["account"])} · {esc(metrics["universe"])}</p>
 <div class="grid">
-  <div class="cell"><div class="big num">{metrics['duration_days']}</div><div class="meta">equity days</div></div>
-  <div class="cell"><div class="big num">{metrics['orders_sent']} / {metrics['orders_filled']}</div><div class="meta">orders / fills</div></div>
-  <div class="cell"><div class="big num">{metrics['reconcile_count']}</div><div class="meta">reconcile mismatches</div></div>
-  <div class="cell"><div class="big num">{metrics['incidents']}</div><div class="meta">incidents</div></div>
+  <div class="cell"><div class="big num">{metrics["duration_days"]}</div><div class="meta">equity days</div></div>
+  <div class="cell"><div class="big num">{metrics["orders_sent"]} / {metrics["orders_filled"]}</div><div class="meta">orders / fills</div></div>
+  <div class="cell"><div class="big num">{metrics["reconcile_count"]}</div><div class="meta">reconcile mismatches</div></div>
+  <div class="cell"><div class="big num">{metrics["incidents"]}</div><div class="meta">incidents</div></div>
 </div>
-<h2>Daily equity curve</h2><p class="caption">Return {metrics['return_pct']:+.2f}%; max drawdown {metrics['max_drawdown_pct']:+.2f}%.</p>
+<h2>Daily equity curve</h2><p class="caption">Return {metrics["return_pct"]:+.2f}%; max drawdown {metrics["max_drawdown_pct"]:+.2f}%.</p>
 <div id="chart"></div>
 <h2>Position evolution</h2><table><thead><tr><th>Day</th><th>Positions</th></tr></thead><tbody>{rows_html(position_rows)}</tbody></table>
 <h2>Reconcile mismatches</h2><table><thead><tr><th>When</th><th>Summary</th><th>Details</th></tr></thead><tbody>{rows_html(reconcile_rows)}</tbody></table>
@@ -272,7 +319,9 @@ document.getElementById('chart').innerHTML = values.map((v,i)=>`<div class="num"
 </main></body></html>"""
 
 
-def generate_report(audit_log_path: str, output_path: str, config: dict[str, Any]) -> None:
+def generate_report(
+    audit_log_path: str, output_path: str, config: dict[str, Any]
+) -> None:
     audit_data = read_audit_log(audit_log_path)
     metrics = extract_metrics(audit_data, config)
     Path(output_path).write_text(render_html(metrics, config), encoding="utf-8")
@@ -291,6 +340,8 @@ def load_config(argv: list[str]) -> dict[str, Any]:
 
 if __name__ == "__main__":
     if len(sys.argv) < 3:
-        print("Usage: python report.py <audit_log.jsonl> <output.html> [--config config.json]")
+        print(
+            "Usage: python report.py <audit_log.jsonl> <output.html> [--config config.json]"
+        )
         raise SystemExit(1)
     generate_report(sys.argv[1], sys.argv[2], load_config(sys.argv))

@@ -55,10 +55,14 @@ class TestTimeSeriesSplitReference:
     def test_single_split(self):
         # sklearn >= 1.8 requires n_splits >= 2; nanobook matches this constraint
         got = nanobook.py_time_series_split(10, 1)
-        assert len(got) == 0, "n_splits=1 should return empty (matching sklearn constraint)"
+        assert len(got) == 0, (
+            "n_splits=1 should return empty (matching sklearn constraint)"
+        )
 
     def test_expanding_window(self):
         splits = nanobook.py_time_series_split(100, 5)
         for i in range(1, len(splits)):
             assert len(splits[i][0]) > len(splits[i - 1][0]), "train should expand"
-            assert len(splits[i][1]) == len(splits[0][1]), "test size should be constant"
+            assert len(splits[i][1]) == len(splits[0][1]), (
+                "test size should be constant"
+            )

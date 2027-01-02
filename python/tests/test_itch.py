@@ -4,6 +4,7 @@ import struct
 import tempfile
 import os
 
+
 def test_parse_itch_add_order():
     # ITCH 5.0 Add Order (A) message
     # Length: 36 bytes
@@ -16,25 +17,25 @@ def test_parse_itch_add_order():
     # Shares: 100 (u32)
     # Stock: 'AAPL    ' (8 chars)
     # Price: 1000000 (u32) ($100.0000)
-    
-    msg_type = b'A'
+
+    msg_type = b"A"
     locate = struct.pack(">H", 1)
     tracking = struct.pack(">H", 0)
-    ts = b'\x00\x00\x00\x00\x30\x39' # 12345 in 6 bytes
+    ts = b"\x00\x00\x00\x00\x30\x39"  # 12345 in 6 bytes
     ref = struct.pack(">Q", 1)
-    side = b'B'
+    side = b"B"
     shares = struct.pack(">I", 100)
-    stock = b'AAPL    '
+    stock = b"AAPL    "
     price = struct.pack(">I", 1000000)
-    
+
     payload = msg_type + locate + tracking + ts + ref + side + shares + stock + price
     length = struct.pack(">H", len(payload))
     full_msg = length + payload
-    
+
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(full_msg)
         path = f.name
-        
+
     try:
         events = nanobook.parse_itch(path)
         assert len(events) == 1
@@ -48,6 +49,7 @@ def test_parse_itch_add_order():
     finally:
         os.unlink(path)
 
+
 def test_parse_itch_replace_order():
     # ITCH 5.0 Replace Order (U) message
     # Length: 46 bytes
@@ -57,14 +59,14 @@ def test_parse_itch_replace_order():
     # New Ref: 2 (u64)
     # Shares: 50 (u32)
     # Price: 1010000 (u32)
-    
-    payload = b'U' + struct.pack(">HH6sQQII", 1, 0, b'\x00'*6, 1, 2, 50, 1010000)
+
+    payload = b"U" + struct.pack(">HH6sQQII", 1, 0, b"\x00" * 6, 1, 2, 50, 1010000)
     length = struct.pack(">H", len(payload))
-    
+
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(length + payload)
         path = f.name
-        
+
     try:
         events = nanobook.parse_itch(path)
         assert len(events) == 1
@@ -76,26 +78,28 @@ def test_parse_itch_replace_order():
     finally:
         os.unlink(path)
 
+
 def test_parse_itch_executed():
     # ITCH 5.0 Order Executed (E)
     # Ref: 1 (u64), Shares: 100 (u32), Match: 42 (u64)
-    payload = b'E' + struct.pack(">HH6sQIQ", 1, 0, b'\x00'*6, 1, 100, 42)
+    payload = b"E" + struct.pack(">HH6sQIQ", 1, 0, b"\x00" * 6, 1, 100, 42)
     length = struct.pack(">H", len(payload))
-    
+
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(length + payload)
         path = f.name
     try:
         events = nanobook.parse_itch(path)
-        assert len(events) == 0 # internal match handles it
+        assert len(events) == 0  # internal match handles it
     finally:
         os.unlink(path)
 
+
 def test_parse_itch_delete():
     # ITCH 5.0 Order Delete (D)
-    payload = b'D' + struct.pack(">HH6sQ", 1, 0, b'\x00'*6, 1)
+    payload = b"D" + struct.pack(">HH6sQ", 1, 0, b"\x00" * 6, 1)
     length = struct.pack(">H", len(payload))
-    
+
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(length + payload)
         path = f.name
@@ -106,27 +110,29 @@ def test_parse_itch_delete():
     finally:
         os.unlink(path)
 
+
 def test_parse_itch_trade():
     # ITCH 5.0 Trade (P)
-    payload = bytearray(b'P' + b'\x00'*43)
-    payload[19] = ord('B') # Side
-    struct.pack_into(">I", payload, 20, 100) # Shares
-    payload[24:32] = b'AAPL    '
-    struct.pack_into(">I", payload, 32, 1000000) # Price
-    
+    payload = bytearray(b"P" + b"\x00" * 43)
+    payload[19] = ord("B")  # Side
+    struct.pack_into(">I", payload, 20, 100)  # Shares
+    payload[24:32] = b"AAPL    "
+    struct.pack_into(">I", payload, 32, 1000000)  # Price
+
     length = struct.pack(">H", len(payload))
     with tempfile.NamedTemporaryFile(delete=False) as f:
         f.write(length + payload)
         path = f.name
     try:
         events = nanobook.parse_itch(path)
-        assert len(events) == 0 # P msg is off-book
+        assert len(events) == 0  # P msg is off-book
     finally:
         os.unlink(path)
 
+
 def test_parse_itch_truncated_message():
     # Malformed: type 'A' (AddOrder) needs 36 bytes but we only provide 5
-    payload = b'A' + b'\x00' * 4
+    payload = b"A" + b"\x00" * 4
     length = struct.pack(">H", len(payload))
 
     with tempfile.NamedTemporaryFile(delete=False) as f:
@@ -137,6 +143,7 @@ def test_parse_itch_truncated_message():
             nanobook.parse_itch(path)
     finally:
         os.unlink(path)
+
 
 def test_parse_itch_zero_length():
     # Malformed: length prefix is 0
